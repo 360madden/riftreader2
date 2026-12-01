@@ -383,6 +383,33 @@ class CompareNativePlayerReadsTests(unittest.TestCase):
             with self.subTest(unit=unit), self.assertRaisesRegex(ValueError, "unit-key-invalid"):
                 compare(first, second)
 
+    def test_schema_versions_require_actual_integers(self):
+        for version in (True, 1.0, False, "1", None):
+            for location in ("root", "position", "vitals"):
+                with self.subTest(version=version, location=location):
+                    first, second = pair()
+                    # Even matching malformed versions cannot establish a valid schema.
+                    for readout in (first, second):
+                        target = readout if location == "root" else readout[location]
+                        target["schemaVersion"] = version
+                    reason = "readout-invalid" if location == "root" else "source-invalid"
+                    with self.assertRaisesRegex(ValueError, reason):
+                        compare(first, second)
+
+    def test_oversized_coordinate_withholds_position_but_preserves_vitals(self):
+        for axis in ("x", "y", "z"):
+            for oversized in (10**400, -(10**400)):
+                with self.subTest(axis=axis, oversized=oversized):
+                    first, second = pair()
+                    second["position"]["metrics"][axis] = oversized
+                    result = compare(first, second)["comparison"]
+                    self.assertEqual(result["position"]["status"], "unavailable-overflow")
+                    self.assertIsNone(result["position"]["deltaCandidate"])
+                    self.assertIsNone(result["position"]["horizontalXZDistanceCandidate"])
+                    self.assertIsNone(result["position"]["distance3dCandidate"])
+                    self.assertIsNone(result["position"]["xzTravelAngleDegreesCandidate"])
+                    self.assertEqual(result["vitals"]["health"]["deltaCurrentCandidate"], -15)
+
     def test_nonfinite_missing_and_unanchored_position_withheld(self):
         first, second = pair()
         second["position"]["metrics"]["x"] = 1e308

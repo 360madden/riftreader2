@@ -92,7 +92,8 @@ def load(path: Path):
 
 
 def _source(row, field, unit, lab):
-    _need(type(row) is dict and row.get("schemaVersion") == 1
+    _need(type(row) is dict and type(row.get("schemaVersion")) is int
+          and row["schemaVersion"] == 1
           and row.get("status") == "candidate-only" and row.get("lab") == lab
           and row.get("transport") == "persistent-control-agent", "source-invalid")
     _need(type(row.get("vmIdentity")) is dict
@@ -116,7 +117,8 @@ def _source(row, field, unit, lab):
 
 
 def _check_readout(readout):
-    _need(type(readout) is dict and readout.get("schemaVersion") == 1
+    _need(type(readout) is dict and type(readout.get("schemaVersion")) is int
+          and readout["schemaVersion"] == 1
           and readout.get("status") == "candidate-only"
           and readout.get("targetId") in ("lab1", "lab2")
           and readout.get("ownerHost") == "AMD-DESKTOP"
@@ -142,7 +144,14 @@ def _position(first, second):
         point = {}
         for axis in ("x", "y", "z"):
             value = metrics.get(axis)
-            if type(value) not in (int, float) or not math.isfinite(value):
+            # An arbitrarily large JSON integer can overflow float conversion.
+            try:
+                finite = type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                return {"status": "unavailable-overflow", "deltaCandidate": None,
+                        "horizontalXZDistanceCandidate": None, "distance3dCandidate": None,
+                        "xzTravelAngleDegreesCandidate": None}
+            if not finite:
                 return {"status": "unavailable-xyz", "deltaCandidate": None,
                         "horizontalXZDistanceCandidate": None, "distance3dCandidate": None,
                         "xzTravelAngleDegreesCandidate": None}
