@@ -190,6 +190,46 @@ class PatchRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "baseline copy mismatch"):
             recovery.installed_addon_baseline(cfg, self.root, self.host)
 
+    def test_addon_comparison_validates_flags_hashes_and_report_location(self):
+        receipt = {"mode": "check", "machine": self.host,
+                   "destination": str(self.root / "installed"),
+                   "after": [{"name": name, "present": True, "pinned": True,
+                              "offline": False, "sha256": "A" * 64}
+                             for name in sorted(recovery.ADDON_FILES)]}
+        facts = recovery.addon_facts(receipt, self.host)
+        report, _ = self.save("artifacts/addon-sync/fixture/pc-result.json", receipt)
+
+        def compare(current, *, path=report, success=False):
+            path.write_text(json.dumps(current), encoding="utf-8")
+            result = subprocess.CompletedProcess([], 2, stdout=json.dumps({
+                "targets": {"pc": {"report": str(path), "success": success}}
+            }).encode())
+            return recovery.compare_installed_addon(result, self.root, self.host, receipt, facts)
+
+        # Hash spelling alone must not imply a changed installed file.
+        current = copy.deepcopy(receipt)
+        current["after"][0]["sha256"] = "a" * 64
+        self.assertEqual(compare(current)["status"], "unchanged")
+        self.assertEqual(receipt["after"][0]["sha256"], "A" * 64)
+        for field, value in (("pinned", "false"), ("present", 1), ("offline", "false"),
+                             ("sha256", "invalid")):
+            with self.subTest(field=field):
+                current = copy.deepcopy(receipt)
+                current["after"][0][field] = value
+                self.assertEqual(compare(current)["status"], "unavailable")
+        self.assertEqual(compare(receipt, success="false")["status"], "unavailable")
+        escaped = report.parent / ".." / ".." / "outside.json"
+        self.assertEqual(compare(receipt, path=escaped)["status"], "unavailable")
+
+        for update, expected in (
+                ({"sha256": "B" * 64}, "changed"),
+                ({"present": False, "pinned": False, "sha256": None}, "changed-or-unavailable"),
+                ({"offline": True, "sha256": None}, "changed-or-unavailable")):
+            with self.subTest(update=update):
+                current = copy.deepcopy(receipt)
+                current["after"][0].update(update)
+                self.assertEqual(compare(current)["status"], expected)
+
     def test_missing_addon_receipt_is_not_success(self):
         result = subprocess.CompletedProcess([], 2, stdout=b'{"targets":{}}')
         report = recovery.compare_installed_addon(result, self.root, self.host, {}, {})
