@@ -151,7 +151,17 @@ def addon_facts(receipt, host):
     facts = {item["name"]: item for item in receipt["after"]}
     require(set(facts) == ADDON_FILES and len(receipt["after"]) == len(ADDON_FILES),
             "Incomplete addon receipt")
-    return facts
+    # Keep the original receipt untouched; hash spelling is not file content.
+    normalized = {}
+    for name, item in facts.items():
+        require(all(type(item.get(flag)) is bool for flag in ("present", "pinned", "offline")),
+                f"Invalid addon receipt flags: {name}")
+        sha = item.get("sha256")
+        require("sha256" in item and (sha is None or
+                (isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha) is not None)),
+                f"Invalid addon receipt hash: {name}")
+        normalized[name] = dict(item, sha256=sha.lower() if sha is not None else None)
+    return normalized
 
 
 def installed_addon_baseline(cfg, root, host):
@@ -160,7 +170,7 @@ def installed_addon_baseline(cfg, root, host):
     facts = addon_facts(receipt, host)
     for name, item in facts.items():
         require(item["present"] and item["pinned"] and not item["offline"] and
-                digest(path.parent / name) == item["sha256"].lower(),
+                item["sha256"] is not None and digest(path.parent / name) == item["sha256"],
                 f"Installed addon baseline copy mismatch: {name}")
     return receipt, facts, sha
 
@@ -171,8 +181,12 @@ def compare_installed_addon(result, root, host, baseline, facts):
     try:
         target = json.loads(result.stdout)["targets"]["pc"]
         report_path = Path(target["report"])
-        require(report_path.is_absolute() and report_path.is_relative_to(root / "artifacts" / "addon-sync"),
+        require(report_path.is_absolute(), "Unexpected addon report path")
+        # Resolve before containment; a lexical prefix alone admits '..' escapes.
+        report_path = report_path.resolve(strict=True)
+        require(report_path.is_relative_to((root / "artifacts" / "addon-sync").resolve()),
                 "Unexpected addon report path")
+        require(type(target.get("success")) is bool, "Invalid addon comparison status")
         current, sha = read_json(report_path)
         require(Path(current["destination"]) == Path(baseline["destination"]),
                 "Installed addon location changed")
