@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from scripts import compare_physical_player_context_pair as pair
 
@@ -229,6 +231,39 @@ class PhysicalContextPairTests(unittest.TestCase):
                     source.write_text(raw, encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "duplicate-json-key"):
                         pair.load(source)
+
+    def test_loader_rejects_exponent_overflow_and_parser_recursion(self):
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "capture.json"
+            for raw in (b'{"x":1e999}', b'{"x":-1e999}'):
+                with self.subTest(raw=raw):
+                    source.write_bytes(raw)
+                    with self.assertRaisesRegex(ValueError, "nonfinite-json"):
+                        pair.load(source)
+            source.write_bytes(b'{}')
+            with patch.object(pair.json, "loads", side_effect=RecursionError):
+                with self.assertRaisesRegex(ValueError, "invalid-json"):
+                    pair.load(source)
+
+    def test_loader_bounds_reads_and_preserves_exact_bytes(self):
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "capture.json"
+            source.write_bytes(b'{}')
+            stream = io.BytesIO(b'{}' + b'x' * 100)
+            with patch.object(Path, "open", return_value=stream), \
+                 patch.object(stream, "read", wraps=stream.read) as read:
+                with self.assertRaisesRegex(ValueError, "source-changed"):
+                    pair.load(source)
+                read.assert_called_once_with(3)
+            with patch.object(pair, "MAX_BYTES", 1), patch.object(Path, "open") as opened:
+                with self.assertRaisesRegex(ValueError, "source-size-invalid"):
+                    pair.load(source)
+                opened.assert_not_called()
+            raw = b'\xef\xbb\xbf{"x":1.5,"id":18446744073709551615}'
+            source.write_bytes(raw)
+            sha = hashlib.sha256(raw).hexdigest()
+            self.assertEqual(({"x": 1.5, "id": 18446744073709551615}, sha.upper()),
+                             pair.load(source, sha))
 
     def test_source_hash_pinning_and_cli(self):
         with TemporaryDirectory() as tmp:
