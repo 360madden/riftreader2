@@ -9,6 +9,7 @@ import argparse
 from datetime import datetime, timedelta
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -39,13 +40,21 @@ def _unique_pairs(pairs):
     return result
 
 
+def _finite_float(text):
+    value = float(text)
+    _require(math.isfinite(value), "nonfinite-json")
+    return value
+
+
 def load(path, expected_sha256=None):
     """Return a pinned report and its actual source SHA256."""
     path = Path(path)
     _require(path.is_file() and not path.is_symlink(), "source-unavailable")
     size = path.stat().st_size
     _require(0 < size <= MAX_BYTES, "source-size-invalid")
-    raw = path.read_bytes()
+    # A file can grow after stat; do not read beyond its admitted size.
+    with path.open("rb") as stream:
+        raw = stream.read(size + 1)
     _require(len(raw) == size, "source-changed")
     digest = hashlib.sha256(raw).hexdigest().upper()
     if expected_sha256 is not None:
@@ -53,8 +62,9 @@ def load(path, expected_sha256=None):
                  expected_sha256.upper() == digest, "source-sha-mismatch")
     try:
         report = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_pairs,
+                            parse_float=_finite_float,
                             parse_constant=lambda _: _require(False, "nonfinite-json"))
-    except (UnicodeError, json.JSONDecodeError) as exc:
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("physical-context-pair-invalid-json") from exc
     _require(type(report) is dict, "invalid-report")
     return report, digest
