@@ -257,7 +257,11 @@ class PlaybackWindowStateTests(unittest.TestCase):
     def test_refresh_reconciles_checkpoint_completed_by_external_cli(self):
         document = {"waypoints": [["A", 0, 0], ["B", 1, 0], ["C", 2, 0], ["D", 3, 0]]}
         checkpoint = self.write_checkpoint(document, "reverse", 2)
-        pose = app.Snapshot(app.Position(0, 0, 0), 0, time.monotonic(), "fake")
+        # This test concerns checkpoint reconciliation, not pose expiry. Freeze
+        # only the app's clock, leaving Tk polling and test deadlines real.
+        clock = self.stack.enter_context(patch.object(app, "time", wraps=time))
+        clock.monotonic.return_value = time.monotonic()
+        pose = app.Snapshot(app.Position(0, 0, 0), 0, clock.monotonic(), "fake")
         self.launch(SimpleNamespace(read=lambda **kwargs: pose, pid=123))
         self.assertEqual("disabled", str(self.button("Resume")["state"]))
         labels = [self.roots[0].getvar(w["textvariable"]) for w in self.widgets(self.roots[0])
