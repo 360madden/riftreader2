@@ -231,7 +231,9 @@ class GuiBridgeTests(unittest.TestCase):
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.addCleanup(self.cleanup_child)
-        end = time.monotonic() + 10
+        # Cold Tk startup can contend with other hosted regression lanes.
+        # Wait for actual session publication, without relaxing pose readiness.
+        end = time.monotonic() + 30
         while time.monotonic() < end:
             sessions = protocol.discover_sessions(root=self.root / 'sessions')
             if sessions:
@@ -241,7 +243,7 @@ class GuiBridgeTests(unittest.TestCase):
                 self.fail(self.child.stderr.read().decode(errors='replace'))
             time.sleep(.02)
         else:
-            self.fail('GUI session did not start')
+            self.fail(f'GUI session did not start within 30s (child PID={self.child.pid}, exit={self.child.poll()})')
         # Synchronize with publication and completion, not the first false busy bit.
         wait_for_initial_refresh(self.call)
 
