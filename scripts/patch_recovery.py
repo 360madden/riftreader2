@@ -31,7 +31,10 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def read_json(path, expected=None):
+_UNPINNED = object()
+
+
+def read_json(path, expected=_UNPINNED):
     # Bound retained file reads, including growth after the initial size check.
     size = path.stat().st_size
     require(0 <= size <= MAX_EVIDENCE_JSON_BYTES, f"Evidence JSON exceeds size limit: {path}")
@@ -40,7 +43,7 @@ def read_json(path, expected=None):
     require(len(raw) == size, f"Evidence JSON size changed during read: {path}")
     # Hash and parse the same byte sequence; preserve exact integer values.
     actual = hashlib.sha256(raw).hexdigest()
-    if expected is not None:
+    if expected is not _UNPINNED:
         require(isinstance(expected, str) and re.fullmatch(r"[0-9a-fA-F]{64}", expected),
                 f"Invalid expected SHA-256: {path}")
         require(actual == expected.lower(), f"SHA-256 mismatch: {path}")
@@ -232,15 +235,42 @@ def compare_installed_addon(result, root, host, baseline, facts):
         return {"status": "unavailable", "reason": str(exc)}
 
 
+def checkpoint_admission(cfg, host):
+    """Reject malformed checkpoints before accessing their referenced paths."""
+    require(type(cfg.get("schemaVersion")) is int and cfg["schemaVersion"] == 1,
+            "Unsupported recovery checkpoint")
+    expected_host = cfg.get("expectedHost")
+    require(isinstance(expected_host, str) and bool(expected_host.strip()),
+            "Invalid checkpoint expectedHost")
+    require(host == expected_host.upper(), f"Wrong host: {host}")
+    for key in ("sharedBefore", "rr2Before", "archivedExe", "installedAddonReceipt",
+                "dotnet", "sdkVersion"):
+        value = cfg.get(key)
+        require(isinstance(value, str) and bool(value.strip()) and "\0" not in value,
+                f"Invalid checkpoint field: {key}")
+    for key in ("rr2BeforeSha256", "sharedBeforeSha256", "beforeExeSha256",
+                "installedAddonReceiptSha256"):
+        value = cfg.get(key)
+        require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value),
+                f"Invalid checkpoint SHA-256: {key}")
+
+
+def require_shared_verification(verified, old_exe, host):
+    """Require an affirmative, correctly typed helper verification receipt."""
+    require(isinstance(verified, dict) and verified.get("valid") is True and
+            verified.get("phase") == "before" and verified.get("exe_sha256") == old_exe and
+            isinstance(verified.get("host"), str) and verified["host"].upper() == host,
+            "Shared pre-patch verification failed")
+
+
 def recover(checkpoint, attempt, reuse=None, *, root=ROOT):
     safe_prefix(attempt)
     require(len(attempt) <= 44, "Attempt prefix too long")
     if reuse:
         safe_prefix(reuse)
     cfg, cfg_sha = read_json(checkpoint)
-    require(cfg["schemaVersion"] == 1, "Unsupported recovery checkpoint")
     host = socket.gethostname().upper()
-    require(host == cfg["expectedHost"].upper(), f"Wrong host: {host}")
+    checkpoint_admission(cfg, host)
     shared_before = Path(cfg["sharedBefore"])
     shared = shared_before.parent
     before_path = root / cfg["rr2Before"]
@@ -281,9 +311,7 @@ def recover(checkpoint, attempt, reuse=None, *, root=ROOT):
     verify = run_command([python, "-B", helper, "verify", shared_before,
                           "--expected-sha256", shared_sha], shared, logs, "shared-verify")
     verified = json.loads(verify.stdout)
-    require(verified["valid"] and verified["phase"] == "before" and
-            verified["exe_sha256"] == old_exe and verified["host"].upper() == host,
-            "Shared pre-patch verification failed")
+    require_shared_verification(verified, old_exe, host)
     sdk = run_command([dotnet, "--version"], root, logs, "sdk")
     require(sdk.stdout.decode().strip() == cfg["sdkVersion"], "Incorrect .NET SDK")
     run_command([dotnet, "build", project, "-c", "Release", "-p:RestoreLockedMode=true"],
