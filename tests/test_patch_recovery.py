@@ -55,6 +55,86 @@ class PatchRecoveryTests(unittest.TestCase):
             recovery.recover(cfg, "fixture", root=self.root)
         self.assertFalse((self.root / "artifacts").exists())
 
+    def test_checkpoint_admission_rejects_invalid_required_fields(self):
+        checkpoint = {
+            "schemaVersion": 1, "expectedHost": self.host.lower(),
+            "sharedBefore": "shared.json", "rr2Before": "rr2.json",
+            "archivedExe": "archive.exe", "installedAddonReceipt": "addon.json",
+            "dotnet": "dotnet.exe", "sdkVersion": "10.0.302",
+            "rr2BeforeSha256": "a" * 64, "sharedBeforeSha256": "b" * 64,
+            "beforeExeSha256": "c" * 64, "installedAddonReceiptSha256": "D" * 64,
+        }
+        recovery.checkpoint_admission(checkpoint, self.host)
+        cases = [
+            ("schemaVersion", (True, 1.0, "1", None, 2), "Unsupported recovery checkpoint"),
+            ("expectedHost", (None, False, 1, [], {}, "", "  "), "Invalid checkpoint expectedHost"),
+        ]
+        for key in ("sharedBefore", "rr2Before", "archivedExe", "installedAddonReceipt",
+                    "dotnet", "sdkVersion"):
+            cases.append((key, (None, False, "", " ", [], "abc\0def"), f"Invalid checkpoint field: {key}"))
+        for key in ("rr2BeforeSha256", "sharedBeforeSha256", "beforeExeSha256",
+                    "installedAddonReceiptSha256"):
+            cases.append((key, (None, False, "", "g" * 64, [], "a" * 63),
+                          f"Invalid checkpoint SHA-256: {key}"))
+        for key, values, reason in cases:
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    cfg, _ = self.save("checkpoint.json", dict(checkpoint, **{key: value}))
+                    with patch.object(recovery, "run_command") as run:
+                        with self.assertRaisesRegex(ValueError, reason):
+                            recovery.recover(cfg, "fixture", root=self.root)
+                        run.assert_not_called()
+            with self.subTest(missing=key):
+                incomplete = dict(checkpoint)
+                del incomplete[key]
+                cfg, _ = self.save("checkpoint.json", incomplete)
+                with self.assertRaisesRegex(ValueError, reason):
+                    recovery.recover(cfg, "fixture", root=self.root)
+        self.assertFalse((self.root / "artifacts").exists())
+
+    def test_explicit_null_pin_is_rejected_but_unpinned_read_remains_valid(self):
+        path, sha = self.save("retained.json", {"id": 900719925474099312345})
+        self.assertEqual(recovery.read_json(path), ({"id": 900719925474099312345}, sha))
+        self.assertEqual(recovery.read_json(path, sha.upper())[1], sha)
+        with self.assertRaisesRegex(ValueError, "Invalid expected SHA-256"):
+            recovery.read_json(path, None)
+
+    def test_shared_cycle_requires_nonnull_hash_links(self):
+        for key in ("consistency_manifest_sha256", "before_manifest_sha256", "after_manifest_sha256"):
+            with self.subTest(key=key):
+                prefix, before, old, *_ = self.shared_cycle()
+                changes_path = self.root / f"{prefix}-changes.json"
+                consistency_path = self.root / f"{prefix}-consistency.json"
+                changes, _ = recovery.read_json(changes_path)
+                consistency, _ = recovery.read_json(consistency_path)
+                if key == "consistency_manifest_sha256":
+                    changes[key] = None
+                else:
+                    consistency[key] = None
+                    _, pin = self.save(consistency_path.name, consistency)
+                    changes["consistency_manifest_sha256"] = pin
+                self.save(changes_path.name, changes)
+                with self.assertRaisesRegex(ValueError, "Invalid expected SHA-256"):
+                    recovery.read_shared_cycle(self.root, prefix, before, old)
+
+    def test_shared_verify_receipt_requires_boolean_and_matching_identity(self):
+        sha = "a" * 64
+        receipt = {"valid": True, "phase": "before", "exe_sha256": sha, "host": self.host}
+        recovery.require_shared_verification(receipt, sha, self.host)
+        for value in (False, None, 1, 1.0, "true", "false", [], {}):
+            with self.subTest(valid=value):
+                with self.assertRaisesRegex(ValueError, "Shared pre-patch verification failed"):
+                    recovery.require_shared_verification(dict(receipt, valid=value), sha, self.host)
+        for edit in ({"phase": "after"}, {"exe_sha256": "b" * 64},
+                     {"host": "OTHER"}, {"host": None}, {"host": 1}):
+            with self.subTest(edit=edit):
+                with self.assertRaisesRegex(ValueError, "Shared pre-patch verification failed"):
+                    recovery.require_shared_verification(dict(receipt, **edit), sha, self.host)
+        for value in (None, [], {}, "text"):
+            with self.subTest(shape=value):
+                with self.assertRaisesRegex(ValueError, "Shared pre-patch verification failed"):
+                    recovery.require_shared_verification(value, sha, self.host)
+
     def test_rejects_invalid_prefix_and_tampered_json(self):
         with self.assertRaisesRegex(ValueError, "Invalid attempt"):
             recovery.safe_prefix("../bad")
