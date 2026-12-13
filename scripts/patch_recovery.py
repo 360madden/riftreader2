@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+MAX_EVIDENCE_JSON_BYTES = 64 * 1024 * 1024
 GROUPS = {"game", "rr2-addon", "rr2-config", "rr2-calibration"}
 PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 ADDON_FILES = {"RiftAddon.toc", "wire.lua", "producer.lua", "reference.lua", "live.lua", "guidance.lua", "main.lua"}
@@ -30,18 +32,41 @@ def digest(path):
 
 
 def read_json(path, expected=None):
-    # Hash and parse one byte sequence; reject ambiguous duplicate fields.
-    raw = path.read_bytes()
+    # Bound retained file reads, including growth after the initial size check.
+    size = path.stat().st_size
+    require(0 <= size <= MAX_EVIDENCE_JSON_BYTES, f"Evidence JSON exceeds size limit: {path}")
+    with path.open("rb") as stream:
+        raw = stream.read(size + 1)
+    require(len(raw) == size, f"Evidence JSON size changed during read: {path}")
+    # Hash and parse the same byte sequence; preserve exact integer values.
     actual = hashlib.sha256(raw).hexdigest()
     if expected is not None:
+        require(isinstance(expected, str) and re.fullmatch(r"[0-9a-fA-F]{64}", expected),
+                f"Invalid expected SHA-256: {path}")
         require(actual == expected.lower(), f"SHA-256 mismatch: {path}")
+
     def unique(pairs):
         result = {}
         for key, value in pairs:
             require(key not in result, f"Duplicate JSON field: {key}")
             result[key] = value
         return result
-    return json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique), actual
+
+    def finite_float(token):
+        value = float(token)
+        require(math.isfinite(value), f"Nonfinite JSON number: {path}")
+        return value
+
+    def reject_constant(token):
+        raise ValueError(f"Nonfinite JSON constant: {token}")
+
+    try:
+        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique,
+                           parse_float=finite_float, parse_constant=reject_constant)
+    except RecursionError as exc:
+        raise ValueError(f"Evidence JSON nesting too deep: {path}") from exc
+    require(isinstance(value, dict), f"Evidence JSON must be an object: {path}")
+    return value, actual
 
 
 def run_command(argv, cwd, logs, label, *, timeout=120, accepted=(0,)):
@@ -98,8 +123,10 @@ def read_shared_cycle(shared, prefix, before_sha, old_exe):
     consistency, _ = read_json(shared / f"{prefix}-consistency.json",
                                changes["consistency_manifest_sha256"])
     require(consistency["schema"] == changes["schema"], "Shared consistency schema mismatch")
-    require(all(consistency["counts"][k] == 0 for k in ("added", "removed", "modified")),
-            "Shared installation snapshots disagree")
+    counts = consistency.get("counts")
+    require(isinstance(counts, dict) and all(type(counts.get(k)) is int and counts[k] == 0
+                                            for k in ("added", "removed", "modified")),
+            "Shared installation snapshots disagree or contain invalid counts")
     a = shared / f"{prefix}-after-a.json"
     b = shared / f"{prefix}-after-b.json"
     first, a_sha = read_json(a, consistency["before_manifest_sha256"])
