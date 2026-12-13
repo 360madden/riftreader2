@@ -1,6 +1,7 @@
 """File-only recovery regression tests; no game installation or processes required."""
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import socket
@@ -64,6 +65,76 @@ class PatchRecoveryTests(unittest.TestCase):
         doc.write_text('{"a": 1, "a": 2}', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Duplicate JSON"):
             recovery.read_json(doc)
+
+    def test_evidence_json_strict_numbers_and_object(self):
+        path = self.root / "evidence.json"
+        raw = b'\xef\xbb\xbf{"id":900719925474099312345,"value":1.25}'
+        path.write_bytes(raw)
+        sha = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(recovery.read_json(path, sha.upper()),
+                         ({"id": 900719925474099312345, "value": 1.25}, sha))
+        for raw in (b'{"x":NaN}', b'{"x":Infinity}', b'{"x":-Infinity}',
+                    b'{"nested":[1e9999]}', b'{"nested":[-1e9999]}',
+                    b'[]', b'null', b'1', b'"text"'):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    recovery.read_json(path)
+
+    def test_evidence_json_invalid_pin_and_decoder_recursion(self):
+        path, _ = self.save("evidence.json", {})
+        for pin in (True, "bad"):
+            with self.subTest(pin=pin):
+                with self.assertRaisesRegex(ValueError, "Invalid expected SHA-256"):
+                    recovery.read_json(path, pin)
+        # Exercise the exception boundary without relying on Python's
+        # version-specific decoder nesting behavior.
+        with patch.object(recovery.json, "loads", side_effect=RecursionError("fixture")):
+            with self.assertRaisesRegex(ValueError, "nesting too deep"):
+                recovery.read_json(path)
+
+    def test_evidence_json_size_cap_and_changing_file(self):
+        path, _ = self.save("evidence.json", {})
+        with patch.object(recovery, "MAX_EVIDENCE_JSON_BYTES", 1):
+            with patch.object(Path, "open", side_effect=AssertionError("oversized file opened")):
+                with self.assertRaisesRegex(ValueError, "size limit"):
+                    recovery.read_json(path)
+
+        class Growing(io.BytesIO):
+            def read(self, size=-1):
+                if size != 3:
+                    raise AssertionError(f"expected bounded read of 3, got {size}")
+                return super().read(size)
+
+        with patch.object(Path, "open", return_value=Growing(b"{} ")):
+            with self.assertRaisesRegex(ValueError, "size changed"):
+                recovery.read_json(path)
+        path.write_bytes(b"{} ")
+        with patch.object(Path, "open", return_value=io.BytesIO(b"{}")):
+            with self.assertRaisesRegex(ValueError, "size changed"):
+                recovery.read_json(path)
+
+    def test_shared_consistency_requires_actual_integer_zero_counts(self):
+        malformed = []
+        for key in ("added", "removed", "modified"):
+            for value in (False, 0.0, "0", None, 1):
+                counts = {"added": 0, "removed": 0, "modified": 0, "unchanged": 2}
+                counts[key] = value
+                malformed.append(counts)
+        malformed.extend([{"added": 0, "removed": 0}, [], None])
+        for counts in malformed:
+            with self.subTest(counts=counts):
+                prefix, before, old, *_ = self.shared_cycle()
+                consistency_path = self.root / f"{prefix}-consistency.json"
+                changes_path = self.root / f"{prefix}-changes.json"
+                consistency, _ = recovery.read_json(consistency_path)
+                changes, _ = recovery.read_json(changes_path)
+                consistency["counts"] = counts
+                _, pin = self.save(consistency_path.name, consistency)
+                changes["consistency_manifest_sha256"] = pin
+                self.save(changes_path.name, changes)
+                with self.assertRaisesRegex(ValueError, "snapshots disagree"):
+                    recovery.read_shared_cycle(self.root, prefix, before, old)
 
     def test_shared_cycle_pins_and_executable_identity(self):
         prefix, before, old, new, report_sha = self.shared_cycle()
