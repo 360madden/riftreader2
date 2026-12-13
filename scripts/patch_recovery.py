@@ -139,11 +139,20 @@ def read_shared_cycle(shared, prefix, before_sha, old_exe):
     require(first["host"] == after["host"] == changes["host"] == consistency["host"], "Shared host mismatch")
     require(first["root"] == after["root"] == changes["root"] == consistency["root"], "Shared root mismatch")
     # Hash links prove which files were compared, not that the reported result is correct.
-    require(snapshot_content(first) == snapshot_content(after),
+    content = snapshot_content(after)
+    require(snapshot_content(first) == content,
             "Shared installation snapshot contents disagree")
+    require(type(counts.get("unchanged")) is int and counts["unchanged"] == len(content),
+            "Shared consistency unchanged count mismatch")
+    require(isinstance(consistency.get("changes"), list) and not consistency["changes"],
+            "Shared consistency change list must be empty")
     game = [r for r in after["files"] if r["path"].casefold() == "rift_x64.exe"]
     require(len(game) == 1 and game[0]["sha256"] == changes["after_executable_sha256"],
             "Shared executable fact mismatch")
+    require(consistency.get("executable_changed") is False and
+            consistency.get("before_executable_sha256") == game[0]["sha256"] and
+            consistency.get("after_executable_sha256") == game[0]["sha256"],
+            "Shared consistency executable facts mismatch")
     return changes, changes_sha, a, a_sha, b, b_sha
 
 
