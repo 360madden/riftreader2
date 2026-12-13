@@ -42,7 +42,9 @@ class PatchRecoveryTests(unittest.TestCase):
                   "root": snapshot["root"],
                   "counts": {"added": 0, "removed": 0, "modified": int(changed), "unchanged": 2}}
         _, consistency_sha = self.save(f"{prefix}-consistency.json",
-            dict(common, before_manifest_sha256=a_sha, after_manifest_sha256=b_sha))
+            dict(common, before_manifest_sha256=a_sha, after_manifest_sha256=b_sha,
+                 before_executable_sha256=new_exe, after_executable_sha256=new_exe,
+                 executable_changed=False, changes=[]))
         _, changes_sha = self.save(f"{prefix}-changes.json",
             dict(common, before_manifest_sha256=before_sha, after_manifest_sha256=b_sha,
                  consistency_manifest_sha256=consistency_sha,
@@ -215,6 +217,46 @@ class PatchRecoveryTests(unittest.TestCase):
                 self.save(changes_path.name, changes)
                 with self.assertRaisesRegex(ValueError, "snapshots disagree"):
                     recovery.read_shared_cycle(self.root, prefix, before, old)
+
+    def test_shared_consistency_reconciles_unchanged_count(self):
+        for value in (None, False, True, 2.0, "2", -1, 0, 1, 3):
+            with self.subTest(value=value):
+                self.assert_inconsistent_receipt(
+                    lambda c: c["counts"].update(unchanged=value), "unchanged count")
+        self.assert_inconsistent_receipt(
+            lambda c: c["counts"].pop("unchanged"), "unchanged count")
+
+    def assert_inconsistent_receipt(self, edit, reason):
+        prefix, before, old, *_ = self.shared_cycle()
+        consistency_path = self.root / f"{prefix}-consistency.json"
+        changes_path = self.root / f"{prefix}-changes.json"
+        consistency, _ = recovery.read_json(consistency_path)
+        changes, _ = recovery.read_json(changes_path)
+        edit(consistency)
+        _, pin = self.save(consistency_path.name, consistency)
+        changes["consistency_manifest_sha256"] = pin
+        self.save(changes_path.name, changes)
+        with self.assertRaisesRegex(ValueError, reason):
+            recovery.read_shared_cycle(self.root, prefix, before, old)
+
+    def test_shared_consistency_rejects_contradictory_change_list(self):
+        for value in (None, {}, False, "", [{"kind": "modified", "path": "asset.dat"}]):
+            with self.subTest(value=value):
+                self.assert_inconsistent_receipt(
+                    lambda c: c.update(changes=value), "change list")
+        self.assert_inconsistent_receipt(lambda c: c.pop("changes"), "change list")
+
+    def test_shared_consistency_rejects_contradictory_executable_facts(self):
+        for key, values in (
+                ("executable_changed", (True, 0, "false", None)),
+                ("before_executable_sha256", (None, "b" * 64, "", True)),
+                ("after_executable_sha256", (None, "b" * 64, "", True))):
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assert_inconsistent_receipt(
+                        lambda c: c.update({key: value}), "executable facts")
+            with self.subTest(missing=key):
+                self.assert_inconsistent_receipt(lambda c: c.pop(key), "executable facts")
 
     def test_shared_cycle_pins_and_executable_identity(self):
         prefix, before, old, new, report_sha = self.shared_cycle()
