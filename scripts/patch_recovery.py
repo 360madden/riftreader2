@@ -48,6 +48,11 @@ def read_json(path, expected=_UNPINNED):
                 f"Invalid expected SHA-256: {path}")
         require(actual == expected.lower(), f"SHA-256 mismatch: {path}")
 
+    return decode_evidence(raw, path), actual
+
+
+def decode_evidence(raw, path):
+    """Use the same strict JSON rules for retained files and helper stdout."""
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -69,7 +74,7 @@ def read_json(path, expected=_UNPINNED):
     except RecursionError as exc:
         raise ValueError(f"Evidence JSON nesting too deep: {path}") from exc
     require(isinstance(value, dict), f"Evidence JSON must be an object: {path}")
-    return value, actual
+    return value
 
 
 def run_command(argv, cwd, logs, label, *, timeout=120, accepted=(0,)):
@@ -264,12 +269,45 @@ def checkpoint_admission(cfg, host):
                 f"Invalid checkpoint SHA-256: {key}")
 
 
-def require_shared_verification(verified, old_exe, host):
+def require_shared_verification(verified, old_exe, host, before_sha):
     """Require an affirmative, correctly typed helper verification receipt."""
     require(isinstance(verified, dict) and verified.get("valid") is True and
             verified.get("phase") == "before" and verified.get("exe_sha256") == old_exe and
+            verified.get("manifest_sha256") == before_sha and
             isinstance(verified.get("host"), str) and verified["host"].upper() == host,
             "Shared pre-patch verification failed")
+
+
+def verify_shared_cycle(shared_before, prefix, before_sha, old_exe, host, logs):
+    """Bind the helper's full, read-only recomputation to RR2's bounded reads."""
+    shared = shared_before.parent
+    changes, changes_sha, a, a_sha, b, b_sha = read_shared_cycle(
+        shared, prefix, before_sha, old_exe)
+    pins = {"before": before_sha, "after-a": a_sha, "after-b": b_sha,
+            "consistency": changes["consistency_manifest_sha256"], "changes": changes_sha}
+
+    # The producer's verifier checks both complete reports, including per-file
+    # deltas, totals and capture order. Run it even for a just-produced cycle.
+    # Unlike 'compare --out', it does not add files to the shared checkout.
+    result = run_command([sys.executable, "-B", shared / "verify_cycle.py",
+                          "--before", shared_before, "--prefix", prefix,
+                          "--expected-evidence-host", host, "--expected-before-sha256", before_sha],
+                         shared, logs, "shared-audit")
+    receipt = decode_evidence(result.stdout, "shared-audit")
+    require(receipt.get("status") == "verified-stored-evidence" and
+            receipt.get("evidence_host") == receipt.get("verification_host") == host and
+            receipt.get("before_executable_sha256") == old_exe and
+            receipt.get("after_executable_sha256") == changes["after_executable_sha256"] and
+            receipt.get("manifest_sha256") == pins,
+            "Shared cycle audit identity or digest mismatch")
+    # Equality alone accepts False == 0 and 1.0 == 1 in either direction.
+    reported, audited = changes.get("counts"), receipt.get("counts")
+    require(all(isinstance(counts, dict) and
+                counts.keys() == {"added", "removed", "modified", "unchanged"} and
+                all(type(value) is int and value >= 0 for value in counts.values())
+                for counts in (reported, audited)) and reported == audited,
+            "Shared cycle audit counts mismatch")
+    return changes, changes_sha, a, a_sha, b, b_sha
 
 
 def recover(checkpoint, attempt, reuse=None, *, root=ROOT):
@@ -280,7 +318,8 @@ def recover(checkpoint, attempt, reuse=None, *, root=ROOT):
     cfg, cfg_sha = read_json(checkpoint)
     host = socket.gethostname().upper()
     checkpoint_admission(cfg, host)
-    shared_before = Path(cfg["sharedBefore"])
+    # Helper subprocesses run in the shared checkout, not the caller's cwd.
+    shared_before = Path(cfg["sharedBefore"]).absolute()
     shared = shared_before.parent
     before_path = root / cfg["rr2Before"]
     baseline, baseline_sha = read_json(before_path, cfg["rr2BeforeSha256"])
@@ -307,6 +346,8 @@ def recover(checkpoint, attempt, reuse=None, *, root=ROOT):
             "RR2 baseline checkout mismatch")
     require(all(p.exists() for p in sources.values()), "Required RR2 source missing")
 
+    require((shared / "verify_cycle.py").is_file(),
+            "Update Helper verify_cycle.py is required before starting patch recovery")
     output = root / "artifacts" / "patch-recovery" / attempt
     output.mkdir(parents=True, exist_ok=False)
     logs = output / "logs"
@@ -319,8 +360,8 @@ def recover(checkpoint, attempt, reuse=None, *, root=ROOT):
 
     verify = run_command([python, "-B", helper, "verify", shared_before,
                           "--expected-sha256", shared_sha], shared, logs, "shared-verify")
-    verified = json.loads(verify.stdout)
-    require_shared_verification(verified, old_exe, host)
+    verified = decode_evidence(verify.stdout, "shared-verify")
+    require_shared_verification(verified, old_exe, host, shared_sha)
     sdk = run_command([dotnet, "--version"], root, logs, "sdk")
     require(sdk.stdout.decode().strip() == cfg["sdkVersion"], "Incorrect .NET SDK")
     run_command([dotnet, "build", project, "-c", "Release", "-p:RestoreLockedMode=true"],
@@ -334,30 +375,10 @@ def recover(checkpoint, attempt, reuse=None, *, root=ROOT):
         run_command([python, "-B", shared / "post_patch.py", "--expected-host", host,
                      "--before", shared_before, "--expected-before-sha256", shared_sha,
                      "--prefix", prefix], shared, logs, "shared-capture", timeout=480)
-    changes, changes_sha, a, a_sha, b, b_sha = read_shared_cycle(
-        shared, prefix, shared_sha, old_exe)
-    require(changes["host"].upper() == host and Path(changes["root"]) == game.parent,
+    changes, changes_sha, a, a_sha, b, b_sha = verify_shared_cycle(
+        shared_before, prefix, shared_sha, old_exe, host, logs)
+    require(changes["host"] == host and Path(changes["root"]) == game.parent,
             "Wrong shared recovery source")
-
-    if reuse:
-        # Revalidate the reused evidence with the authoritative helper; avoid
-        # rehashing the installation but never trust an unlinked report alone.
-        for label, left, left_sha, same in (
-            ("consistency", a, a_sha, True), ("changes", shared_before, shared_sha, False)
-        ):
-            dest = shared / f"rr2-{attempt}-recheck-{label}.json"
-            args = [python, "-B", helper, "compare", "--before", left, "--after", b,
-                    "--expected-before-sha256", left_sha, "--expected-after-sha256", b_sha,
-                    "--out", dest]
-            if same:
-                args.append("--consistency")
-            run_command(args, shared, logs, f"recheck-{label}")
-            replay, _ = read_json(dest)
-            original, _ = read_json(shared / f"{prefix}-{label}.json")
-            require(all(replay[k] == original[k] for k in (
-                "host", "root", "before_utc", "after_utc", "counts", "changes",
-                "before_executable_sha256", "after_executable_sha256")),
-                f"Reused shared {label} report disagrees with recomputation")
 
     shared_after, _ = read_json(b, b_sha)
     expected_new = changes["after_executable_sha256"]
