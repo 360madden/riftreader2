@@ -326,6 +326,34 @@ def _validated_cursor(raw, document=None, identity=None):
         return None
 
 
+def _preserve_rejected_progress(directory, raw):
+    """Keep the original bytes for diagnosis, never as a resumable JSON slot."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    # A retry after failed promotion should reuse the same durable copy.
+    rejected = directory / f"rejected-{hashlib.sha256(raw).hexdigest()}.bin"
+    previous = _read_if_present(rejected)
+    if previous == raw:
+        return
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix="rejected-", suffix=".bin", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Publish without replacing an edited diagnostic, including one
+        # created since the check above. The unique .bin is itself a valid
+        # backup if the volume cannot create hard links.
+        try:
+            os.link(temporary, rejected)
+        except OSError:
+            temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def _require_unchanged(path, original):
     if _read_if_present(path) != original:
         raise ProgressError("Checkpoint changed during route switch")
@@ -346,6 +374,8 @@ def select_route_progress(active_path, archive_dir, document, identity):
         old_slot.parent.mkdir(parents=True, exist_ok=True)
         _require_unchanged(active, raw)
         write_json_atomic(old_slot, json.loads(raw))
+    elif raw is not None:
+        _preserve_rejected_progress(archive_dir, raw)
 
     incoming = _read_if_present(destination) if destination is not None else None
     selected = _validated_cursor(incoming, document, identity)

@@ -348,6 +348,70 @@ class RouteSelectionTests(unittest.TestCase):
                 self.select(self.other)
         self.assertEqual(2, RouteProgress.load(self.active, ROUTE, IDENTITY).next_index)
 
+    def test_invalid_active_is_preserved_verbatim_outside_resume_slots(self):
+        original = self.active.read_bytes()
+        rejected = [b'{"nextIndex":0,' + original[1:], b'{"unexpected":"\xff"}']
+        for raw, owner in zip(rejected, [IDENTITY, None]):
+            self.active.write_bytes(raw)
+            self.assertIsNone(self.select(ROUTE, owner))
+            self.assertFalse(self.active.exists())
+        self.assertIsNone(self.select(ROUTE))
+        self.assertFalse(self.active.exists())
+        self.assertEqual([], list(self.archive.glob("*.json")))
+        self.assertCountEqual(rejected, [p.read_bytes() for p in self.archive.glob("rejected-*.bin")])
+
+    def test_invalid_active_does_not_block_a_valid_archived_route(self):
+        original = self.active.read_bytes()
+        self.select(self.other)
+        damaged = b'{"nextIndex":'
+        self.active.write_bytes(damaged)
+        self.assertEqual(1, self.select(ROUTE).next_index)
+        self.assertEqual(original, self.active.read_bytes())
+        copy, = self.archive.glob("rejected-*.bin")
+        self.assertEqual(damaged, copy.read_bytes())
+
+    def test_failed_preservation_keeps_damaged_active_and_valid_archive(self):
+        original = self.active.read_bytes()
+        self.select(self.other)
+        damaged = b'{"nextIndex":'
+        self.active.write_bytes(damaged)
+        with patch("scripts.waypoint_progress.os.fsync", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self.select(ROUTE)
+        self.assertEqual(damaged, self.active.read_bytes())
+        self.assertEqual([original], [p.read_bytes() for p in self.archive.iterdir()])
+        self.assertEqual(1, self.select(ROUTE).next_index)
+
+    def test_repaired_active_during_preservation_is_never_removed(self):
+        repaired = self.active.read_bytes()
+        self.active.write_bytes(b'{"nextIndex":')
+        with patch("scripts.waypoint_progress.os.fsync", side_effect=lambda fd: self.active.write_bytes(repaired)):
+            with self.assertRaisesRegex(ProgressError, "changed during route switch"):
+                self.select(self.other)
+        self.assertEqual(repaired, self.active.read_bytes())
+
+    def test_rejected_progress_retry_reuses_copy_and_preserves_edited_diagnostic(self):
+        self.select(self.other)
+        damaged = b'{"nextIndex":'
+        self.active.write_bytes(damaged)
+        replace = os.replace
+
+        def fail_promotion(source, target):
+            if target == self.active:
+                raise OSError("file in use")
+            return replace(source, target)
+
+        with patch("scripts.waypoint_progress.os.replace", side_effect=fail_promotion):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "file in use"):
+                    self.select(ROUTE)
+        self.assertEqual(damaged, self.active.read_bytes())
+        copy, = self.archive.glob("rejected-*.bin")
+        self.assertEqual(damaged, copy.read_bytes())
+        copy.write_bytes(b"edited")
+        self.assertEqual(1, self.select(ROUTE).next_index)
+        self.assertCountEqual([b"edited", damaged], [p.read_bytes() for p in self.archive.glob("rejected-*.bin")])
+
     def test_invalid_archive_never_promotes(self):
         self.select(self.other)
         slot, = self.archive.glob("*.json")
