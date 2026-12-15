@@ -96,6 +96,38 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual("near-waypoint-candidate", result["status"])
         self.assertFalse(result["replanSuggested"])
 
+    def test_endpoint_rounding_matches_replay_without_expanding_the_goal(self):
+        # 10 - 9.7 rounds above .30. The native arrival check and retained
+        # replay accept the boundary separately on the plane and in height.
+        document = {"waypoints": [["start", 6, 0], ["end", 10, 0]], "heights": [10, 10]}
+        self.route = RouteProgress(document, identity=self.route.identity)
+        self.route.begin({"x": 6, "y": 10, "z": 0})
+        self.route.confirm_arrival(0, self.route.ordered_points[0])
+        for x, y, near in ((9.7, 10.5, True), (10.3, 9.5, True),
+                           (9.7 - 2e-9, 10, False), (9.7, 10.5 + 2e-9, False)):
+            with self.subTest(x=x, y=y):
+                result = self.assess([(x, y, 0)] * 4)
+                self.assertEqual("near-waypoint-candidate" if near else "stalled-candidate",
+                                 result["status"])
+                self.assertEqual(not near, result["replanSuggested"])
+
+    def test_progress_boundary_is_consistent_for_stall_and_net_motion(self):
+        # 1.15 - 1 rounds below .15. Both the diameter and the projected
+        # displacement must credit the same movement.
+        for x, forward in ((1.15, True), (1.15 - 2e-9, False)):
+            with self.subTest(x=x):
+                result = self.assess([(v, 10, 0) for v in (1, 1, 1, x)])
+                self.assertEqual("forward-progress-candidate" if forward else "stalled-candidate",
+                                 result["status"])
+                self.assertEqual(forward, result["stationaryTailCandidate"] is None)
+                self.assertEqual(not forward, result["replanSuggested"])
+
+        # A fixed absolute tolerance must not turn zero movement into
+        # progress at small configured thresholds.
+        still = window(self.route, [(1, 10, 0)] * 4)
+        result = assess_leg_feedback(self.route, still, translation_expected=True, min_progress=1e-10)
+        self.assertEqual("stalled-candidate", result["status"])
+
     def test_off_corridor_and_wrong_floor_are_distinct(self):
         result = self.assess([(1, 10, .8)]*4)
         self.assertEqual("off-corridor-candidate", result["status"])
