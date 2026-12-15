@@ -1,4 +1,5 @@
 """Offline local planner regressions. Real Watch mesh acceptance is separate."""
+import argparse
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -80,6 +81,34 @@ class LocalPlanTests(unittest.TestCase):
                 value["status"] = value["plannerResult"]["status"] = "partial"
         self.change = change
         self.assertEqual(0, self.plan()["selected"]["index"])
+
+    def test_negative_x_reaches_saved_mesh_query_as_a_coordinate(self):
+        self.start = [-4, 1, 2]
+        self.goals = [[-2.5, 1, 2], [-1, 1, 2]]
+        # Match the peer's argparse handling of comma-separated XYZ values.
+        parser = argparse.ArgumentParser(exit_on_error=False)
+        parser.add_argument("--from", dest="start", type=local._xyz, required=True)
+        parser.add_argument("--to", dest="goal", type=local._xyz, required=True)
+
+        def query(args, **kwargs):
+            coords, _ = parser.parse_known_args(args[5:])
+            self.assertEqual(self.start, coords.start)
+            self.assertEqual(self.goals[self.calls], coords.goal)
+            return self.runner(args, **kwargs)
+
+        result = self.plan(runner=query)
+        self.assertEqual(2, self.calls)
+        self.assertEqual(1, result["selected"]["index"])
+
+    def test_null_surface_does_not_discard_other_complete_approach(self):
+        def change(index, value):
+            if index == 1:
+                value["plannerResult"]["surfaceFollowing"] = None
+        self.change = change
+        result = self.plan()
+        self.assertEqual(0, result["selected"]["index"])
+        self.assertEqual("unavailable", result["alternatives"][1]["status"])
+        self.assertIn("surface-path-incomplete", result["alternatives"][1]["reason"])
 
     def test_complete_path_with_excessive_snap_is_refused(self):
         def change(index, value):
@@ -193,10 +222,9 @@ class LocalPlanTests(unittest.TestCase):
                 self.plan(**override)
         self.assertEqual(0, self.calls)
 
-    def test_obstacle_receipt_and_scope_boundary(self):
-        layer = {"path": str(self.root/"obstacles.json"), "sha256": "A"*64}
-        points = [self.start, self.goals[0]]
-        result = {
+    def obstacle_receipt(self, layer, goal):
+        points = [self.start, goal]
+        return {
             "schema": "riftworld.obstacle-aware-route/1", "area": "A",
             "requestedStartXYZ": points[0], "requestedGoalXYZ": points[1],
             "obstacles": {"descriptor": layer["path"], "sha256": layer["sha256"], "obstacleLayerId": "layer"},
@@ -217,10 +245,59 @@ class LocalPlanTests(unittest.TestCase):
                 "traversalVerified": False, "status": "projection-only-not-in-verified-route"}
                 for name, point in zip(("start", "goal"), points)},
         }
+
+    def test_mapped_obstacles_keep_good_alternate_and_explain_rejections(self):
+        # Exercise the same on-disk publication and ranking path as the peer
+        # planner. Neither a broken verification nor missing coverage is clear.
+        layer = self.root / "obstacles.json"
+        layer.write_text("{}", encoding="utf-8")
+        source = local.shared._reference(layer)
+        goals = self.goals + [[4, 1, 2]]
+
+        def query(args, **kwargs):
+            goal = json.loads(args[7])
+            route = self.obstacle_receipt(source, goal)
+            folder = Path(args[8])
+            folder.mkdir()
+            code = 0
+            if goal == goals[0]:
+                route["verification"] = None
+            elif goal == goals[1]:
+                route.update(status="unavailable", coverageStatus="unknown",
+                             obstacleCleared=False, reason="unknown-coverage-requires-explicit-diagnostic-opt-in")
+                code = 2
+            route["routeId"] = local.shared._identity(route)
+            (folder / "route.json").write_text(json.dumps(route), encoding="utf-8")
+            return subprocess.CompletedProcess(args, code, "", "")
+
+        result = self.plan(patch=None, build=None, obstacles=layer, area="A", goals=goals, runner=query)
+        self.assertEqual(2, result["selected"]["index"])
+        self.assertIn("verification", result["alternatives"][0]["reason"])
+        self.assertIn("unknown-coverage", result["alternatives"][1]["reason"])
+        self.assertFalse(result["inputSent"])
+        self.assertFalse(result["movementEligible"])
+
+    def test_obstacle_receipt_and_scope_boundary(self):
+        layer = {"path": str(self.root/"obstacles.json"), "sha256": "A"*64}
+        points = [self.start, self.goals[0]]
+        result = self.obstacle_receipt(layer, self.goals[0])
+
         def check(value):
             value["routeId"] = local.shared._identity({k: v for k, v in value.items() if k != "routeId"})
             return local._obstacle_candidate(value, *points, layer, "A", .3, .5)
         self.assertEqual((2.0, 2.0), check(result))
+        for field in ("coverage", "obstacles", "physicalAgentProfile", "plannerResult", "endpointConnectors"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check(dict(result, **{field: None}))
+        bad = deepcopy(result)
+        del bad["obstacles"]["obstacleLayerId"], bad["verification"]["obstacleLayerId"]
+        with self.assertRaisesRegex(ValueError, "source"):
+            check(bad)
+        bad = deepcopy(result)
+        bad["verification"]["capsule"]["agentRadius"] = True
+        bad["physicalAgentProfile"]["agent_radius"] = 1
+        with self.assertRaisesRegex(ValueError, "verification"):
+            check(bad)
         bad = deepcopy(result)
         bad.update(coverageStatus="unknown", obstacleCleared=False)
         with self.assertRaisesRegex(ValueError, "coverage"):

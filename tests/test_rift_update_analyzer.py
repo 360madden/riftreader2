@@ -204,6 +204,23 @@ class UpdateAnalyzerTests(unittest.TestCase):
                              "--out", out, expected=3)
                 self.assertFalse(out.exists())
 
+    def test_single_file_snapshot_must_match_recorded_origin(self):
+        source = self.write("game/other.bin", "same")
+        before = self.capture("before", ("game", source))
+        original = json.loads(before.read_text(encoding="utf-8"))
+        fact = original["Files"]["game/other.bin"]
+        for label, key in (("false-exe", "game/rift_x64.exe"),
+                           ("nested", "game/sub/other.bin")):
+            with self.subTest(label=label):
+                doc = dict(original, Files={key: fact})
+                invalid = self.write(f"{label}.json", json.dumps(doc))
+                out = self.root / f"{label}-result.json"
+                # Comparing a malformed snapshot with itself would otherwise
+                # silently produce an unchanged result with invented coverage.
+                self.run_cli("compare", "--before", invalid, "--after", invalid,
+                             "--out", out, expected=3)
+                self.assertFalse(out.exists())
+
     def test_rejects_nested_case_insensitive_duplicate_json_properties(self):
         src = self.write("source/data.txt", "data")
         before = self.capture("before", ("saved", src.parent))

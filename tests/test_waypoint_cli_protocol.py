@@ -193,6 +193,63 @@ def test_orphaned_response_is_not_a_success_or_a_new_request(tmp_path):
     assert not (server.path / 'requests' / 'one.json').exists()
 
 
+def test_orphaned_acceptance_cannot_rebind_a_pending_result(tmp_path):
+    server = p.LocalSessionServer(root=tmp_path)
+    original = message(server, 'one', command='route.save')
+    original['arguments'] = {'name': 'first'}
+    path = server.path / 'requests' / 'one.json'
+    p._write_once(path, original)
+    server.poll(lambda *args: p.Deferred())
+    path.unlink()  # The original work is still pending, but its arguments are lost.
+
+    with pytest.raises(p.CliError) as caught:
+        p.request(server.descriptor, 'route.save', {'name': 'second'}, timeout=0, request_id='one')
+    assert (caught.value.code, caught.value.exit_code) == ('outcome-unknown', 5)
+    assert not path.exists()
+    assert server.complete('one', {'ok': True, 'data': {'saved': 'first'}})
+    with pytest.raises(p.CliError) as caught:
+        p.request(server.descriptor, 'route.save', {'name': 'second'}, timeout=0, request_id='one')
+    assert caught.value.code == 'invalid-response'
+    assert response(server, 'one')['data']['saved'] == 'first'
+
+
+def test_retry_with_existing_request_only_reads_the_result(tmp_path, monkeypatch):
+    server = p.LocalSessionServer(root=tmp_path)
+    submit(server, 'one')
+    server.poll(lambda *args: {'ok': True})
+
+    def reject_publication(*args):
+        raise AssertionError('A known request must never be published again')
+
+    monkeypatch.setattr(p, '_write_once', reject_publication)
+    assert p.request(server.descriptor, 'status', {}, request_id='one')['ok']
+
+
+def test_acceptance_collision_skips_dispatch_and_keeps_polling(tmp_path, monkeypatch):
+    server = p.LocalSessionServer(root=tmp_path)
+    for rid in ('existing', 'racing', 'valid'):
+        submit(server, rid)
+    submit(server, 'expired', deadline=p._now() - dt.timedelta(seconds=1))
+    accepted = server.path / 'accepted'
+    for rid in ('existing', 'expired'):
+        p._write_once(accepted / (rid + '.json'), {'status': 'accepted'})
+    publish = p._write_once
+
+    def race(path, value):
+        if path == accepted / 'racing.json':
+            publish(path, value)
+        publish(path, value)
+
+    monkeypatch.setattr(p, '_write_once', race)
+    calls = []
+    server.poll(lambda op, args, rid: calls.append(rid) or {'ok': True})
+    assert calls == ['valid']
+    assert response(server, 'valid')['ok'] is True
+    for rid in ('existing', 'expired', 'racing'):
+        assert not server.complete(rid, {'ok': True})
+        assert not (server.path / 'responses' / (rid + '.json')).exists()
+
+
 def test_malformed_mail_does_not_block_other_requests_or_report_success(tmp_path):
     server = p.LocalSessionServer(root=tmp_path)
     for rid, raw in [('overflow', '{"x":1e999}'), ('duplicate', '{"x":1,"x":2}')]:
@@ -231,6 +288,21 @@ def test_wrong_identity_and_nonfinite_are_rejected(tmp_path):
     server.poll(lambda *args: pytest.fail('invalid request dispatched'))
     assert response(server, 'wrong')['error']['code'] == 'invalid-request'
     assert response(server, 'nan')['error']['code'] == 'invalid-request'
+
+
+def test_unpaired_command_surrogates_do_not_interrupt_mailbox_poll(tmp_path):
+    server = p.LocalSessionServer(root=tmp_path)
+    for rid, command in [('a', '\ud800'), ('b', 'bad\udfff'), ('valid', 'note-\U0001f9ed')]:
+        path = server.path / 'requests' / (rid + '.json')
+        path.write_text(json.dumps(message(server, rid, command)), encoding='utf-8')
+    calls = []
+    server.poll(lambda op, args, rid: calls.append(op) or {'ok': True})
+    assert calls == ['note-\U0001f9ed']
+    for rid in ('a', 'b'):
+        assert response(server, rid)['error']['code'] == 'invalid-request'
+        assert not (server.path / 'accepted' / (rid + '.json')).exists()
+    assert response(server, 'valid')['ok']
+    assert not server.pending
 
 
 def test_busy_result_and_poll_limit(tmp_path):

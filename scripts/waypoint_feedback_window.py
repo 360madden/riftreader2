@@ -25,6 +25,13 @@ def _finite(value):
         return False
 
 
+def _meets_progress(distance, threshold):
+    # Subtracting world coordinates can round an exact step just below
+    # the threshold. Use the same comparison for spread and net progress.
+    # Relative tolerance keeps zero below even a very small threshold.
+    return distance >= threshold or math.isclose(distance, threshold, rel_tol=1e-9)
+
+
 def _stationary_tail(positions, times, distances, duration, threshold):
     """Find the longest stationary suffix, including its first observed pose.
 
@@ -38,7 +45,7 @@ def _stationary_tail(positions, times, distances, duration, threshold):
         p = positions[start - 1]
         spread = max(math.hypot(p["x"] - q["x"], p["z"] - q["z"])
                      for q in positions[start:])
-        if spread >= threshold:
+        if _meets_progress(spread, threshold):
             break
         diameter = max(diameter, spread)
         start -= 1
@@ -127,7 +134,9 @@ def assess_leg_feedback(cursor, samples, *, translation_expected,
     # Use the already examined goal.
     last = positions[-1]
     # Being near a waypoint is not a confirmed arrival and cannot advance it.
-    if math.hypot(last["x"]-goal["x"], last["z"]-goal["z"]) <= .30 and abs(last["y"]-goal["y"]) <= .50:
+    # Match the separate tolerances in continuous_move and retained replay.
+    if (math.hypot(last["x"]-goal["x"], last["z"]-goal["z"]) <= .30 + 1e-9
+            and abs(last["y"]-goal["y"]) <= .50 + 1e-9):
         return dict(result, status="near-waypoint-candidate")
     if not translation_expected:
         return dict(result, status="translation-not-expected")
@@ -137,6 +146,6 @@ def assess_leg_feedback(cursor, samples, *, translation_expected,
     if tail is not None:
         return dict(result, status="stalled-candidate", replanSuggested=True,
                     stationaryTailCandidate=tail)
-    if progress >= min_progress:
+    if _meets_progress(progress, min_progress):
         return dict(result, status="forward-progress-candidate")
     return dict(result, status="no-net-progress-candidate", replanSuggested=True)

@@ -493,8 +493,9 @@ internal static class Program
         foreach (var (key, fact) in facts)
             counts[ValidateFact(key, fact, sources)]++;
         foreach (var source in sources.Values)
-            if (source.Kind == "file" && counts[source.Group] != 1)
-                throw new InvalidDataException("File source must contain exactly one file fact: " + source.Group);
+            if (source.Kind == "file" &&
+                (counts[source.Group] != 1 || !facts.ContainsKey(SingleFileKey(source))))
+                throw new InvalidDataException("File source must contain exactly one matching file fact: " + source.Group);
     }
 
     // File sources always supply exactly one logical key, even if the

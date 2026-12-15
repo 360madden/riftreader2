@@ -188,6 +188,30 @@ class ReplayTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.assess(data)
 
+    def test_halt_rejects_recovery_in_any_retained_copy_even_after_successful_release(self):
+        data = fixture()
+        run = data[2]
+        run["inputRecovery"] = run["failure"]["inputRecovery"] = None
+        run["events"] = [{"status": "moving"}, dict(run["failure"])]
+        self.assertEqual("stalled-candidate", self.assess(data)["status"])
+        for section, source in (("run", run), ("failure", run["failure"]), ("event", run["events"][-1])):
+            for value in ({"kind": "native-continuous-move-recovery", "releaseSucceeded": True},
+                          {"kind": "native-continuous-move-recovery", "releaseSucceeded": False},
+                          False, {}):
+                with self.subTest(section=section, value=value):
+                    source["inputRecovery"] = value
+                    with self.assertRaisesRegex(ValueError, "input-recovery"):
+                        self.assess(data)
+                source["inputRecovery"] = None
+
+    def test_retained_event_history_must_be_an_array_of_objects_if_present(self):
+        for events in (None, {}, [None], ["halted"]):
+            with self.subTest(events=events):
+                data = fixture()
+                data[2]["events"] = events
+                with self.assertRaisesRegex(ValueError, "event-history"):
+                    self.assess(data)
+
     def test_endpoint_limits_are_separate_and_arrival_requires_final_geometry(self):
         data = fixture()
         run, native = data[2:]
@@ -209,6 +233,9 @@ class ReplayTests(unittest.TestCase):
         self.assertFalse(result["replanSuggested"])
         self.assertFalse(result["inputSent"])
         self.assertEqual("arrived", result["nativeOutcome"])
+        run["inputRecovery"] = {"kind": "native-continuous-move-recovery", "releaseSucceeded": True}
+        with self.assertRaisesRegex(ValueError, "input-recovery"):
+            self.assess(data)
 
     def test_dotnet_tick_order_and_exact_hold_boundaries(self):
         data = fixture()

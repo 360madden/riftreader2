@@ -70,6 +70,16 @@ def _check_outcome(run, native):
             raise ValueError("inconsistent-halt-receipt")
     elif run.get("status") != "completed" or failure is not None:
         raise ValueError("STOP-or-unqualified-outcome")
+    # move_to records recovery only after rejecting the native receipt.
+    # Even successful key release cannot restore trust in that move. The
+    # producer also copies the failure into the retained event history.
+    events = run.get("events", [])
+    if not isinstance(events, list) or any(not isinstance(e, dict) for e in events):
+        raise ValueError("invalid-retained-event-history")
+    if (run.get("inputRecovery") is not None
+            or (failure or {}).get("inputRecovery") is not None
+            or any(e.get("inputRecovery") is not None for e in events)):
+        raise ValueError("untrusted-move-input-recovery")
     if run.get("inputReceiptPresent", True) is not True:
         raise ValueError("native-receipt-not-present")
     verification = run.get("stopVerification")
