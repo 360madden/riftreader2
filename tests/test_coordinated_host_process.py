@@ -86,7 +86,11 @@ class HostProcessTests(unittest.TestCase):
         return child, marker
 
     def http(self, operation="status", body=None):
-        c = http.client.HTTPConnection("127.0.0.1", self.ui_port, timeout=.5)
+        # Status polling should fail quickly, but a real leased capture can wait
+        # for the host command deadline (8s) plus dispatch and journal overhead.
+        # Do not retry POSTs: the first request may already have executed.
+        timeout = .5 if body is None else 12.0
+        c = http.client.HTTPConnection("127.0.0.1", self.ui_port, timeout=timeout)
         try:
             c.request("GET" if body is None else "POST", "/api/" + operation,
                       None if body is None else json.dumps(body),
