@@ -2,11 +2,13 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace RiftUpdateAnalyzer;
 
 public sealed class FileFact
 {
+    [JsonRequired]
     public long Bytes { get; set; }
     public string Sha256 { get; set; } = "";
     public string ModifiedUtc { get; set; } = "";
@@ -17,11 +19,13 @@ public sealed class SourceFact
     public string Group { get; set; } = "";
     public string Origin { get; set; } = "";
     public string Kind { get; set; } = "";
+    [JsonRequired]
     public string Status { get; set; } = "present";
 }
 
 public sealed class Snapshot
 {
+    [JsonRequired]
     public int SchemaVersion { get; set; } = 1;
     public string Machine { get; set; } = "";
     public string CapturedUtc { get; set; } = "";
@@ -40,23 +44,32 @@ public sealed class FileDelta
 
 public sealed class Comparison
 {
+    [JsonRequired]
     public int SchemaVersion { get; set; } = 1;
     public string ComparedUtc { get; set; } = "";
     public string BeforeMachine { get; set; } = "";
     public string AfterMachine { get; set; } = "";
     public string BeforeCapturedUtc { get; set; } = "";
     public string AfterCapturedUtc { get; set; } = "";
+    [JsonRequired]
     public int BeforeFiles { get; set; }
+    [JsonRequired]
     public int AfterFiles { get; set; }
+    [JsonRequired]
     public int UnchangedFiles { get; set; }
     public string Scope { get; set; } = "Selected files only; unselected game assets are not compared";
     public List<SourceFact> BeforeSources { get; set; } = [];
     public List<SourceFact> AfterSources { get; set; } = [];
+    [JsonRequired]
     public List<FileDelta> Deltas { get; set; } = [];
     public bool? GameExecutableObserved { get; set; }
+    [JsonRequired]
     public bool SourceCoverageChanged { get; set; }
+    [JsonRequired]
     public bool GameExecutableChanged { get; set; }
+    [JsonRequired]
     public bool DataOnlyChangePossible { get; set; }
+    [JsonRequired]
     public bool RuntimeRequalificationRequired { get; set; }
 }
 
@@ -437,56 +450,148 @@ internal static class Program
             throw new InvalidDataException("Invalid or unsupported snapshot schema.");
         if (!DateTimeOffset.TryParse(snapshot.CapturedUtc, out _) || snapshot.Sources.Count == 0)
             throw new InvalidDataException("Snapshot capture timestamp or source coverage missing.");
+        var sources = ValidateSources(snapshot.Sources);
+        // Restore case-insensitive lookup after deserialization.
+        snapshot.Files = new SortedDictionary<string, FileFact>(snapshot.Files, StringComparer.OrdinalIgnoreCase);
+        ValidateFileKeys(snapshot.Files, sources);
+        return snapshot;
+    }
+
+    private static Dictionary<string, SourceFact> ValidateSources(List<SourceFact> rows)
+    {
+        if (rows is null || rows.Count == 0)
+            throw new InvalidDataException("Missing source coverage.");
         var sources = new Dictionary<string, SourceFact>(StringComparer.OrdinalIgnoreCase);
-        foreach (var source in snapshot.Sources)
+        foreach (var source in rows)
         {
             if (source is null || string.IsNullOrWhiteSpace(source.Group) || string.IsNullOrWhiteSpace(source.Origin) ||
                 source.Kind is not ("file" or "directory") || source.Status is not ("present" or "missing") ||
                 (source.Status == "missing" && source.Kind != "directory") || !sources.TryAdd(source.Group, source))
                 throw new InvalidDataException("Invalid or duplicate snapshot source.");
         }
-        // JSON deserialization may replace the initialized dictionary comparer.
-        // Restore case-insensitive lookup to match capture and union semantics.
-        snapshot.Files = new SortedDictionary<string, FileFact>(snapshot.Files, StringComparer.OrdinalIgnoreCase);
-        ValidateFileKeys(snapshot.Files, sources);
-        return snapshot;
+        return sources;
+    }
+
+    private static string ValidateFact(string key, FileFact fact, Dictionary<string, SourceFact> sources)
+    {
+        if (key.StartsWith('/') || key.Contains('\\') || key.Split('/').Length < 2 ||
+            key.Split('/').Any(p => p is "" or "." or ".."))
+            throw new InvalidDataException("Invalid manifest path: " + key);
+        var group = key.Split('/')[0];
+        if (!sources.TryGetValue(group, out var source) || source.Status != "present")
+            throw new InvalidDataException("File fact outside present source coverage: " + key);
+        if (fact is null || fact.Bytes < 0 || fact.Sha256 is null || fact.Sha256.Length != 64 ||
+            fact.Sha256.Any(c => !Uri.IsHexDigit(c)) ||
+            !DateTimeOffset.TryParse(fact.ModifiedUtc, out _))
+            throw new InvalidDataException("Invalid manifest file hash, length or timestamp: " + key);
+        return group;
     }
 
     private static void ValidateFileKeys(SortedDictionary<string, FileFact> facts, Dictionary<string, SourceFact> sources)
     {
         var counts = sources.Keys.ToDictionary(key => key, _ => 0, StringComparer.OrdinalIgnoreCase);
         foreach (var (key, fact) in facts)
-        {
-            if (key.StartsWith('/') || key.Contains('\\') || key.Split('/').Length < 2 ||
-                key.Split('/').Any(p => p is "" or "." or ".."))
-                throw new InvalidDataException("Invalid manifest path: " + key);
-            var group = key.Split('/')[0];
-            if (!sources.TryGetValue(group, out var source) || source.Status != "present")
-                throw new InvalidDataException("File fact outside present source coverage: " + key);
-            counts[group]++;
-            if (fact is null || fact.Bytes < 0 || fact.Sha256 is null || fact.Sha256.Length != 64 ||
-                fact.Sha256.Any(c => !Uri.IsHexDigit(c)) ||
-                !DateTimeOffset.TryParse(fact.ModifiedUtc, out _))
-                throw new InvalidDataException("Invalid manifest file hash, length or timestamp: " + key);
-        }
+            counts[ValidateFact(key, fact, sources)]++;
         foreach (var source in sources.Values)
             if (source.Kind == "file" && counts[source.Group] != 1)
                 throw new InvalidDataException("File source must contain exactly one file fact: " + source.Group);
     }
 
+    // File sources always supply exactly one logical key, even if the
+    // comparison omits it as unchanged. Do not open an archived host path.
+    private static string SingleFileKey(SourceFact source) =>
+        source.Group + "/" + source.Origin.Replace('\\', '/').Split('/')[^1];
+
+    private static void CheckDeltaSide(string key, FileFact fact, Dictionary<string, SourceFact> sources,
+        HashSet<string> changedFiles)
+    {
+        string group = ValidateFact(key, fact, sources);
+        if (sources[group].Kind == "file" &&
+            (!string.Equals(key, SingleFileKey(sources[group]), StringComparison.OrdinalIgnoreCase) ||
+             !changedFiles.Add(group)))
+            throw new InvalidDataException("Delta does not match its single-file source.");
+    }
+
     private static Comparison LoadComparison(string path)
     {
-        var comparison = ReadJson<Comparison>(path);
-        if (comparison.SchemaVersion != 1 || comparison.Deltas is null || comparison.Deltas.Count > MaxManifestEntries)
+        var c = ReadJson<Comparison>(path);
+        // A comparison contains deltas, not the unchanged file inventory. Check
+        // everything the report can substantiate before writing any conclusions.
+        if (c.SchemaVersion != 1 || c.Deltas is null || c.Deltas.Count > 2 * MaxManifestEntries ||
+            c.BeforeFiles is < 0 or > MaxManifestEntries || c.AfterFiles is < 0 or > MaxManifestEntries ||
+            c.UnchangedFiles is < 0 or > MaxManifestEntries || string.IsNullOrWhiteSpace(c.BeforeMachine) ||
+            !string.Equals(c.BeforeMachine, c.AfterMachine, StringComparison.OrdinalIgnoreCase) ||
+            !DateTimeOffset.TryParse(c.ComparedUtc, out _) || !DateTimeOffset.TryParse(c.BeforeCapturedUtc, out _) ||
+            !DateTimeOffset.TryParse(c.AfterCapturedUtc, out _) || string.IsNullOrWhiteSpace(c.Scope))
             throw new InvalidDataException("Invalid or unsupported comparison schema.");
+
+        var before = ValidateSources(c.BeforeSources);
+        var after = ValidateSources(c.AfterSources);
+        if (before.Count != after.Count || before.Any(x => !after.TryGetValue(x.Key, out var source) || source.Kind != x.Value.Kind) ||
+            c.SourceCoverageChanged != before.Any(x => x.Value.Status != after[x.Key].Status))
+            throw new InvalidDataException("Inconsistent comparison source coverage.");
+
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var delta in comparison.Deltas)
+        var oldFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var newFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int oldCount = c.UnchangedFiles, newCount = c.UnchangedFiles;
+        foreach (var delta in c.Deltas)
         {
-            if (string.IsNullOrEmpty(delta.Key) || !seen.Add(delta.Key) ||
-                delta.Kind is not ("added" or "removed" or "modified"))
+            if (delta is null || string.IsNullOrEmpty(delta.Key) || !seen.Add(delta.Key) ||
+                delta.Kind is not ("added" or "removed" or "modified") ||
+                (delta.Before is null) != (delta.Kind == "added") || (delta.After is null) != (delta.Kind == "removed"))
                 throw new InvalidDataException("Invalid comparison delta.");
+            if (delta.Before is not null)
+            {
+                CheckDeltaSide(delta.Key, delta.Before, before, oldFiles);
+                oldCount++;
+            }
+            if (delta.After is not null)
+            {
+                CheckDeltaSide(delta.Key, delta.After, after, newFiles);
+                newCount++;
+            }
+            if (delta.Before is not null && delta.After is not null && delta.Before.Bytes == delta.After.Bytes &&
+                string.Equals(delta.Before.Sha256, delta.After.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Modified delta contains identical content.");
         }
-        return comparison;
+
+        // A rename contributes one removed key and one added key. Unchanged
+        // file groups consume one slot each; only shared directories can add more.
+        int unchangedSingles = 0;
+        bool commonDirectory = false;
+        foreach (var (group, source) in before)
+        {
+            if (source.Kind == "directory")
+                commonDirectory |= source.Status == "present" && after[group].Status == "present";
+            else if (!oldFiles.Contains(group))
+            {
+                if (!string.Equals(SingleFileKey(source), SingleFileKey(after[group]), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Unreported file source rename.");
+                unchangedSingles++;
+            }
+        }
+        if (!oldFiles.SetEquals(newFiles) || c.UnchangedFiles < unchangedSingles ||
+            (!commonDirectory && c.UnchangedFiles != unchangedSingles))
+            throw new InvalidDataException("Comparison file counts disagree with source coverage.");
+
+        if (before.TryGetValue("game", out var single) && single.Kind == "file" && c.GameExecutableObserved.HasValue)
+        {
+            bool covered = string.Equals(SingleFileKey(single), ExeKey, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(SingleFileKey(after["game"]), ExeKey, StringComparison.OrdinalIgnoreCase);
+            if (covered != c.GameExecutableObserved.Value)
+                throw new InvalidDataException("Executable coverage disagrees with selected file.");
+        }
+        bool changed = seen.Count > 0 || c.SourceCoverageChanged;
+        bool exeDelta = seen.Contains(ExeKey);
+        if (oldCount != c.BeforeFiles || newCount != c.AfterFiles || c.RuntimeRequalificationRequired != changed ||
+            c.GameExecutableChanged != exeDelta || (exeDelta && c.GameExecutableObserved == false) ||
+            (c.GameExecutableObserved == true && !exeDelta &&
+                (c.UnchangedFiles == 0 || !before.TryGetValue("game", out var game) || game.Status != "present" ||
+                 after["game"].Status != "present" || (game.Kind == "directory" && c.UnchangedFiles == unchangedSingles))) ||
+            (c.GameExecutableObserved.HasValue && c.DataOnlyChangePossible != (c.GameExecutableObserved.Value && !exeDelta && changed)))
+            throw new InvalidDataException("Comparison totals or conclusions disagree with the recorded changes.");
+        return c;
     }
 
     private static T ReadJson<T>(string path)
@@ -567,9 +672,9 @@ internal static class Program
         sb.AppendLine("- Baseline captured UTC: " + c.BeforeCapturedUtc);
         sb.AppendLine("- Current captured UTC: " + c.AfterCapturedUtc);
         sb.AppendLine("- Coverage: " + c.Scope);
-        sb.AppendLine("- **Executable changed:** " + (c.GameExecutableObserved == false ? "NOT COVERED" : c.GameExecutableChanged ? "YES or missing" : "NO"));
+        sb.AppendLine("- **Executable changed:** " + (c.GameExecutableChanged ? "YES or missing" : c.GameExecutableObserved == true ? "NO" : "NOT COVERED"));
         sb.AppendLine("- **Source presence changed:** " + (c.SourceCoverageChanged ? "YES" : "NO"));
-        sb.AppendLine("- **Other selected files changed while executable stayed identical:** " + (c.DataOnlyChangePossible ? "YES" : "NO"));
+        sb.AppendLine("- **Other selected files changed while executable stayed identical:** " + (c.GameExecutableObserved is null ? "UNKNOWN" : c.DataOnlyChangePossible && c.Deltas.Count > 0 ? "YES" : "NO"));
         sb.AppendLine("- **Runtime/native-reader requalification:** " + (c.RuntimeRequalificationRequired ? "REQUIRED before trusting affected live readers" : "No selected-file differences; this is NOT proof of runtime compatibility"));
         sb.AppendLine();
         sb.AppendLine("## Change summary");

@@ -233,11 +233,96 @@ class UpdateAnalyzerTests(unittest.TestCase):
         result = self.compare(before, after, "data-only", expected=1)
         self.assertFalse(result["GameExecutableChanged"])
         self.assertTrue(result["DataOnlyChangePossible"])
+        self.run_cli("report", "--comparison", self.root / "data-only.json",
+                     "--out", self.root / "data-only.md", expected=1)
         postexe.write_text("different-binary", encoding="utf-8")
         changedexe = self.capture("changedexe", ("game", postexe), ("addon-tool", postaddon.parent))
         result = self.compare(before, changedexe, "binary-change", expected=1)
         self.assertTrue(result["GameExecutableChanged"])
         self.assertFalse(result["DataOnlyChangePossible"])
+
+    def test_report_rejects_incomplete_or_contradictory_evidence_without_writing(self):
+        exe = self.write("game/rift_x64.exe", "old")
+        before = self.capture("before", ("game", exe))
+        exe.write_text("new", encoding="utf-8")
+        after = self.capture("after", ("game", exe))
+        comparison = self.compare(before, after, expected=1)
+        self.run_cli("report", "--comparison", self.root / "comparison.json",
+                     "--out", self.root / "valid.md", expected=1)
+        for label, edit in (
+            ("empty", lambda c: c.clear()),
+            ("schema", lambda c: c.pop("SchemaVersion")),
+            ("count", lambda c: c.pop("UnchangedFiles")),
+            ("missing-deltas", lambda c: c.pop("Deltas")),
+            ("null-source-list", lambda c: c.update(BeforeSources=None)),
+            ("null-source", lambda c: c.update(AfterSources=[None])),
+            ("host", lambda c: c.update(AfterMachine="foreign-" + self.hostname)),
+            ("coverage", lambda c: c.update(SourceCoverageChanged=True)),
+            ("wrong-count", lambda c: c.update(BeforeFiles=2)),
+            ("negative", lambda c: c.update(UnchangedFiles=-1)),
+            ("empty-single-file", lambda c: c.update(Deltas=[], BeforeFiles=0, AfterFiles=0,
+                                                    GameExecutableChanged=False, GameExecutableObserved=False,
+                                                    RuntimeRequalificationRequired=False)),
+            ("null-delta", lambda c: c.update(Deltas=[None])),
+            ("bad-path", lambda c: c["Deltas"][0].update(Key="game/../x")),
+            ("bad-hash", lambda c: c["Deltas"][0]["Before"].update(Sha256="x")),
+            ("missing-size", lambda c: c["Deltas"][0]["After"].pop("Bytes")),
+            ("missing-fact", lambda c: c["Deltas"][0].update(After=None)),
+            ("identical", lambda c: c["Deltas"][0].update(After=c["Deltas"][0]["Before"])),
+            ("exe", lambda c: c.update(GameExecutableChanged=False)),
+            ("unobserved", lambda c: c.update(GameExecutableObserved=False)),
+            ("data-only", lambda c: c.update(DataOnlyChangePossible=True)),
+            ("requalification", lambda c: c.update(RuntimeRequalificationRequired=False)),
+        ):
+            with self.subTest(label=label):
+                doc = json.loads(json.dumps(comparison))
+                edit(doc)
+                bad = self.write(f"broken-{label}.json", json.dumps(doc))
+                report = self.root / f"broken-{label}.md"
+                result = self.run_cli("report", "--comparison", bad, "--out", report, expected=3)
+                self.assertIn("FAILED:", result.stderr)
+                self.assertFalse(report.exists())
+
+    def test_report_checks_single_file_coverage_and_allows_renaming(self):
+        old = self.write("left/a.bin", "same")
+        new = self.write("right/b.bin", "same")
+        saved = self.write("stable/file", "other")
+        before = self.capture("before", ("game", old), ("saved", saved))
+        after = self.capture("after", ("game", new), ("saved", saved))
+        result = self.compare(before, after, expected=1)
+        self.run_cli("report", "--comparison", self.root / "comparison.json",
+                     "--out", self.root / "rename.md", expected=1)
+        result.update(GameExecutableObserved=True, DataOnlyChangePossible=True)
+        invalid = self.write("false-coverage.json", json.dumps(result))
+        self.run_cli("report", "--comparison", invalid, "--out", self.root / "bad.md", expected=3)
+
+    def test_report_distinguishes_empty_directory_loss_from_changed_files(self):
+        exe = self.write("game/rift_x64.exe", "stable")
+        empty = self.root / "empty"
+        empty.mkdir()
+        before = self.capture("before", ("game", exe), ("addon", empty))
+        doc = json.loads(before.read_text(encoding="utf-8"))
+        doc["Sources"][1]["Status"] = "missing"
+        after = self.write("after.json", json.dumps(doc))
+        self.compare(before, after, expected=1)
+        out = self.root / "coverage.md"
+        self.run_cli("report", "--comparison", self.root / "comparison.json", "--out", out, expected=1)
+        report = out.read_text(encoding="utf-8")
+        self.assertIn("Source presence changed:** YES", report)
+        self.assertIn("Other selected files changed while executable stayed identical:** NO", report)
+
+    def test_report_legacy_coverage_never_claims_unchanged_executable(self):
+        source = self.write("source/file.txt", "same")
+        before = self.capture("before", ("saved", source.parent))
+        comparison = self.compare(before, before)
+        comparison.pop("GameExecutableObserved")
+        legacy = self.write("legacy.json", json.dumps(comparison))
+        out = self.root / "legacy.md"
+        self.run_cli("report", "--comparison", legacy, "--out", out)
+        self.assertIn("Executable changed:** NOT COVERED", out.read_text(encoding="utf-8"))
+        comparison.update(GameExecutableObserved=True)
+        invalid = self.write("impossible.json", json.dumps(comparison))
+        self.run_cli("report", "--comparison", invalid, "--out", self.root / "bad.md", expected=3)
 
     def test_end_to_end_run_generates_four_artifacts(self):
         baseline = self.root / "prepatch"
