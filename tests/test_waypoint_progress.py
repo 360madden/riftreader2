@@ -214,6 +214,41 @@ class ProgressTests(unittest.TestCase):
             with self.assertRaises(ProgressError):
                 RouteProgress.load(path, ROUTE, IDENTITY)
 
+    def test_checkpoint_start_must_be_admissible_before_restoring_index(self):
+        route = {**ROUTE, "heights": [10, 11, 12]}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "progress.json"
+            p = RouteProgress(route, identity=IDENTITY)
+            p.begin({"x": .5, "y": 10, "z": 0}, pass_through=True)
+            p.save(path)
+            self.assertEqual(p.start, RouteProgress.load(path, route, IDENTITY).start)
+            doc = json.loads(path.read_bytes())
+            for index, start in [(0, {"x": -20, "y": 10, "z": 0}),
+                                 (1, {"x": 0, "z": 0}),
+                                 (3, {"x": 0, "y": 12, "z": 0})]:
+                with self.subTest(index=index):
+                    write_json_atomic(path, dict(doc, nextIndex=index, start=start))
+                    with self.assertRaises(ProgressError):
+                        RouteProgress.load(path, route, IDENTITY)
+
+    def test_reverse_checkpoint_start_respects_guide_stop_and_route_budget(self):
+        for kind, length, accepted in [("pass", 4, True), ("stop", 4, False),
+                                       ("pass", MAX_ROUTE_DISTANCE, False)]:
+            route = {"waypoints": [["A", length, 0], ["B", 0, 0]], "pointKinds": ["pass", kind]}
+            with self.subTest(kind=kind, length=length), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "progress.json"
+                p = RouteProgress(route, "reverse", IDENTITY)
+                p.begin({"x": 0, "z": 0})
+                p.save(path)
+                doc = json.loads(path.read_bytes())
+                doc["start"]["x"] = .4
+                write_json_atomic(path, doc)
+                if accepted:
+                    self.assertEqual(doc["start"], RouteProgress.load(path, route, IDENTITY).start)
+                else:
+                    with self.assertRaises(ProgressError):
+                        RouteProgress.load(path, route, IDENTITY)
+
     def test_checkpoint_round_trips_recording_metadata_and_heights(self):
         document = {**ROUTE, "heights": [10, 11, 12],
                     "recording": {"complete": True, "sources": ["native-report"], "sampleCount": 9}}
@@ -321,6 +356,39 @@ class RouteSelectionTests(unittest.TestCase):
         write_json_atomic(slot, corrupt)
         self.assertIsNone(self.select(ROUTE))
         self.assertFalse(self.active.exists())
+
+    def test_ambiguous_checkpoint_never_loads_or_promotes(self):
+        self.select(self.other)
+        slot, = self.archive.glob("*.json")
+        original = slot.read_bytes()
+        for raw in (b'{"nextIndex":0,' + original[1:],
+                    original.replace(b'"start":{', b'"start":{"x":99,'),
+                    b'{"extra":NaN,' + original[1:], b'{"extra":1e999,' + original[1:],
+                    b'{"unexpected":"\xff"}'):
+            with self.subTest(raw=raw):
+                self.assertNotEqual(original, raw)
+                slot.write_bytes(raw)
+                with self.assertRaises(ProgressError):
+                    RouteProgress.load(slot, ROUTE, IDENTITY)
+                self.assertIsNone(self.select(ROUTE))
+                self.assertFalse(self.active.exists())
+                self.assertEqual(raw, slot.read_bytes())
+
+    def test_decoder_recursion_is_a_checkpoint_failure(self):
+        self.select(self.other)
+        slot, = self.archive.glob("*.json")
+        loads = json.loads
+
+        def reject_checkpoint(raw, **kwargs):
+            if '"nextIndex"' in raw:
+                raise RecursionError
+            return loads(raw, **kwargs)
+
+        with patch("scripts.waypoint_progress.json.loads", side_effect=reject_checkpoint):
+            with self.assertRaises(ProgressError):
+                RouteProgress.load(slot, ROUTE, IDENTITY)
+            self.assertIsNone(self.select(ROUTE))
+        self.assertEqual(1, self.select(ROUTE).next_index)
 
     def test_promotion_failure_keeps_displaced_and_incoming_checkpoints(self):
         self.select(self.other)

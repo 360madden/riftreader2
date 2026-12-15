@@ -7,9 +7,10 @@ from pathlib import Path
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest.mock import patch
 
 from scripts.waypoint_progress import RouteProgress
-from scripts.waypoint_feedback_replay import assess_retained_leg, replay, main
+from scripts.waypoint_feedback_replay import assess_retained_leg, read_pinned, replay, main
 
 
 def fixture(moving=False):
@@ -164,6 +165,131 @@ class ReplayTests(unittest.TestCase):
             data[3]["keySendEvents"][0]["key"] = value
             with self.subTest(key=value), self.assertRaises(ValueError):
                 self.assess(data)
+
+    def test_halt_cannot_disguise_stop_or_contradict_release_and_receipt(self):
+        for section, key, value in (
+                ("failure", "originalReason", "operator STOP; native movement release verified"),
+                ("failure", "reason", "STOP requested; stationary check unavailable: timeout"),
+                ("failure", "originalReason", "Stopped after native arrival; native release verified"),
+                ("failure", "inputReleaseFault", True),
+                ("failure", "inputReceiptPath", "other"),
+                ("run", "inputReceiptPresent", False),
+                ("run", "inputReceiptPresent", 1),
+                ("run", "stopVerification", {"qualification": "Two native candidate poses after STOP; drift"}),
+                ("native", "reason", "operator-stop"),
+                ("native", "status", [])):
+            with self.subTest(section=section, key=key):
+                data = fixture()
+                run, native = data[2:]
+                run.update(inputReceiptPath="receipt", inputReceiptPresent=True)
+                run["failure"].update(inputReleaseFault=False, inputReceiptPath="receipt")
+                self.assertEqual("stalled-candidate", self.assess(data)["status"])
+                {"run": run, "native": native, "failure": run["failure"]}[section][key] = value
+                with self.assertRaises(ValueError):
+                    self.assess(data)
+
+    def test_endpoint_limits_are_separate_and_arrival_requires_final_geometry(self):
+        data = fixture()
+        run, native = data[2:]
+        native["path"][0].update(x=.29, y=10.49)
+        self.assess(data)
+        native["path"][0].update(y=10.51)
+        with self.assertRaisesRegex(ValueError, "start"):
+            self.assess(data)
+        native["path"][0].update(x=0, y=10)
+        run.update(status="completed", failure=None)
+        native.update(status="arrived", reason="arrived")
+        with self.assertRaisesRegex(ValueError, "arrival"):
+            self.assess(data)
+        # Arrival after release can coexist with a stationary in-hold segment.
+        final = dict(native["path"][-1], x=3.71, y=10.49, observedAtUtc="2026-11-27T10:00:02Z")
+        native["path"].append(final)
+        native.update(readCount=5, position={a: final[a] for a in "xyz"})
+        result = self.assess(data)
+        self.assertFalse(result["replanSuggested"])
+        self.assertFalse(result["inputSent"])
+        self.assertEqual("arrived", result["nativeOutcome"])
+
+    def test_dotnet_tick_order_and_exact_hold_boundaries(self):
+        data = fixture()
+        native = data[3]
+        down = native["keySendEvents"][0]
+        down.update(callStartedAtUtc="2026-11-27T10:00:00.1000002Z",
+                    callCompletedAtUtc="2026-11-27T10:00:00.1000001Z")
+        with self.assertRaisesRegex(ValueError, "call-window"):
+            self.assess(data)
+        down.update(callStartedAtUtc="2026-11-27T10:00:00Z",
+                    callCompletedAtUtc="2026-11-27T10:00:00.2000001Z")
+        self.assertEqual("insufficient-feedback", self.assess(data)["status"])
+        down.update(callCompletedAtUtc="2026-11-27T10:00:00.2000000Z")
+        native["path"][0]["observedAtUtc"] = "2026-11-27T11:00:00.2000001+01:00"
+        self.assertEqual("insufficient-feedback", self.assess(data)["status"])
+        native["path"][0]["observedAtUtc"] = "2026-11-27T11:00:00.2000000+01:00"
+        self.assertEqual("stalled-candidate", self.assess(data)["status"])
+        native["path"][0]["observedAtUtc"] = "2026-11-27T10:00:00.20000001Z"
+        with self.assertRaises(ValueError):
+            self.assess(data)
+
+    def test_stationary_tail_and_gaps_at_seventh_digit_precision(self):
+        data = fixture()
+        native = data[3]
+        native["keySendEvents"][1].update(callStartedAtUtc="2026-11-27T10:00:03Z",
+                                          callCompletedAtUtc="2026-11-27T10:00:04Z")
+        for stamps, expected in (
+                (["00.2", "00.6", "01.0", "01.5", "02.0", "02.5"], "stalled-candidate"),
+                (["00.2", "00.6", "01.05", "01.8", "02.55"], "stalled-candidate"),
+                (["00.2", "00.6", "01.05", "01.8000001", "02.55"], "insufficient-feedback"),
+                (["00.2", "00.6", "01.0", "01.5", "02.0", "02.4999999"], "forward-progress-candidate")):
+            with self.subTest(stamps=stamps):
+                native["path"] = [dict(native["path"][0], x=x, observedAtUtc="2026-11-27T10:00:" + t + "Z")
+                                  for t, x in zip(stamps, [0, .4, 2, 2, 2, 2])]
+                native.update(readCount=len(stamps), position={"x": 2, "y": 10, "z": 0})
+                before = copy.deepcopy(data)
+                result = self.assess(data)
+                self.assertEqual(expected, result["status"])
+                if expected == "stalled-candidate":
+                    self.assertEqual(2, result["stationaryTailCandidate"]["distanceAlong"])
+                    self.assertEqual(1.5, result["stationaryTailCandidate"]["durationSeconds"])
+                self.assertEqual(before, data)
+
+    def test_initial_guide_requires_an_ordered_matching_observation(self):
+        data = fixture()
+        native = data[3]
+        first = native["path"][0]
+        guide = {"index": 0, "name": "start", "position": {a: first[a] for a in "xyz"},
+                 "observedAtUtc": first["observedAtUtc"]}
+        self.assertFalse(self.assess(data)["initialGuideVerified"])
+        native["passedWaypoints"] = [guide]
+        self.assertTrue(self.assess(data)["initialGuideVerified"])
+        for invalid in ([guide, guide], [dict(guide, index=False)], [dict(guide, name="end")],
+                        [dict(guide, observedAtUtc=native["path"][1]["observedAtUtc"])],
+                        [dict(guide, position=dict(guide["position"], z=.01))],
+                        [dict(guide, observedAtUtc="2026-11-27T10:00:00.1000000Z")]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                native["passedWaypoints"] = invalid
+                self.assess(data)
+        native["passedWaypoints"] = [guide]
+        data[0]["pointKinds"] = ["stop", "pass"]
+        data[1]["routeHash"] = RouteProgress(data[0], identity=data[1]["identity"]).route_hash
+        with self.assertRaisesRegex(ValueError, "ambiguous-guide"):
+            self.assess(data)
+
+    def test_pinned_inputs_are_bounded_and_reject_nonfinite_and_deep_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            def read(raw):
+                path.write_bytes(raw)
+                return read_pinned(path, hashlib.sha256(raw).hexdigest())
+            for raw in (b'{"x":1e999}', b'{"x":NaN}', b'{"x":0,"x":1}'):
+                with self.subTest(raw=raw), self.assertRaises(ValueError):
+                    read(raw)
+            with patch("scripts.waypoint_feedback_replay.MAX_SOURCE_BYTES", 2):
+                self.assertEqual({}, read(b'{}'))
+                with self.assertRaisesRegex(ValueError, "size-limit"):
+                    read(b'{} ')
+            with patch.object(json, "loads", side_effect=RecursionError):
+                with self.assertRaisesRegex(ValueError, "nesting"):
+                    read(b'{}')
 
     def test_sparse_window_is_insufficient_not_stall(self):
         data = fixture()

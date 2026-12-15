@@ -43,9 +43,8 @@ def _require_route_progress(receipt, document, identity, expected_index, label):
             f"{label} route progress receipt is invalid: {exc}") from exc
     _required(cursor.direction == "forward" and cursor.next_index == expected_index,
               f"{label} route progress receipt is incomplete")
-    # _from_payload validates the saved cursor and route hash, but does not
-    # re-run begin()'s start-location admission. Do not accept a completed
-    # sidecar whose claimed origin was never on this route.
+    # The loader rechecks the original approach. Independently retain the
+    # mission's origin limits here even if playback tolerances later change.
     from math import hypot
     first = cursor._point(0)
     start = cursor.start

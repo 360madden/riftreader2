@@ -1,7 +1,9 @@
 """Historical, input-free replay of one retained continuous route leg.
 
 Requires hash-pinned route, checkpoint, externally pinned go run receipt and its single-record
-native input receipt. No source here establishes current identity or freshness.
+native input receipt. A matching initial guide may precede the assessed window.
+The status describes the held interval. nativeOutcome describes the whole receipt.
+No source here establishes current identity or freshness.
 """
 from __future__ import annotations
 
@@ -22,19 +24,80 @@ from scripts.waypoint_feedback_window import assess_leg_feedback
 from scripts.waypoint_progress import RouteProgress
 
 
+# Per file, with headroom for the run history surrounding a 64-sample leg.
+MAX_SOURCE_BYTES = 8 * 1024 * 1024
+
+
 def _number(value):
     if type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError("nonfinite-or-nonnumeric-value")
     return value
 
 
+_TICKS_PER_SECOND = 10_000_000
+
+
 def _stamp(value):
-    if not isinstance(value, str):
+    """Compare absolute instants to the native receipt's 100 ns precision."""
+    match = isinstance(value, str) and re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})"
+        r"(?:\.([0-9]{1,7}))?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value)
+    if not match:
         raise ValueError("invalid-historical-timestamp")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError("historical-timestamp-requires-timezone")
-    return parsed
+    # datetime drops the seventh fractional digit. Parse only whole seconds,
+    # normalize the offset and add the fractional ticks as an integer.
+    dt = datetime.fromisoformat(match[1] + match[3].replace("Z", "+00:00"))
+    seconds = dt.toordinal() * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second
+    return ((seconds - int(dt.utcoffset().total_seconds())) * _TICKS_PER_SECOND
+            + int((match[2] or "").ljust(7, "0")))
+
+
+def _near_endpoint(position, point, radius=.30):
+    # Match the producer's separate horizontal and vertical tolerances.
+    return (math.hypot(position["x"] - point["x"], position["z"] - point["z"]) <= radius + 1e-9
+            and abs(position["y"] - point["y"]) <= .50 + 1e-9)
+
+
+def _check_outcome(run, native):
+    # A failed stationary check can turn an operator STOP into a generic halt
+    # while preserving its cause only in originalReason or stopVerification.
+    failure = run.get("failure")
+    if run.get("status") == "halted":
+        if not isinstance(failure, dict) or failure.get("status") != "halted":
+            raise ValueError("retained-halt-required")
+        if (failure.get("inputReleaseFault", False) is not False or
+                failure.get("inputReceiptPath", run.get("inputReceiptPath")) != run.get("inputReceiptPath")):
+            raise ValueError("inconsistent-halt-receipt")
+    elif run.get("status") != "completed" or failure is not None:
+        raise ValueError("STOP-or-unqualified-outcome")
+    if run.get("inputReceiptPresent", True) is not True:
+        raise ValueError("native-receipt-not-present")
+    verification = run.get("stopVerification")
+    if verification is not None and not isinstance(verification, dict):
+        raise ValueError("invalid-stop-verification")
+    for source in (failure or {}, verification or {}, native):
+        for key in ("reason", "originalReason", "qualification"):
+            reason = source.get(key)
+            if reason is not None and (not isinstance(reason, str) or
+                                       re.search(r"\bstop(?:ped)?\b", reason, re.IGNORECASE)):
+                raise ValueError("STOP-or-unqualified-outcome")
+
+
+def _check_first_guide(passes, first, poses, selected_start):
+    """Allow just the already reached guide at the beginning of this leg."""
+    if passes == []:
+        return False
+    if (first["kind"] != "pass" or not isinstance(passes, list) or len(passes) != 1
+            or not isinstance(passes[0], dict)):
+        raise ValueError("ambiguous-guide-passage")
+    guide = passes[0]
+    observed = _stamp(guide.get("observedAtUtc"))
+    position = _xyz(guide.get("position"))
+    if (type(guide.get("index")) is not int or guide["index"] != 0 or guide.get("name") != first["name"]
+            or observed > selected_start or (observed, position) not in poses
+            or not _near_endpoint(position, first, radius=.50)):
+        raise ValueError("initial-guide-does-not-match-path")
+    return True
 
 
 def _xyz(value):
@@ -82,12 +145,22 @@ def _process_identity(document, machine_key, build_key):
 def read_pinned(path, expected_sha256):
     """Read exactly one JSON document (including one-record JSONL)."""
     expected_sha256 = _sha256(expected_sha256)
-    raw = Path(path).read_bytes()
+    with Path(path).open("rb") as stream:
+        raw = stream.read(MAX_SOURCE_BYTES + 1)
+    if len(raw) > MAX_SOURCE_BYTES:
+        raise ValueError("source-size-limit-exceeded")
     digest = hashlib.sha256(raw).hexdigest()
-    if digest != expected_sha256.lower():
+    if digest != expected_sha256:
         raise ValueError("source-hash-mismatch")
-    value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique,
-                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite-JSON")))
+
+    def finite_float(token):
+        return _number(float(token))
+
+    try:
+        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique,
+                           parse_float=finite_float, parse_constant=finite_float)
+    except RecursionError as exc:
+        raise ValueError("source-nesting-too-deep") from exc
     if not isinstance(value, dict):
         raise ValueError("source-object-required")
     return value
@@ -115,15 +188,10 @@ def assess_retained_leg(route, checkpoint, run, native, *, route_sha256):
             or run.get("inputReleaseFault") is not False
             or not isinstance(run.get("requestId"), str) or not run["requestId"]):
         raise ValueError("retained-route-operation-binding-required")
-    failure = run.get("failure")
-    if run.get("status") == "halted":
-        if not isinstance(failure, dict) or failure.get("status") != "halted":
-            raise ValueError("retained-halt-required")
-    elif run.get("status") != "completed" or failure is not None:
-        raise ValueError("STOP-or-unqualified-outcome")
+    _check_outcome(run, native)
     if (native.get("kind") != "native-continuous-move"
             or type(native.get("version")) is not int or native["version"] != 1
-            or native.get("status") not in {"arrived", "halted"}
+            or native.get("status") not in ("arrived", "halted")
             or (native["status"] == "halted") != (run["status"] == "halted")
             or native.get("releaseSucceeded") is not True
             or native.get("desktopInputsDown") != []
@@ -132,7 +200,6 @@ def assess_retained_leg(route, checkpoint, run, native, *, route_sha256):
             or native.get("survivalMode") != "disabled"
             or native.get("controlPauseVersion") is not None
             or native.get("pathTruncated") is not False
-            or native.get("passedWaypoints") != []
             or native.get("controlPauseReceipts") not in (None, [])
             or str(native.get("reason", "")).startswith("survival-")):
         raise ValueError("released-single-leg-outcome-required")
@@ -181,17 +248,30 @@ def assess_retained_leg(route, checkpoint, run, native, *, route_sha256):
         raise ValueError("constant-height-leg-required")
     if _xyz(native.get("position")) != poses[-1][1]:
         raise ValueError("final-path-position-mismatch")
-    if math.dist(tuple(poses[0][1][a] for a in "xyz"),
-                 tuple(view[0][a] for a in "xyz")) > .30:
+    if native["status"] == "arrived" and not _near_endpoint(poses[-1][1], goal):
+        raise ValueError("arrival-outside-goal")
+    if not _near_endpoint(poses[0][1], view[0]):
         raise ValueError("path-does-not-start-at-unfinished-leg")
     selected = [(t, p) for t, p in poses if windows[0][1] <= t <= windows[1][0]]
     if len(selected) < 3:
         raise ValueError("insufficient-W-only-observations")
     origin = selected[0][0]
+    initial_guide = _check_first_guide(native.get("passedWaypoints"), view[0], poses, origin)
     samples = [{"routeHash": cursor.route_hash, "legIndex": cursor.next_index,
-                "elapsedSeconds": (t-origin).total_seconds(), "position": p} for t, p in selected]
+                "elapsedSeconds": (t-origin) / _TICKS_PER_SECOND, "position": p} for t, p in selected]
     result = assess_leg_feedback(cursor, samples, translation_expected=True)
-    return dict(result, schema="rr2.retained-leg-feedback/1", candidateOnly=True,
+    tail = result["stationaryTailCandidate"]
+    if tail is not None:
+        # Subtract integral ticks before converting the reported interval to
+        # seconds. Otherwise 2.3 - 0.8 displays a qualifying 1.5 s as shorter.
+        start_tick = selected[-tail["sampleCount"]][0]
+        tail["durationSeconds"] = (selected[-1][0] - start_tick) / _TICKS_PER_SECOND
+    # Samples during key-down can end before the final settled pose.
+    # Never suggest a detour for an already completed run.
+    if native["status"] == "arrived":
+        result["replanSuggested"] = False
+    return dict(result, initialGuideVerified=initial_guide, nativeOutcome=native["status"],
+                schema="rr2.retained-leg-feedback/1", candidateOnly=True,
                 automaticRetry=False, requiresExplicitNewRun=True,
                 timingBasis="historical-aware-UTC-differences",
                 currentIdentityVerified=False, currentFreshnessVerified=False,

@@ -47,6 +47,19 @@ def _canonical(value):
         raise ProgressError("invalid checkpoint data") from exc
 
 
+def _decode_checkpoint(raw):
+    # Last-key-wins parsing can silently change the saved leg or its origin.
+    # Apply the same rules to direct resume and to archived route selection.
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ProgressError("duplicate checkpoint key")
+        return value
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                      parse_float=_number, parse_constant=_number)
+
+
 def write_json_atomic(path, document, *, durable=True):
     """Atomically replace JSON; durable writes also synchronize the temporary file."""
     path = Path(path)
@@ -252,9 +265,11 @@ class RouteProgress:
     @classmethod
     def load(cls, path, document, identity):
         try:
-            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+            payload = _decode_checkpoint(Path(path).read_bytes())
             return cls._from_payload(payload, document, identity)
-        except (OSError, json.JSONDecodeError, TypeError) as exc:
+        except ProgressError:
+            raise
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
             raise ProgressError("cannot load progress") from exc
 
     @classmethod
@@ -269,7 +284,15 @@ class RouteProgress:
         index = payload.get("nextIndex")
         if type(index) is not int or not 0 <= index <= len(result.points):
             raise ProgressError("invalid progress cursor")
-        result.start = _position(payload.get("start"))
+        # Check the original approach before restoring the unfinished leg.
+        # Version 1 did not save pass_through. Allow the wider start tolerance
+        # only where begin permits it (a guide, never a stop or destination).
+        try:
+            result.begin(payload.get("start"), pass_through=True)
+        except ProgressError as exc:
+            # Preserve the route-origin diagnostic used by mission audits,
+            # including the specific admission failure for direct resume.
+            raise ProgressError(f"invalid saved route origin: {exc}") from exc
         result.next_index = index
         result.document = stored_route.document
         return result
@@ -293,13 +316,13 @@ def _validated_cursor(raw, document=None, identity=None):
     if raw is None:
         return None
     try:
-        payload = json.loads(raw.decode("utf-8"))
+        payload = _decode_checkpoint(raw)
         if not isinstance(payload, dict):
             return None
         if document is None:  # A displaced checkpoint must validate against its own route and owner.
             document, identity = payload.get("route"), payload.get("identity")
         return RouteProgress._from_payload(payload, document, identity)
-    except (UnicodeError, ValueError):
+    except (ValueError, TypeError, RecursionError):
         return None
 
 

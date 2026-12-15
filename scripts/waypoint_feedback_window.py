@@ -11,6 +11,11 @@ import math
 from scripts.waypoint_progress import ProgressError, _position
 
 
+# Elapsed seconds are floats. Subtracting 0.8 from 2.3 can land just below
+# 1.5. This tolerance is 100,000 times smaller than one historical .NET tick.
+_TIME_EPSILON = 1e-12
+
+
 def _finite(value):
     if type(value) not in (int, float):
         return False
@@ -18,6 +23,31 @@ def _finite(value):
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _stationary_tail(positions, times, distances, duration, threshold):
+    """Find the longest stationary suffix, including its first observed pose.
+
+    Initial progress can hide a later stall. Conversely, excursion from just
+    the first sample can miss oscillation to opposite sides of that sample.
+    Compare every pair in the suffix (at most 2,016 pairs for 64 samples).
+    """
+    start = len(positions) - 1
+    diameter = 0.0
+    while start:
+        p = positions[start - 1]
+        spread = max(math.hypot(p["x"] - q["x"], p["z"] - q["z"])
+                     for q in positions[start:])
+        if spread >= threshold:
+            break
+        diameter = max(diameter, spread)
+        start -= 1
+    span = times[-1] - times[start]
+    if len(times) - start < 3 or span + _TIME_EPSILON < duration:
+        return None
+    return {"startElapsedSeconds": times[start], "durationSeconds": span,
+            "sampleCount": len(times) - start, "planarDiameter": diameter,
+            "distanceAlong": distances[start], "position": positions[start]}
 
 
 def assess_leg_feedback(cursor, samples, *, translation_expected,
@@ -59,10 +89,11 @@ def assess_leg_feedback(cursor, samples, *, translation_expected,
               "legIndex": index, "sampleCount": len(samples),
               "windowSeconds": span, "translationExpected": translation_expected,
               "netProgressCandidate": None, "maxExcursionCandidate": None,
-              "replanSuggested": False, "inputSent": False,
+              "stationaryTailCandidate": None, "replanSuggested": False, "inputSent": False,
               "qualification": "Ordered geometry diagnosis only; no collision, arrival, "
                                "live freshness or movement authority."}
-    if span < min_window_seconds or any(b-a > max_gap_seconds for a, b in zip(times, times[1:])):
+    if span + _TIME_EPSILON < min_window_seconds or any(
+            b - a > max_gap_seconds + _TIME_EPSILON for a, b in zip(times, times[1:])):
         return result
     # Require known endpoint heights. This is not proof of measured floor
     # geometry, and planar-only routes cannot support this diagnosis.
@@ -100,8 +131,12 @@ def assess_leg_feedback(cursor, samples, *, translation_expected,
         return dict(result, status="near-waypoint-candidate")
     if not translation_expected:
         return dict(result, status="translation-not-expected")
+    # Preserve full-window metrics. Only a continuous, qualified ending
+    # interval may override earlier progress; a recovered pause never does.
+    tail = _stationary_tail(positions, times, distances, min_window_seconds, min_progress)
+    if tail is not None:
+        return dict(result, status="stalled-candidate", replanSuggested=True,
+                    stationaryTailCandidate=tail)
     if progress >= min_progress:
         return dict(result, status="forward-progress-candidate")
-    if excursion < min_progress and max(distances)-min(distances) < min_progress:
-        return dict(result, status="stalled-candidate", replanSuggested=True)
     return dict(result, status="no-net-progress-candidate", replanSuggested=True)

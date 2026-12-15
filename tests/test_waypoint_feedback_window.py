@@ -41,6 +41,51 @@ class FeedbackTests(unittest.TestCase):
         self.assertTrue(result["replanSuggested"])
         self.assertEqual("translation-not-expected", self.assess(stopped, expected=False)["status"])
 
+    def test_early_advance_does_not_hide_a_sustained_stall_at_the_end(self):
+        points = [(x, 10, 0) for x in (0, .6, 1, 1.01, 1, 1)]
+        times = (0, .5, 1, 1.5, 2, 2.5)
+        result = self.assess(points, times=times)
+        self.assertEqual("stalled-candidate", result["status"])
+        self.assertTrue(result["replanSuggested"])
+        self.assertEqual(1, result["netProgressCandidate"])
+        tail = result["stationaryTailCandidate"]
+        self.assertEqual(4, tail["sampleCount"])
+        self.assertEqual(1, tail["startElapsedSeconds"])
+        self.assertEqual(1.5, tail["durationSeconds"])
+        self.assertEqual(1, tail["distanceAlong"])
+        self.assertEqual({"x": 1, "y": 10, "z": 0}, tail["position"])
+        self.assertAlmostEqual(.01, tail["planarDiameter"])
+
+    def test_no_stall_for_lateral_oscillation_across_start(self):
+        # Neither extreme is far from the first sample, but they are .28 apart.
+        result = self.assess([(0, 10, z) for z in (0, .14, -.14, 0)])
+        self.assertEqual("no-net-progress-candidate", result["status"])
+        self.assertIsNone(result["stationaryTailCandidate"])
+
+    def test_terminal_diagnosis_keeps_duration_and_context_guards(self):
+        times = (0, .5, 1, 1.5, 2)
+        for xs, expected, status in (
+                ((0, .5, 1, 1, 1), True, "forward-progress-candidate"),
+                ((0, 0, 0, 0, .5), True, "forward-progress-candidate"),
+                ((0, .5, .5, .5, .5), False, "translation-not-expected"),
+                ((3, 4, 4, 4, 4), True, "near-waypoint-candidate"),
+                ((0, .5, .6, .7, .8), True, "forward-progress-candidate")):
+            with self.subTest(xs=xs):
+                result = self.assess([(x, 10, 0) for x in xs], expected=expected, times=times)
+                self.assertEqual(status, result["status"])
+                self.assertIsNone(result["stationaryTailCandidate"])
+                self.assertFalse(result["replanSuggested"])
+
+    def test_terminal_stall_uses_configured_threshold_and_inclusive_time_boundary(self):
+        points = [(x, 10, 0) for x in (0, .5, .5, .5, .5)]
+        samples = window(self.route, points, times=(10, 10.25, 10.5, 10.75, 11))
+        for seconds, progress, expected in ((.75, .5, .75), (1, .5, None), (1, .51, 1)):
+            with self.subTest(seconds=seconds, progress=progress):
+                result = assess_leg_feedback(self.route, samples, translation_expected=True,
+                                             min_window_seconds=seconds, min_progress=progress)
+                tail = result["stationaryTailCandidate"]
+                self.assertEqual(expected, None if tail is None else tail["durationSeconds"])
+
     def test_lateral_or_reversing_motion_is_not_stationary_stall(self):
         result = self.assess([(0, 10, 0), (.4, 10, 0), (.2, 10, 0), (0, 10, 0)])
         self.assertEqual("no-net-progress-candidate", result["status"])
