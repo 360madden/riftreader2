@@ -287,7 +287,12 @@ class RouteProgress:
         # Check the original approach before restoring the unfinished leg.
         # Version 1 did not save pass_through. Allow the wider start tolerance
         # only where begin permits it (a guide, never a stop or destination).
-        result.begin(payload.get("start"), pass_through=True)
+        try:
+            result.begin(payload.get("start"), pass_through=True)
+        except ProgressError as exc:
+            # Preserve the route-origin diagnostic used by mission audits,
+            # including the specific admission failure for direct resume.
+            raise ProgressError(f"invalid saved route origin: {exc}") from exc
         result.next_index = index
         result.document = stored_route.document
         return result

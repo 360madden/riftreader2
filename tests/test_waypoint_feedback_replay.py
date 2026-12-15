@@ -249,6 +249,7 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(expected, result["status"])
                 if expected == "stalled-candidate":
                     self.assertEqual(2, result["stationaryTailCandidate"]["distanceAlong"])
+                    self.assertEqual(1.5, result["stationaryTailCandidate"]["durationSeconds"])
                 self.assertEqual(before, data)
 
     def test_initial_guide_requires_an_ordered_matching_observation(self):

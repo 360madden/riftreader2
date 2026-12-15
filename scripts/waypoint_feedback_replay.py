@@ -260,6 +260,12 @@ def assess_retained_leg(route, checkpoint, run, native, *, route_sha256):
     samples = [{"routeHash": cursor.route_hash, "legIndex": cursor.next_index,
                 "elapsedSeconds": (t-origin) / _TICKS_PER_SECOND, "position": p} for t, p in selected]
     result = assess_leg_feedback(cursor, samples, translation_expected=True)
+    tail = result["stationaryTailCandidate"]
+    if tail is not None:
+        # Subtract integral ticks before converting the reported interval to
+        # seconds. Otherwise 2.3 - 0.8 displays a qualifying 1.5 s as shorter.
+        start_tick = selected[-tail["sampleCount"]][0]
+        tail["durationSeconds"] = (selected[-1][0] - start_tick) / _TICKS_PER_SECOND
     # Samples during key-down can end before the final settled pose.
     # Never suggest a detour for an already completed run.
     if native["status"] == "arrived":
