@@ -243,11 +243,22 @@ def request(session, operation, args, timeout=10, request_id=None):
                    'command': operation, 'arguments': args, 'deadlineUtc': deadline.isoformat()}
         request_path = path / 'requests' / (rid + '.json')
         response = path / 'responses' / (rid + '.json')
-        if response.exists() and not request_path.exists():
-            raise CliError('invalid-response', 'Response has no matching original request')
-        try:
-            _write_once(request_path, message)
-        except FileExistsError:
+        acceptance = path / 'accepted' / (rid + '.json')
+        existing = request_path.exists()
+        if not existing:
+            if response.exists():
+                raise CliError('invalid-response', 'Response has no matching original request')
+            # A deferred operation can still complete. Recreating its lost
+            # request would bind that result to potentially different arguments.
+            if acceptance.exists():
+                raise CliError('outcome-unknown', f'Request {rid} was accepted but the original request is missing',
+                               'Use the request ID to inspect status', exit_code=5)
+            try:
+                _write_once(request_path, message)
+            except FileExistsError:
+                existing = True  # Another client published first.
+        if existing:
+            # A retry stays read-only even if the file disappears after lookup.
             old = _read(request_path)
             # Only recover a prior result for identical work. JSON comparison
             # distinguishes boolean flags from 1 and 0 while ignoring key order.
@@ -266,7 +277,7 @@ def request(session, operation, args, timeout=10, request_id=None):
                     raise CliError('invalid-response', 'Malformed response or request identity mismatch')
                 return result
             if time.monotonic() >= until:
-                accepted = (path / 'accepted' / (rid + '.json')).exists()
+                accepted = acceptance.exists()
                 raise CliError('outcome-unknown', f'Request {rid} timed out; outcome is unknown' + (' after acceptance' if accepted else ''), 'Use the request ID to inspect status', exit_code=5)
             time.sleep(min(0.05, max(0, until - time.monotonic())))
     except CliError:
@@ -324,7 +335,8 @@ class LocalSessionServer:
         candidates = []
         for path in (self.path / 'requests').glob('*.json'):
             rid = path.stem
-            if not _valid_id(rid) or rid in self.seen or (self.path / 'responses' / path.name).exists():
+            if (not _valid_id(rid) or rid in self.seen or (self.path / 'responses' / path.name).exists()
+                    or (self.path / 'accepted' / path.name).exists()):
                 continue
             try:
                 msg = _read(path)
@@ -336,10 +348,14 @@ class LocalSessionServer:
         for _, _, rid, msg in sorted(candidates)[:MAX_PER_POLL]:
             self.seen.add(rid)
             cmd = msg.get('command')
+            # JSON accepts lone surrogate escapes. Never dispatch or echo them,
+            # since even the error response must be encodable as UTF-8.
+            if not isinstance(cmd, str) or re.search(r'[\ud800-\udfff]', cmd):
+                cmd = None
             error = None
             try:
                 if (not _matches_request_identity(msg, self.descriptor, rid) or
-                    not isinstance(cmd, str) or not cmd or not isinstance(msg.get('arguments'), dict)):
+                    not cmd or not isinstance(msg.get('arguments'), dict)):
                     raise ValueError('Malformed request or session identity mismatch')
                 deadline = dt.datetime.fromisoformat(msg['deadlineUtc'])
                 if deadline.tzinfo is None or deadline <= _now():
@@ -350,7 +366,13 @@ class LocalSessionServer:
             if error:
                 self.complete(rid, {'ok': False, 'status': 'error', 'error': {'code': error[0], 'message': error[1]}})
                 continue
-            _write_once(self.path / 'accepted' / (rid + '.json'), {'version': VERSION, 'sessionId': self.session_id, 'requestId': rid, 'status': 'accepted'})
+            try:
+                _write_once(self.path / 'accepted' / (rid + '.json'),
+                            {'version': VERSION, 'sessionId': self.session_id, 'requestId': rid, 'status': 'accepted'})
+            except FileExistsError:
+                # Acceptance raced the scan. Leave the original owner to reply.
+                del self.pending[rid]
+                continue
             try:
                 result = dispatch(cmd, msg['arguments'], rid)
                 if not isinstance(result, Deferred):
