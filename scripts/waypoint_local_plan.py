@@ -5,6 +5,7 @@ current-position mode uses an existing read-only pose session. A calculated
 route is not a Waypoints playback route.
 Supply alternative approach coordinates for the same objective; choose the
 shortest complete, bounded-snap path rather than the closest straight-line goal.
+For negative X coordinates, use --from=-4,1,2 and --to=-1,1,2.
 """
 from __future__ import annotations
 
@@ -86,22 +87,34 @@ def _saved_mesh_candidate(candidate, start, goal, patch_id, build_id, horizontal
     if candidate["status"] != "complete":
         return None
     raw = candidate.get("plannerResult")
-    if (not isinstance(raw, dict) or raw.get("surfaceFollowing", {}).get("status") != "complete"
+    surface = raw.get("surfaceFollowing") if isinstance(raw, dict) else None
+    if (not isinstance(surface, dict) or surface.get("status") != "complete"
             or any(point["flags"] & 4 for point in candidate["points"])):
         raise ValueError("surface-path-incomplete-or-offmesh")
     return _snap_cost(start, goal, [p["xyz"] for p in candidate["points"]],
                       query["snappedStartXYZ"], query["snappedGoalXYZ"], horizontal, vertical)
 
 
+def _obstacle_record(parent, key):
+    """Reject one malformed alternative without losing other valid approaches."""
+    record = parent.get(key)
+    if not isinstance(record, dict):
+        raise ValueError(f"invalid-obstacle-record: {key}")
+    return record
+
+
 def _obstacle_candidate(candidate, start, goal, layer_ref, area, horizontal, vertical):
+    obstacles = _obstacle_record(candidate, "obstacles")
+    layer_id = obstacles.get("obstacleLayerId")
     if (candidate.get("schema") != "riftworld.obstacle-aware-route/1"
             or candidate.get("routeId") != shared._identity(
                 {k: v for k, v in candidate.items() if k != "routeId"})
             or candidate.get("area") != area
             or candidate.get("requestedStartXYZ") != start
             or candidate.get("requestedGoalXYZ") != goal
-            or candidate.get("obstacles", {}).get("descriptor") != layer_ref["path"]
-            or candidate["obstacles"].get("sha256") != layer_ref["sha256"]
+            or not isinstance(layer_id, str) or not layer_id.strip()
+            or obstacles.get("descriptor") != layer_ref["path"]
+            or obstacles.get("sha256") != layer_ref["sha256"]
             or any(candidate.get(key) is not False for key in
                    ("navigationSafetyVerified", "nativeCollisionVerified", "traversalVerified"))):
         raise ValueError("obstacle-query-source-mismatch")
@@ -109,22 +122,25 @@ def _obstacle_candidate(candidate, start, goal, layer_ref, area, horizontal, ver
         return None
     # Unknown coverage is never selected by this normal local planner.
     if (candidate.get("coverageStatus") != "complete"
-            or candidate.get("coverage", {}).get("complete") is not True
+            or _obstacle_record(candidate, "coverage").get("complete") is not True
             or candidate.get("allowUnknownCoverage") is not False
             or candidate.get("obstacleCleared") is not True
             or candidate.get("knownDecodedGeometryStatus") != "clear"):
         raise ValueError("obstacle-coverage-or-clearance-unqualified")
-    verification = candidate.get("verification", {})
+    verification = _obstacle_record(candidate, "verification")
     points = candidate.get("points")
-    raw = candidate.get("plannerResult", {})
-    physical = candidate.get("physicalAgentProfile", {})
-    capsule = verification.get("capsule", {})
-    waypoints = raw.get("waypoints", [])
+    raw = _obstacle_record(candidate, "plannerResult")
+    physical = _obstacle_record(candidate, "physicalAgentProfile")
+    capsule = _obstacle_record(verification, "capsule")
+    waypoints = raw.get("waypoints")
+    if (not isinstance(waypoints, list) or not 2 <= len(waypoints) <= 50000
+            or any(not isinstance(point, dict) for point in waypoints)):
+        raise ValueError("invalid-obstacle-waypoints")
     raw_points = [point["pos"] for point in waypoints]
     raw_points = [point for index, point in enumerate(raw_points)
                   if index == 0 or point != raw_points[index - 1]]
     if (raw.get("status") != "complete" or raw_points != points
-            or any(type(point.get("flags")) is not int or point["flags"] & 4
+            or any(type(point.get("flags")) is not int or point["flags"] < 0 or point["flags"] & 4
                    for point in waypoints)):
         raise ValueError("obstacle-path-incomplete-or-offmesh")
     if (verification.get("schema") != "riftworld.obstacle-route-verification/1"
@@ -132,17 +148,18 @@ def _obstacle_candidate(candidate, start, goal, layer_ref, area, horizontal, ver
             or verification.get("knownDecodedGeometryAvoidanceVerified") is not True
             or verification.get("obstacleLayerSource") != layer_ref
             or verification.get("area") != area
-            or verification.get("obstacleLayerId") != candidate["obstacles"].get("obstacleLayerId")
+            or verification.get("obstacleLayerId") != layer_id
             or any(not _finite_number(physical.get(field)) or physical[field] <= 0
+                   or not _finite_number(capsule.get(other))
                    or physical[field] != capsule.get(other)
                    for field, other in (("agent_radius", "agentRadius"),
                                         ("agent_height", "agentHeight")))
-            or verification.get("route", {}).get("points") != points
+            or _obstacle_record(verification, "route").get("points") != points
             or candidate.get("verifiedPolylineSha256") != shared._identity(points)):
         raise ValueError("obstacle-verification-mismatch")
-    connectors = candidate.get("endpointConnectors", {})
+    connectors = _obstacle_record(candidate, "endpointConnectors")
     if set(connectors) != {"start", "goal"} or any(
-            row.get("traversalVerified") is not False
+            not isinstance(row, dict) or row.get("traversalVerified") is not False
             or row.get("status") != "projection-only-not-in-verified-route"
             or row.get("requestedXYZ") != requested
             for row, requested in zip((connectors["start"], connectors["goal"]), (start, goal))):
@@ -270,7 +287,8 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
             candidate_path = folder / "candidate.json"
             command = [str(python), "-B", "-m", "riftworld", "query",
                        "--patch", str(patch), "--build", str(build),
-                       "--from", coords(start), "--to", coords(goal),
+                       # A negative X makes a separate XYZ token look like an option.
+                       "--from=" + coords(start), "--to=" + coords(goal),
                        "--search-extent", str(search_extent),
                        "--max-horizontal-snap", str(max_horizontal_snap),
                        "--max-vertical-snap", str(max_vertical_snap),
@@ -299,7 +317,10 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
                 if completed.returncode != 0:
                     raise ValueError("planner-exit-contradicts-complete-path")
                 row.update(status="complete-candidate", pathLength3d=metric[0], score=metric[1])
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            elif isinstance(candidate.get("reason"), str):
+                row["reason"] = candidate["reason"][:400]
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError,
+                subprocess.SubprocessError) as error:
             row.update(status="unavailable", reason=str(error)[:400])
         unchanged()
         rows.append(row)
