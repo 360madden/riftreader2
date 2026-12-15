@@ -1,5 +1,6 @@
 from pathlib import Path
 import datetime as dt
+import json
 import os
 import threading
 import time
@@ -127,6 +128,98 @@ def test_client_timeout_after_acceptance_and_no_redispatch(tmp_path):
     assert errors == ['outcome-unknown']
     assert server.complete('same', {'ok': True})
     assert p.request(server.descriptor, 'move', {}, request_id='same')['ok']
+
+
+@pytest.mark.parametrize('change', [
+    None, {'version': True}, {'version': 2}, {'command': 'route.save'},
+    {'ok': 'false'}, {'status': []}, {'sessionId': 'other'}, {'requestId': 'other'},
+])
+def test_client_refuses_malformed_or_mismatched_reply(tmp_path, change):
+    server = p.LocalSessionServer(root=tmp_path)
+    submit(server, 'one')
+    reply = server._envelope('one', 'status', {'ok': True})
+    p._write_once(server.path / 'responses' / 'one.json',
+                  42 if change is None else {**reply, **change})
+    with pytest.raises(p.CliError) as caught:
+        p.request(server.descriptor, 'status', {}, request_id='one')
+    assert caught.value.code == 'invalid-response'
+
+
+@pytest.mark.parametrize('change', [
+    None, {'host': 'other'}, {'processStart': 'stale'}, {'pid': -1},
+    {'requestId': 'other'}, {'version': True}, {'arguments': {'discard': 1}},
+])
+def test_retry_requires_original_request_and_process_identity(tmp_path, change):
+    server = p.LocalSessionServer(root=tmp_path)
+    original = message(server, 'one')
+    original['arguments'] = {'discard': True}
+    p._write_once(server.path / 'requests' / 'one.json',
+                  42 if change is None else {**original, **change})
+    reply = server._envelope('one', 'status', {'ok': True})
+    p._write_once(server.path / 'responses' / 'one.json', reply)
+    with pytest.raises(p.CliError) as caught:
+        p.request(server.descriptor, 'status', {'discard': True}, request_id='one')
+    assert caught.value.code == 'duplicate-request-id'
+
+
+def test_retry_recovers_original_failure_despite_key_order_and_old_deadline(tmp_path):
+    server = p.LocalSessionServer(root=tmp_path)
+    old = message(server, 'one', deadline=p._now() - dt.timedelta(seconds=1))
+    old['arguments'] = {'item': 1, 'discard': False}
+    p._write_once(server.path / 'requests' / 'one.json', old)
+    server.poll(lambda *args: pytest.fail('expired request dispatched'))
+    reply = p.request(server.descriptor, 'status', {'discard': False, 'item': 1}, request_id='one')
+    assert reply['ok'] is False and reply['error']['code'] == 'expired'
+    assert p._read(server.path / 'requests' / 'one.json') == old
+
+
+def test_identity_fields_require_integer_version_and_pid(tmp_path):
+    server = p.LocalSessionServer(root=tmp_path)
+    for field, invalid in [('version', True), ('pid', float(os.getpid()))]:
+        assert not p._valid_descriptor({**server.descriptor, field: invalid}, server.base)
+        p._write_once(server.path / 'requests' / (field + '.json'), {**message(server, field), field: invalid})
+    server.poll(lambda *args: pytest.fail('invalid request dispatched'))
+    for rid in ('version', 'pid'):
+        assert response(server, rid)['error']['code'] == 'invalid-request'
+
+
+def test_orphaned_response_is_not_a_success_or_a_new_request(tmp_path):
+    server = p.LocalSessionServer(root=tmp_path)
+    reply = server._envelope('one', 'status', {'ok': True})
+    p._write_once(server.path / 'responses' / 'one.json', reply)
+    with pytest.raises(p.CliError) as caught:
+        p.request(server.descriptor, 'status', {}, request_id='one')
+    assert caught.value.code == 'invalid-response'
+    assert not (server.path / 'requests' / 'one.json').exists()
+
+
+def test_malformed_mail_does_not_block_other_requests_or_report_success(tmp_path):
+    server = p.LocalSessionServer(root=tmp_path)
+    for rid, raw in [('overflow', '{"x":1e999}'), ('duplicate', '{"x":1,"x":2}')]:
+        path = server.path / 'requests' / (rid + '.json')
+        data = json.dumps(message(server, rid)).replace('"arguments": {}', '"arguments": ' + raw)
+        path.write_text(data, encoding='utf-8')
+    submit(server, 'valid')
+    calls = []
+    def dispatch(op, args, rid):
+        calls.append(rid)
+        return {'ok': 'false'}
+    server.poll(dispatch)
+    assert calls == ['valid']
+    for rid in ('overflow', 'duplicate'):
+        assert response(server, rid)['error']['code'] == 'invalid-request'
+    assert response(server, 'valid')['ok'] is False
+    assert response(server, 'valid')['error']['code'] == 'invalid-dispatch-result'
+
+
+def test_mailbox_decoder_recursion_is_a_bad_message(tmp_path, monkeypatch):
+    path = tmp_path / 'mail.json'
+    path.write_text('{}')
+    def exhausted_decoder(*args, **kwargs):
+        raise RecursionError
+    monkeypatch.setattr(json, 'loads', exhausted_decoder)
+    with pytest.raises(ValueError, match='nested'):
+        p._read(path)
 
 
 def test_wrong_identity_and_nonfinite_are_rejected(tmp_path):

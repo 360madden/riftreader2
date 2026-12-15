@@ -122,13 +122,33 @@ def _valid_id(value):
     return isinstance(value, str) and _ID.fullmatch(value) is not None
 
 
+def _finite_number(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError('nonfinite number')
+    return value
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('duplicate JSON key')
+    return obj
+
+
 def _read(path):
-    if path.stat().st_size > MAX_BYTES:
+    size = path.stat().st_size
+    if size > MAX_BYTES:
         raise ValueError('message too large')
-    raw = path.read_bytes()
-    if len(raw) > MAX_BYTES:
-        raise ValueError('message too large')
-    return json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite number')))
+    with path.open('rb') as stream:
+        raw = stream.read(size + 1)
+    if len(raw) != size:
+        raise ValueError('message size changed')
+    try:
+        return json.loads(raw, parse_constant=_finite_number, parse_float=_finite_number,
+                          object_pairs_hook=_unique_object)
+    except RecursionError as exc:
+        raise ValueError('message too deeply nested') from exc
 
 
 def _write_once(path, value):
@@ -152,9 +172,9 @@ def _valid_descriptor(d, base):
     try:
         sid = d['sessionId']
         path = Path(d['path'])
-        return (d['version'] == VERSION and _valid_id(sid) and d['host'] == _host()
+        return (type(d['version']) is int and d['version'] == VERSION and _valid_id(sid) and d['host'] == _host()
                 and path.resolve() == (base / sid).resolve() and path.parent.resolve() == base
-                and isinstance(d['pid'], int) and d['pid'] > 0
+                and type(d['pid']) is int and d['pid'] > 0
                 and d['processStart'] is not None and _process_start(d['pid']) == d['processStart'])
     except (KeyError, TypeError, ValueError, OSError):
         return False
@@ -203,6 +223,12 @@ def resolve_session(session_id=None, helper='waypoints', root=None):
     return sessions[0]
 
 
+def _matches_request_identity(msg, session, rid):
+    return (isinstance(msg, dict) and type(msg.get('version')) is int and msg['version'] == VERSION
+            and type(msg.get('pid')) is int and msg.get('requestId') == rid
+            and all(msg.get(key) == session[key] for key in ('sessionId', 'host', 'pid', 'processStart')))
+
+
 def request(session, operation, args, timeout=10, request_id=None):
     rid = request_id or uuid.uuid4().hex
     if not _valid_id(rid) or not isinstance(operation, str) or not operation or not isinstance(args, dict):
@@ -216,19 +242,28 @@ def request(session, operation, args, timeout=10, request_id=None):
                    'pid': session['pid'], 'processStart': session['processStart'], 'requestId': rid,
                    'command': operation, 'arguments': args, 'deadlineUtc': deadline.isoformat()}
         request_path = path / 'requests' / (rid + '.json')
+        response = path / 'responses' / (rid + '.json')
+        if response.exists() and not request_path.exists():
+            raise CliError('invalid-response', 'Response has no matching original request')
         try:
             _write_once(request_path, message)
         except FileExistsError:
             old = _read(request_path)
-            if any(old.get(k) != message[k] for k in ('sessionId', 'command', 'arguments')):
+            # Only recover a prior result for identical work. JSON comparison
+            # distinguishes boolean flags from 1 and 0 while ignoring key order.
+            if (not _matches_request_identity(old, session, rid) or old.get('command') != operation
+                    or json.dumps(old.get('arguments'), sort_keys=True) != json.dumps(args, sort_keys=True)):
                 raise CliError('duplicate-request-id', 'Request ID already belongs to a different request')
         until = time.monotonic() + timeout
         while True:
-            response = path / 'responses' / (rid + '.json')
             if response.exists():
                 result = _read(response)
-                if result.get('requestId') != rid or result.get('sessionId') != session['sessionId']:
-                    raise CliError('invalid-response', 'Response identity does not match request')
+                if (not isinstance(result, dict) or type(result.get('version')) is not int
+                        or result['version'] != VERSION or result.get('command') != operation
+                        or result.get('requestId') != rid or result.get('sessionId') != session['sessionId']
+                        or type(result.get('ok')) is not bool or not isinstance(result.get('status'), str)
+                        or not result['status']):
+                    raise CliError('invalid-response', 'Malformed response or request identity mismatch')
                 return result
             if time.monotonic() >= until:
                 accepted = (path / 'accepted' / (rid + '.json')).exists()
@@ -236,7 +271,7 @@ def request(session, operation, args, timeout=10, request_id=None):
             time.sleep(min(0.05, max(0, until - time.monotonic())))
     except CliError:
         raise
-    except (OSError, ValueError, TypeError, OverflowError) as exc:
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise CliError('transport-error', f'Local transport failed: {exc}') from exc
 
 
@@ -264,9 +299,10 @@ class LocalSessionServer:
         self.closed = False
 
     def _envelope(self, rid, command, result):
-        if not isinstance(result, dict):
+        if (not isinstance(result, dict) or type(result.get('ok')) is not bool
+                or ('status' in result and (not isinstance(result['status'], str) or not result['status']))):
             result = {'ok': False, 'status': 'error', 'error': {'code': 'invalid-dispatch-result', 'message': 'Dispatcher returned an invalid result'}}
-        return {'version': VERSION, 'ok': bool(result.get('ok', False)), 'status': result.get('status', 'completed' if result.get('ok') else 'error'),
+        return {'version': VERSION, 'ok': result['ok'], 'status': result.get('status', 'completed' if result['ok'] else 'error'),
                 'sessionId': self.session_id, 'requestId': rid, 'command': command,
                 'target': result.get('target'),
                 'data': result.get('data'), 'error': result.get('error')}
@@ -277,7 +313,7 @@ class LocalSessionServer:
         command = self.pending[request_id]
         try:
             _write_once(self.path / 'responses' / (request_id + '.json'), self._envelope(request_id, command, result))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             _write_once(self.path / 'responses' / (request_id + '.json'), self._envelope(request_id, command, {'ok': False, 'status': 'error', 'error': {'code': 'invalid-dispatch-result', 'message': 'Dispatcher result is not valid bounded JSON'}}))
         del self.pending[request_id]
         return True
@@ -302,8 +338,7 @@ class LocalSessionServer:
             cmd = msg.get('command')
             error = None
             try:
-                if (msg.get('version') != VERSION or msg.get('requestId') != rid or
-                    any(msg.get(key) != self.descriptor[key] for key in ('sessionId', 'host', 'pid', 'processStart')) or
+                if (not _matches_request_identity(msg, self.descriptor, rid) or
                     not isinstance(cmd, str) or not cmd or not isinstance(msg.get('arguments'), dict)):
                     raise ValueError('Malformed request or session identity mismatch')
                 deadline = dt.datetime.fromisoformat(msg['deadlineUtc'])
