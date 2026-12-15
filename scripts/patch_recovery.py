@@ -219,22 +219,58 @@ def installed_addon_baseline(cfg, root, host):
     return receipt, facts, sha
 
 
+def checked_addon_status(target, current, observed, code):
+    """Cross-check the PC-only command exit, summary and per-file PowerShell results."""
+    success = target["success"]
+    require(type(success) is bool and current["success"] is success and
+            code == (0 if success else 2) and target.get("error") is None and
+            current.get("error") is None and target["updated"] == current["updated"] == [] and
+            type(current.get("schemaVersion")) is int and
+            current["schemaVersion"] == 1, "Inconsistent addon check result")
+    issues = []
+    for name, item in observed.items():
+        expected = item["expectedSha256"]
+        reason = item["reason"]
+        require(isinstance(expected, str) and re.fullmatch(r"[0-9a-fA-F]{64}", expected) and
+                isinstance(reason, str) and bool(reason) and item["matches"] is (reason == "ok"),
+                f"Inconsistent addon check status: {name}")
+        if item["matches"]:
+            # Plain local files can match without the OneDrive pinned flag.
+            require(item["present"] and not item["offline"] and item["sha256"] == expected.lower() and
+                    all(item.get(flag, False) is False
+                        for flag in ("unpinned", "recallOnOpen", "recallOnDataAccess")),
+                    f"Invalid addon match: {name}")
+        else:
+            issues.append({name: reason})
+    require(target["issues"] == issues and success is (not issues),
+            "Addon summary disagrees with installed files")
+    endings = target.get("lineEndingOnly", [])
+    require(isinstance(endings, list) and len(endings) == len(set(endings)) and
+            all(name in observed and observed[name]["reason"] == "hash-mismatch" for name in endings),
+            "Invalid addon line-ending details")
+
+
 def compare_installed_addon(result, root, host, baseline, facts):
     # An unavailable installed addon is a separate blocker, not a failed
     # installation-file comparison. Never label missing evidence unchanged.
     try:
-        target = json.loads(result.stdout)["targets"]["pc"]
-        report_path = Path(target["report"])
-        require(report_path.is_absolute(), "Unexpected addon report path")
-        # Resolve before containment; a lexical prefix alone admits '..' escapes.
-        report_path = report_path.resolve(strict=True)
-        require(report_path.is_relative_to((root / "artifacts" / "addon-sync").resolve()),
-                "Unexpected addon report path")
-        require(type(target.get("success")) is bool, "Invalid addon comparison status")
+        summary = decode_evidence(result.stdout, "installed-addon-check")
+        require(summary["action"] == "check" and isinstance(summary["targets"], dict) and
+                set(summary["targets"]) == {"pc"},
+                "Unexpected addon check operation")
+        target = summary["targets"]["pc"]
+        require(target["machine"].upper() == host, "Addon summary machine mismatch")
+        run, report_path = Path(summary["run"]), Path(target["report"])
+        require(run.is_absolute() and report_path.is_absolute(), "Unexpected addon report path")
+        # Bind the exact PC report to this helper run after resolving aliases.
+        run, report_path = run.resolve(strict=True), report_path.resolve(strict=True)
+        require(run.parent == (root / "artifacts" / "addon-sync").resolve(strict=True) and
+                report_path == run / "pc-result.json", "Unexpected addon report path")
         current, sha = read_json(report_path)
-        require(Path(current["destination"]) == Path(baseline["destination"]),
+        require(Path(target["destination"]) == Path(current["destination"]) == Path(baseline["destination"]),
                 "Installed addon location changed")
         observed = addon_facts(current, host)
+        checked_addon_status(target, current, observed, result.returncode)
         changed = sorted(name for name in facts if
                          observed[name]["present"] != facts[name]["present"] or
                          observed[name]["sha256"] != facts[name]["sha256"])
@@ -245,7 +281,7 @@ def compare_installed_addon(result, root, host, baseline, facts):
                 "lineEndingOnlyVsRepo": target.get("lineEndingOnly", []),
                 "exactRepositoryMatch": target["success"], "reportSha256": sha,
                 "report": str(report_path)}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         return {"status": "unavailable", "reason": str(exc)}
 
 

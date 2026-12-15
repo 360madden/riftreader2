@@ -447,6 +447,74 @@ class PatchRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "take a fresh shared capture"):
             recovery.check_current_metadata(game, manifest)
 
+    def addon_check(self, receipt, *, report=None, expected=None, endings=None):
+        """Mirror the PC check envelope and PowerShell per-file facts."""
+        report = report or self.root / "artifacts" / "addon-sync" / "fixture" / "pc-result.json"
+        current = copy.deepcopy(receipt)
+        issues = []
+        for item in current["after"]:
+            name = item["name"]
+            sha = (expected or {}).get(name, "A" * 64)
+            reason = ("missing" if not item["present"] else "offline" if item["offline"]
+                      else "hash-mismatch" if (item["sha256"] or "").upper() != sha else "ok")
+            item.update(expectedSha256=sha, matches=reason == "ok", reason=reason)
+            if reason != "ok":
+                issues.append({name: reason})
+        current.update(schemaVersion=1, error=None, success=not issues, updated=[])
+        target = {"machine": self.host, "destination": current["destination"], "report": str(report),
+                  "success": not issues, "issues": issues, "updated": []}
+        if endings:
+            target["lineEndingOnly"] = endings
+        summary = {"action": "check", "run": str(report.parent), "targets": {"pc": target}}
+        return report, current, summary
+
+    def test_addon_check_binds_summary_status_run_and_installed_facts(self):
+        receipt = {"mode": "check", "machine": self.host, "destination": str(self.root / "installed"),
+                   "after": [{"name": name, "present": True, "pinned": True,
+                              "offline": False, "sha256": "a" * 64}
+                             for name in sorted(recovery.ADDON_FILES)]}
+        facts = recovery.addon_facts(receipt, self.host)
+        report, valid, summary = self.addon_check(receipt)
+
+        def compare(current=valid, envelope=summary, code=0, extra=""):
+            self.save(report, current)
+            raw = (json.dumps(envelope)[:-1] + extra + "}").encode()
+            return recovery.compare_installed_addon(
+                subprocess.CompletedProcess([], code, stdout=raw), self.root, self.host, receipt, facts)
+
+        ok = compare()
+        self.assertEqual(ok["status"], "unchanged")
+        self.assertTrue(ok["exactRepositoryMatch"])
+        self.assertEqual(ok["reportSha256"], recovery.digest(report))
+
+        def refused(result):
+            self.assertEqual(result["status"], "unavailable")
+            self.assertNotIn("exactRepositoryMatch", result)
+
+        refused(compare(code=2))
+        refused(compare(extra=', "action": "check"'))
+        refused(compare(extra=', "number": NaN'))
+        refused(compare(envelope=dict(summary, action="sync")))
+        other = report.parent.parent / "other"
+        other.mkdir()
+        refused(compare(envelope=dict(summary, run=str(other))))
+        for edit in ({"success": False}, {"error": "check failed"}, {"machine": "other"},
+                     {"destination": str(other)}, {"lineEndingOnly": ["live.lua"]},
+                     {"updated": ["live.lua"]}, {"issues": [{"live.lua": "hash-mismatch"}]}):
+            with self.subTest(target=edit):
+                target = dict(summary["targets"]["pc"], **edit)
+                refused(compare(envelope=dict(summary, targets={"pc": target})))
+        for edit in ({"success": False}, {"success": 1}, {"error": "incomplete"}, {"schemaVersion": True}):
+            with self.subTest(report=edit):
+                refused(compare(current=dict(valid, **edit)))
+        for edit in ({"present": False}, {"sha256": None}, {"offline": True}, {"matches": 1},
+                     {"unpinned": True}, {"recallOnDataAccess": True}, {"recallOnOpen": True},
+                     {"matches": False}, {"expectedSha256": "B" * 64}, {"reason": "unreadable"}):
+            with self.subTest(entry=edit):
+                changed = copy.deepcopy(valid)
+                changed["after"][0].update(edit)
+                refused(compare(current=changed))
+
     def test_installed_addon_baseline_and_line_endings_are_distinct(self):
         backup = self.root / "backup"
         backup.mkdir()
@@ -462,9 +530,11 @@ class PatchRecoveryTests(unittest.TestCase):
         cfg = {"installedAddonReceipt": str(before.relative_to(self.root)),
                "installedAddonReceiptSha256": sha}
         baseline, facts, _ = recovery.installed_addon_baseline(cfg, self.root, self.host)
-        current, _ = self.save("artifacts/addon-sync/fixture/pc-result.json", receipt)
-        result = subprocess.CompletedProcess([], 2, stdout=json.dumps({"targets": {"pc": {
-            "report": str(current), "success": False, "lineEndingOnly": ["live.lua"]}}}).encode())
+        expected = {row["name"]: row["sha256"] for row in entries}
+        expected["live.lua"] = "B" * 64
+        current, body, summary = self.addon_check(receipt, expected=expected, endings=["live.lua"])
+        self.save(current, body)
+        result = subprocess.CompletedProcess([], 2, stdout=json.dumps(summary).encode())
         comparison = recovery.compare_installed_addon(result, self.root, self.host, baseline, facts)
         self.assertEqual(comparison["status"], "unchanged")
         self.assertFalse(comparison["exactRepositoryMatch"])
@@ -473,6 +543,8 @@ class PatchRecoveryTests(unittest.TestCase):
         observed = json.loads(current.read_text(encoding="utf-8"))
         next(item for item in observed["after"] if item["name"] == "live.lua")["sha256"] = "E" * 64
         current.write_text(json.dumps(observed), encoding="utf-8")
+        del summary["targets"]["pc"]["lineEndingOnly"]
+        result = subprocess.CompletedProcess([], 2, stdout=json.dumps(summary).encode())
         comparison = recovery.compare_installed_addon(result, self.root, self.host, baseline, facts)
         self.assertEqual(comparison["status"], "changed")
         self.assertEqual(comparison["changed"], ["live.lua"])
@@ -488,13 +560,15 @@ class PatchRecoveryTests(unittest.TestCase):
                               "offline": False, "sha256": "A" * 64}
                              for name in sorted(recovery.ADDON_FILES)]}
         facts = recovery.addon_facts(receipt, self.host)
-        report, _ = self.save("artifacts/addon-sync/fixture/pc-result.json", receipt)
+        report, _, _ = self.addon_check(receipt)
 
-        def compare(current, *, path=report, success=False):
-            path.write_text(json.dumps(current), encoding="utf-8")
-            result = subprocess.CompletedProcess([], 2, stdout=json.dumps({
-                "targets": {"pc": {"report": str(path), "success": success}}
-            }).encode())
+        def compare(current, *, path=report, success=None):
+            _, body, summary = self.addon_check(current, report=path)
+            self.save(path, body)
+            if success is not None:
+                summary["targets"]["pc"]["success"] = success
+            result = subprocess.CompletedProcess([], 0 if body["success"] else 2,
+                                                 stdout=json.dumps(summary).encode())
             return recovery.compare_installed_addon(result, self.root, self.host, receipt, facts)
 
         # Hash spelling alone must not imply a changed installed file.
