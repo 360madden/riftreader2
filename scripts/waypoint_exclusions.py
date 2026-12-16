@@ -114,3 +114,42 @@ def first_intersection(points, zones):
         if first is not None:
             return first
     return None
+
+
+def detour_probes(start, goal, zone, hit_xyz):
+    """Suggest up to two intermediate map queries, left then right in XZ.
+
+    The caller must plan and screen both legs, including their join. The hit
+    height locates the relevant floor but does not establish a walkable surface.
+    """
+    try:
+        start, goal = _vector(start, 3), _vector(goal, 3)
+        height = _vector(hit_xyz, 3)[1]
+        zone, = normalize_zones([zone])
+        x, _, z, radius, _ = zone
+        dx, dz = goal[0] - start[0], goal[2] - start[2]
+        length = _finite(math.hypot(dx, dz))
+        if length <= 1e-9 or any(_entry(p, p, zone) is not None for p in (start, goal)):
+            return []
+        nx, nz = -dz / length, dx / length
+        margin = max(.5, radius * .5)
+        probes = []
+        for sign in (1, -1):
+            # Near an edge a fixed offset can cut back through the cylinder.
+            # Try a few wider bends without extrapolating a faraway tangent.
+            chosen = None
+            for scale in (1, 2, 3, 4, 6):
+                offset = sign * (radius + scale * margin)
+                point = [_finite(x + nx * offset), height, _finite(z + nz * offset)]
+                if point in (start, goal) or _entry(point, point, zone) is not None:
+                    continue
+                if chosen is None:
+                    chosen = point  # A curved mesh path may still work here.
+                if _entry(start, point, zone) is None and _entry(point, goal, zone) is None:
+                    chosen = point
+                    break
+            if chosen is not None:
+                probes.append(chosen)
+        return probes
+    except ValueError:
+        return []

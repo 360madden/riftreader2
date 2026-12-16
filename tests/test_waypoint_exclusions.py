@@ -2,7 +2,7 @@
 import math
 import unittest
 
-from scripts.waypoint_exclusions import first_intersection, normalize_zones
+from scripts.waypoint_exclusions import detour_probes, first_intersection, normalize_zones
 
 
 UNIT = (0, 0, 0, 1, 1)
@@ -106,6 +106,49 @@ class ExclusionTests(unittest.TestCase):
                      [[0, 10**500, 0]], [[-1e308, 0, 0], [1e308, 0, 0]]):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 first_intersection(path, [UNIT])
+
+
+class DetourProbeTests(unittest.TestCase):
+    def test_two_opposite_probes_for_a_direct_crossing(self):
+        start, goal, zone = [-4, 1, 0], [4, 1, 0], [0, 1, 0, 1, 1]
+        probes = detour_probes(start, goal, zone, [-1, 1, 0])
+        self.assertEqual([[0, 1, 1.5], [0, 1, -1.5]], probes)
+        self.assertEqual(probes[::-1], detour_probes(goal, start, zone, [1, 1, 0]))
+        for point in probes:
+            self.assertIsNone(first_intersection([start, point, goal], [zone]))
+
+    def test_translated_diagonal_uses_hit_height_and_zone_center(self):
+        start, goal = [19997, 3, -10004], [20003, 5, -9996]
+        zone = [20000, 4, -10000, 2, 1]
+        probes = detour_probes(start, goal, zone, [19998.8, 3.6, -10001.6])
+        self.assertEqual(2, len(probes))
+        for point, sign in zip(probes, [1, -1]):
+            self.assertAlmostEqual(20000 - sign * 2.4, point[0])
+            self.assertEqual(3.6, point[1])
+            self.assertAlmostEqual(-10000 + sign * 1.8, point[2])
+            self.assertIsNone(first_intersection([start, point, goal], [zone]))
+
+    def test_offset_and_near_edge_approaches_widen_when_needed(self):
+        for z in (0, .25):
+            start, goal = [-1.15, 0, z], [2, 0, z]
+            hit = [-math.sqrt(1 - z*z), 0, z]
+            probes = detour_probes(start, goal, UNIT, hit)
+            self.assertEqual(2, len(probes))
+            for point in probes:
+                self.assertIsNone(first_intersection([start, point, goal], [UNIT]))
+        # A nearly touching endpoint would push a tangent construction
+        # arbitrarily far away. Keep the planner's queries local.
+        probes = detour_probes([-1.000001, 0, 0], [2, 0, 0], UNIT, [-1, 0, 0])
+        self.assertEqual(2, len(probes))
+        self.assertTrue(all(1 < abs(point[2]) <= 4 for point in probes))
+
+    def test_no_useful_planar_direction_or_unusable_endpoint(self):
+        for a, b in (([0, -2, 0], [0, 2, 0]), ([2, 0, 0], [2, 0, 0]),
+                     ([0, 0, 0], [2, 0, 0]), ([-3, 0, 0], [1, 0, 0]),
+                     ([math.inf, 0, 0], [3, 0, 0]), ([-1e308, 0, 0], [1e308, 0, 0])):
+            with self.subTest(a=a, b=b):
+                self.assertEqual([], detour_probes(a, b, UNIT, [0, 0, 0]))
+        self.assertEqual([], detour_probes([-2, 0, 0], [2, 0, 0], UNIT, [0, math.nan, 0]))
 
 
 if __name__ == "__main__":
