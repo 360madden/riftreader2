@@ -22,7 +22,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import waypoint_destination_plan as shared
-from scripts.waypoint_navigation_candidate import inspect_candidate, _finite_number
+from scripts.waypoint_exclusions import first_intersection, normalize_zones
+from scripts.waypoint_navigation_candidate import inspect_candidate, _finite_number, _xyz as _map_xyz
 from scripts.waypoint_progress import write_json_atomic
 from scripts.observe_physical import valid_host_name
 from scripts.physical_rift import _utc_tick_order_key
@@ -54,8 +55,26 @@ def _xyz(value):
     return shared._xyz(value)
 
 
+def _diagnostic(text):
+    # Invalid UTF-16 escapes in one peer response must not prevent the other
+    # results from being saved as UTF-8. Keep the offending code unit visible.
+    return text[:400].encode("utf-8", "backslashreplace").decode("utf-8")[:400]
+
+
 def _length(points):
     return math.fsum(math.dist(a, b) for a, b in zip(points, points[1:]))
+
+
+def _exceeds_limit(a, b, limit):
+    # A translated step such as 10.3 - 10 can round just above 0.30.
+    # Only differing axes contribute roundoff. A zero limit stays exact.
+    distance = math.dist(a, b)
+    if distance <= limit:
+        return False
+    if limit == 0:
+        return True
+    rounding = max(max(math.ulp(x), math.ulp(y)) for x, y in zip(a, b) if x != y)
+    return distance - limit > min(1e-9, 4 * max(rounding, math.ulp(limit)))
 
 
 def _snap_cost(start, goal, points, snapped_start, snapped_goal, horizontal, vertical):
@@ -65,12 +84,12 @@ def _snap_cost(start, goal, points, snapped_start, snapped_goal, horizontal, ver
     points = [_xyz(point) for point in points]
     snapped = [_xyz(snapped_start), _xyz(snapped_goal)]
     for requested, projected, endpoint in zip((start, goal), snapped, (points[0], points[-1])):
-        if (math.hypot(requested[0]-projected[0], requested[2]-projected[2]) > horizontal
-                or abs(requested[1]-projected[1]) > vertical):
+        if (_exceeds_limit(requested[::2], projected[::2], horizontal)
+                or _exceeds_limit(requested[1:2], projected[1:2], vertical)):
             raise ValueError("endpoint-snap-exceeds-limit")
         # Float32 source-world coordinates may differ slightly between the
         # projected point and surface-following waypoint. Never join a gap.
-        if math.dist(projected, endpoint) > .002:
+        if _exceeds_limit(projected, endpoint, .002):
             raise ValueError("path-endpoint-disagrees-with-projection")
     length = _length(points)
     if not math.isfinite(length) or length <= 0:
@@ -110,8 +129,8 @@ def _obstacle_candidate(candidate, start, goal, layer_ref, area, horizontal, ver
             or candidate.get("routeId") != shared._identity(
                 {k: v for k, v in candidate.items() if k != "routeId"})
             or candidate.get("area") != area
-            or candidate.get("requestedStartXYZ") != start
-            or candidate.get("requestedGoalXYZ") != goal
+            or _map_xyz(candidate.get("requestedStartXYZ"), "requested start") != start
+            or _map_xyz(candidate.get("requestedGoalXYZ"), "requested goal") != goal
             or not isinstance(layer_id, str) or not layer_id.strip()
             or obstacles.get("descriptor") != layer_ref["path"]
             or obstacles.get("sha256") != layer_ref["sha256"]
@@ -136,13 +155,14 @@ def _obstacle_candidate(candidate, start, goal, layer_ref, area, horizontal, ver
     if (not isinstance(waypoints, list) or not 2 <= len(waypoints) <= 50000
             or any(not isinstance(point, dict) for point in waypoints)):
         raise ValueError("invalid-obstacle-waypoints")
-    raw_points = [point["pos"] for point in waypoints]
+    raw_points = [_map_xyz(point["pos"], "obstacle waypoint") for point in waypoints]
     raw_points = [point for index, point in enumerate(raw_points)
                   if index == 0 or point != raw_points[index - 1]]
     if (raw.get("status") != "complete" or raw_points != points
             or any(type(point.get("flags")) is not int or point["flags"] < 0 or point["flags"] & 4
                    for point in waypoints)):
         raise ValueError("obstacle-path-incomplete-or-offmesh")
+    verified = _obstacle_record(verification, "route").get("points")
     if (verification.get("schema") != "riftworld.obstacle-route-verification/1"
             or verification.get("knownDecodedGeometryStatus") != "clear"
             or verification.get("knownDecodedGeometryAvoidanceVerified") is not True
@@ -154,18 +174,53 @@ def _obstacle_candidate(candidate, start, goal, layer_ref, area, horizontal, ver
                    or physical[field] != capsule.get(other)
                    for field, other in (("agent_radius", "agentRadius"),
                                         ("agent_height", "agentHeight")))
-            or _obstacle_record(verification, "route").get("points") != points
+            or not isinstance(verified, list) or verified != points
             or candidate.get("verifiedPolylineSha256") != shared._identity(points)):
         raise ValueError("obstacle-verification-mismatch")
+    for point in verified:
+        _map_xyz(point, "obstacle verification point")
     connectors = _obstacle_record(candidate, "endpointConnectors")
     if set(connectors) != {"start", "goal"} or any(
             not isinstance(row, dict) or row.get("traversalVerified") is not False
             or row.get("status") != "projection-only-not-in-verified-route"
-            or row.get("requestedXYZ") != requested
+            or _map_xyz(row.get("requestedXYZ"), "connector request") != requested
             for row, requested in zip((connectors["start"], connectors["goal"]), (start, goal))):
         raise ValueError("invalid-endpoint-connector")
+    # Retained planner evidence and projected connectors must describe the
+    # same approach, even if the surrounding route was hashed consistently.
+    if "plannerResultSha256" in candidate and candidate["plannerResultSha256"] != shared._identity(raw):
+        raise ValueError("obstacle-planner-hash-mismatch")
+    for name, requested in (("Start", start), ("Goal", goal)):
+        snapped = _map_xyz(connectors[name.lower()]["snappedXYZ"], "connector projection")
+        for prefix, expected in (("requested", requested), ("snapped", snapped)):
+            key = prefix + name + "XYZ"
+            if key in raw and _map_xyz(raw[key], key) != expected:
+                raise ValueError("obstacle-planner-endpoint-mismatch")
     return _snap_cost(start, goal, points, connectors["start"]["snappedXYZ"],
                       connectors["goal"]["snappedXYZ"], horizontal, vertical)
+
+
+def _exclusion_hit(candidate, start, goal, zones):
+    """Screen a fully validated approach in its own source coordinate frame."""
+    if candidate["schema"] == "riftworld.candidate-path/1":
+        query = candidate["query"]
+        first, last = query["snappedStartXYZ"], query["snappedGoalXYZ"]
+        points = [point["xyz"] for point in candidate["points"]]
+    else:
+        connectors = candidate["endpointConnectors"]
+        first, last = connectors["start"]["snappedXYZ"], connectors["goal"]["snappedXYZ"]
+        points = candidate["points"]
+    # Keep both snapped points even at tiny surface rounding gaps. These
+    # connectors participate only in screening, never in verified geometry.
+    chain = [start, first, *points, last, goal]
+    hit = first_intersection(chain, zones)
+    if hit is not None:
+        i, t = hit["segmentIndex"], hit["fraction"]
+        hit["section"] = {0: "start-connector", 1: "start-surface-gap",
+                          len(points) + 1: "goal-surface-gap",
+                          len(points) + 2: "goal-connector"}.get(i, "path")
+        hit["positionXYZ"] = [a + t * (b - a) for a, b in zip(chain[i], chain[i+1])]
+    return hit
 
 
 def _scoped_pose(patch_document, observation):
@@ -201,11 +256,12 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
                obstacles=None, area=None, search_extent=.55, max_horizontal_snap=.30,
                max_vertical_snap=.50, timeout_seconds=120, riftworld_root=None,
                riftworld_python=None, riftworld_upstream=None, from_current=False,
-               session=None, runner=subprocess.run):
+               session=None, avoid_zones=(), runner=subprocess.run):
     """Choose one local geometry candidate; never authorize movement or edit a route."""
     host = platform.node()
     if not valid_host_name(host) or not valid_host_name(expected_host) or host.casefold() != expected_host.casefold():
         raise ValueError("wrong-host")
+    zones = normalize_zones(avoid_zones)
     if type(from_current) is not bool or bool(from_current) == (start is not None):
         raise ValueError("choose exactly one explicit start or from-current")
     if from_current:
@@ -306,8 +362,10 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
             if not candidate_path.is_file():
                 raise ValueError("planner-did-not-publish: " + completed.stderr[-300:])
             candidate, digest = shared._read(candidate_path, 32 * 1024 * 1024)
-            row.update(candidate={"path": str(candidate_path), "sha256": digest},
-                       plannerStatus=candidate.get("status"))
+            row["candidate"] = {"path": str(candidate_path), "sha256": digest}
+            if not isinstance(candidate.get("status"), str):
+                raise ValueError("invalid-planner-status")
+            row["plannerStatus"] = _diagnostic(candidate["status"])
             metric = (_saved_mesh_candidate(candidate, start, goal, patch_doc["patchId"],
                                             build_doc["buildId"], max_horizontal_snap, max_vertical_snap)
                       if obstacles is None else
@@ -316,12 +374,21 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
             if metric is not None:
                 if completed.returncode != 0:
                     raise ValueError("planner-exit-contradicts-complete-path")
-                row.update(status="complete-candidate", pathLength3d=metric[0], score=metric[1])
-            elif isinstance(candidate.get("reason"), str):
-                row["reason"] = candidate["reason"][:400]
+                hit = _exclusion_hit(candidate, start, goal, zones) if zones else None
+                if hit is not None:
+                    row.update(reason="intersects-avoid-zone", exclusionHit=hit)
+                else:
+                    row.update(status="complete-candidate", pathLength3d=metric[0], score=metric[1])
+            else:
+                raw = candidate.get("plannerResult")
+                reason = candidate.get("reason")
+                if not reason and isinstance(raw, dict):
+                    reason = raw.get("reason")
+                if isinstance(reason, str):
+                    row["reason"] = _diagnostic(reason)
         except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError,
                 subprocess.SubprocessError) as error:
-            row.update(status="unavailable", reason=str(error)[:400])
+            row.update(status="unavailable", reason=_diagnostic(str(error)))
         unchanged()
         rows.append(row)
 
@@ -356,6 +423,7 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
               "status": "planned-candidate" if selected else "unavailable",
               "backend": "decoded-obstacle" if obstacles is not None else "saved-detour",
               "startXYZ": start, "inputs": inputs, "alternatives": rows, "selected": selected,
+              **({"avoidZones": zones} if zones else {}),
               **({"startSource": "current-native-candidate", "startObservation": observation,
                   "postPlanningObservation": after, "observationAdmission": admission,
                   "observationBlocker": blocker} if from_current else {}),
@@ -375,6 +443,10 @@ def main(argv=None):
                         help="fresh input-free pose from an exact idle Waypoints session")
     parser.add_argument("--session")
     parser.add_argument("--to", dest="goals", type=_xyz, action="append", required=True)
+    parser.add_argument("--avoid-zone", dest="avoid_zones", action="append", default=[],
+                        metavar="X,Y,Z,RADIUS,HALF_HEIGHT",
+                        help="exclude paths touching a closed Y-up cylinder in source coordinates "
+                             "(repeat up to eight times, include desired clearance in dimensions)")
     parser.add_argument("--out-dir", dest="output_directory", type=Path, required=True)
     parser.add_argument("--patch", type=Path)
     parser.add_argument("--build", type=Path)
@@ -387,7 +459,9 @@ def main(argv=None):
     for name in ("root", "python", "upstream"):
         parser.add_argument("--riftworld-" + name, type=Path)
     try:
-        result = plan_local(**vars(parser.parse_args(argv)))
+        args = parser.parse_args(argv)
+        args.avoid_zones = [[float(n) for n in zone.split(",")] for zone in args.avoid_zones]
+        result = plan_local(**vars(args))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(json.dumps({"status": "blocked", "reason": str(error), "inputSent": False}))
         return 2

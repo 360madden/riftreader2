@@ -61,6 +61,46 @@ class FeedbackTests(unittest.TestCase):
         result = self.assess([(0, 10, z) for z in (0, .14, -.14, 0)])
         self.assertEqual("no-net-progress-candidate", result["status"])
         self.assertIsNone(result["stationaryTailCandidate"])
+        self.assertEqual("lateral-reversal", result["motionPatternCandidate"])
+
+    def test_motion_pattern_distinguishes_return_retreat_and_lateral_drift(self):
+        # The last retreat goes behind the leg start. Route distance clamps
+        # there, but the observed displacement still points backward.
+        for xs, zs, pattern in (
+                ((1, 1.4, 1.2, 1.1), (0,)*4, "along-leg-reversal"),
+                ((1, .9, .8, .7), (0,)*4, "backtracking"),
+                ((0, -.05, -.10, -.15), (0,)*4, "backtracking"),
+                ((1,)*4, (0, -.08, -.18, -.25), "lateral-drift"),
+                ((1, 1.04, 1.08, 1.12), (0, .04, .08, .12), "unresolved")):
+            with self.subTest(pattern=pattern, xs=xs):
+                result = self.assess([(x, 10, z) for x, z in zip(xs, zs)])
+                self.assertEqual("no-net-progress-candidate", result["status"])
+                self.assertEqual(pattern, result["motionPatternCandidate"])
+                self.assertIsNone(result["stationaryTailCandidate"])
+                self.assertTrue(result["replanSuggested"])
+
+    def test_motion_pattern_follows_reverse_traversal_on_a_rotated_leg(self):
+        route = {"waypoints": [["a", 3, 4], ["b", 0, 0]], "heights": [10, 10]}
+        self.route = RouteProgress(route, direction="reverse", identity=self.route.identity)
+        self.route.begin({"x": 0, "y": 10, "z": 0})
+        self.route.confirm_arrival(0, self.route.ordered_points[0])
+        for distances, offsets, pattern in (
+                ((2, 1.9, 1.8, 1.7), (0,)*4, "backtracking"),
+                ((2, 2.4, 2.2, 2.1), (0,)*4, "along-leg-reversal"),
+                ((2,)*4, (0, .2, -.2, .01), "lateral-reversal")):
+            points = [(.6*d - .8*s, 10, .8*d + .6*s) for d, s in zip(distances, offsets)]
+            self.assertEqual(pattern, self.assess(points)["motionPatternCandidate"])
+
+    def test_motion_pattern_never_overrides_terminal_or_context_checks(self):
+        for points, expected, status in (
+                ([(1, 10, 0)] * 4, True, "stalled-candidate"),
+                ([(x, 10, 0) for x in (1, 1.4, 1.1, 1.3)], True, "forward-progress-candidate"),
+                ([(x, 10, 0) for x in (1, .9, .8, .7)], False, "translation-not-expected"),
+                ([(x, 10, 0) for x in (4, 4, 3.9, 3.8)], True, "near-waypoint-candidate"),
+                ([(1, 12, 0)] * 4, True, "height-context-mismatch")):
+            result = self.assess(points, expected=expected)
+            self.assertEqual(status, result["status"])
+            self.assertNotIn("motionPatternCandidate", result)
 
     def test_terminal_diagnosis_keeps_duration_and_context_guards(self):
         times = (0, .5, 1, 1.5, 2)

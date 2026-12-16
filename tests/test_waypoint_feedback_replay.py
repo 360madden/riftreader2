@@ -51,6 +51,13 @@ class ReplayTests(unittest.TestCase):
     def assess(self, data):
         return assess_retained_leg(*data, route_sha256="b"*64)
 
+    @staticmethod
+    def append_pose(data, stamp, **axes):
+        native = data[3]
+        last = dict(native["path"][-1], observedAtUtc="2026-11-27T10:00:" + stamp + "Z", **axes)
+        native["path"].append(last)
+        native.update(readCount=len(native["path"]), position={a: last[a] for a in "xyz"})
+
     def test_stall_and_forward_are_candidates_without_mutation(self):
         for moving, status in [(False, "stalled-candidate"), (True, "forward-progress-candidate")]:
             data = fixture(moving)
@@ -64,6 +71,122 @@ class ReplayTests(unittest.TestCase):
             self.assertTrue(result["requiresExplicitNewRun"])
             self.assertFalse(result["currentFreshnessVerified"])
             self.assertEqual(before, data)
+
+    def test_halted_near_goal_after_release_keeps_hold_history_without_detour_or_arrival(self):
+        data = fixture()
+        data[3]["reason"] = "post-release-arrival-not-settled"
+        self.append_pose(data, "02.000", x=3.6)
+        self.append_pose(data, "02.075", x=3.7, y=10.5)
+        before = copy.deepcopy(data)
+        result = self.assess(data)
+        self.assertFalse(result["replanSuggested"])
+        self.assertEqual("stalled-candidate", result["status"])
+        self.assertEqual("halted", result["nativeOutcome"])
+        self.assertIsNone(result["historicalStall"])
+        self.assertEqual("terminal-near-goal", result["replanSuppressedReason"])
+        self.assertEqual({"phase": "after-release", "position": data[3]["position"], "nearGoal": True},
+                         result["terminalObservation"])
+        self.assertFalse(result["inputSent"] or result["automaticRetry"])
+        self.assertEqual(before, data)
+
+    def test_release_drift_and_return_cannot_preserve_a_stall_location(self):
+        for change in ({"x": .051}, {"y": 10.101}, {"z": -.051}, {"x": 2.5}):
+            with self.subTest(change=change):
+                data = fixture()
+                self.append_pose(data, "01.950", **change)
+                self.append_pose(data, "02.025", x=0, y=10, z=0)
+                result = self.assess(data)
+                self.assertFalse(result["replanSuggested"])
+                self.assertEqual("movement-after-hold", result["replanSuppressedReason"])
+                self.assertIsNone(result["historicalStall"])
+                self.assertEqual(4, result["stationaryTailCandidate"]["sampleCount"])
+
+        # Each later observation alone would be close enough to the anchor.
+        data = fixture()
+        self.append_pose(data, "01.850", x=.04)
+        self.append_pose(data, "01.950", x=-.04)
+        self.assertEqual("movement-after-hold", self.assess(data)["replanSuppressedReason"])
+
+    def test_post_halt_samples_can_only_veto_the_held_stall(self):
+        for status, xs, reason in (
+                ("movement-detected", (0, 0), "movement-after-hold"),  # yaw alone
+                ("pass", (3.9, 3.91), "terminal-near-goal"),
+                ("pass", (.20, .24), "movement-after-hold"),
+                ("unavailable", (.20,), "movement-after-hold"),
+                ("pass", (.01, .02), None)):
+            with self.subTest(status=status, xs=xs):
+                data = fixture()
+                samples = [{"position": {"x": x, "y": 10, "z": 0}, "source": "fixture",
+                            "bearing": 90 + (i if status == "movement-detected" else 0),
+                            "acquired": 250.0 + i*.25} for i, x in enumerate(xs)]
+                data[2]["stopVerification"] = {"status": status, "samples": samples,
+                                               "qualification": "Two native candidate poses after halt"}
+                before = copy.deepcopy(data)
+                result = self.assess(data)
+                self.assertEqual("stalled-candidate", result["status"])
+                self.assertEqual("halted", result["nativeOutcome"])
+                self.assertEqual({"phase": "post-halt-check", "position": samples[-1]["position"],
+                                  "nearGoal": reason == "terminal-near-goal"}, result["terminalObservation"])
+                self.assertEqual(reason, result["replanSuppressedReason"])
+                self.assertEqual(reason is None, result["replanSuggested"])
+                if reason:
+                    self.assertIsNone(result["historicalStall"])
+                else:
+                    self.assertEqual(data[3]["position"], result["historicalStall"]["position"])
+                self.assertFalse(result["inputSent"] or result["automaticRetry"])
+                self.assertEqual(before, data)
+
+    def test_post_halt_samples_cannot_erase_prior_excursions_or_hide_invalid_positions(self):
+        data = fixture()
+        self.append_pose(data, "01.950", x=3.9)
+        sample = {"position": {"x": 0, "y": 10, "z": 0}}
+        data[2]["stopVerification"] = {"status": "pass", "samples": [sample, sample]}
+        self.assertEqual("terminal-near-goal", self.assess(data)["replanSuppressedReason"])
+        for bad in (None, {}, [None], [{"position": {"x": True, "y": 10, "z": 0}}], [sample]*3):
+            with self.subTest(samples=bad), self.assertRaises(ValueError):
+                data[2]["stopVerification"]["samples"] = bad
+                self.assess(data)
+
+    def test_event_history_rejects_explicit_stop_and_release_faults_only(self):
+        data = fixture()
+        history = data[2]["events"] = [
+            {"status": "moving", "reason": "STOP remains available"},
+            {"status": "route-progress", "desktopInputsDown": ["W"], "trusted": False},
+            {"status": "halted", "releaseSucceeded": True, "desktopInputsDown": []},
+            {"status": "halted", "originalReason": "progress-stalled", "inputReleaseFault": False}]
+        self.assertTrue(self.assess(data)["replanSuggested"])
+        for event in ({"status": "stopping"}, {"status": "stopped"},
+                      {"status": "halted", "originalReason": "operator STOP; native movement release verified"},
+                      {"status": "halted", "reason": "STOP requested; stationary check unavailable"},
+                      {"status": "halted", "inputReleaseFault": True},
+                      {"status": "halted", "releaseSucceeded": False},
+                      {"status": "halted", "desktopInputsDown": ["W"]}):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                data[2]["events"] = [event, *history]
+                self.assess(data)
+
+    def test_stall_is_historical_and_distinguishes_release_call_boundaries(self):
+        for stamp, phase in ((None, "held"), ("01.8000000", "held"),
+                             ("01.8000001", "release-call"), ("01.8999999", "release-call"),
+                             ("01.9000000", "after-release")):
+            with self.subTest(stamp=stamp):
+                data = fixture()
+                if stamp is not None:
+                    self.append_pose(data, stamp, x=.05, y=10.10)
+                result = self.assess(data)
+                self.assertEqual(phase, result["terminalObservation"]["phase"])
+                self.assertTrue(result["replanSuggested"])
+                self.assertIsNone(result["replanSuppressedReason"])
+                self.assertFalse(result["currentIdentityVerified"] or result["currentFreshnessVerified"])
+                self.assertFalse(result["inputSent"] or result["automaticRetry"])
+                stall = result["historicalStall"]
+                self.assertTrue(stall["reviewOnly"])
+                self.assertEqual("rr2-native-xyz", stall["coordinateFrame"])
+                self.assertEqual(data[3]["goal"], stall["goal"])
+                # A later sample may support the diagnosis but is outside the hold.
+                expected = data[3]["position"] if phase == "held" else {"x": 0, "y": 10, "z": 0}
+                self.assertEqual(expected, stall["position"])
+        self.assertIsNone(self.assess(fixture(moving=True))["historicalStall"])
 
     def test_qualification_and_provenance_refusals(self):
         cases = [
@@ -233,6 +356,8 @@ class ReplayTests(unittest.TestCase):
         self.assertFalse(result["replanSuggested"])
         self.assertFalse(result["inputSent"])
         self.assertEqual("arrived", result["nativeOutcome"])
+        self.assertIsNone(result["historicalStall"])
+        self.assertEqual("native-arrival", result["replanSuppressedReason"])
         run["inputRecovery"] = {"kind": "native-continuous-move-recovery", "releaseSucceeded": True}
         with self.assertRaisesRegex(ValueError, "input-recovery"):
             self.assess(data)
@@ -348,7 +473,11 @@ class ReplayTests(unittest.TestCase):
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(0, main(cli))
-            self.assertEqual("stalled-candidate", json.loads(output.getvalue())["status"])
+            cli_result = json.loads(output.getvalue())
+            self.assertEqual("stalled-candidate", cli_result["status"])
+            self.assertEqual(data[3]["position"], cli_result["historicalStall"]["position"])
+            self.assertEqual(data[3]["goal"], cli_result["historicalStall"]["goal"])
+            self.assertEqual("held", cli_result["terminalObservation"]["phase"])
             self.assertEqual(original, {p: p.read_bytes() for p in paths.values()})
             paths["native_receipt"].write_text("{}\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "hash-mismatch"):

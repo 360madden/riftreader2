@@ -78,6 +78,21 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagrees"):
             inspect_candidate(sign(c))
 
+    def test_raw_planner_boolean_cannot_impersonate_a_number(self):
+        for field in ("pos", "flags", "requestedStartXYZ", "snappedStartXYZ"):
+            c = sample()
+            raw = c["plannerResult"] = {
+                "waypoints": [{"pos": p["xyz"], "flags": p["flags"]} for p in c["points"]],
+                "status": "complete", "cacheKey": c["planner"]["buildId"], **c["query"]}
+            if field == "flags":
+                raw["waypoints"][0]["flags"] = True
+            elif field == "pos":
+                raw["waypoints"][0]["pos"] = [False, 1, 2]
+            else:
+                raw[field] = [False, 1, 2]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                inspect_candidate(sign(c))
+
     def test_cli_refuses_missing_file(self):
         script = Path(__file__).resolve().parents[1] / "scripts" / "waypoint_navigation_candidate.py"
         run = subprocess.run([sys.executable, str(script), "inspect", "missing-candidate.json"], capture_output=True, text=True)
@@ -88,7 +103,7 @@ class CandidateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "candidate.json"
             for payload in (b'{"a":1,"a":2}', b'{"a":{"x":1,"x":2}}',
-                            b'{"x":NaN}', b'{"x":Infinity}'):
+                            b'{"x":NaN}', b'{"x":Infinity}', b'{"x":1e999}'):
                 path.write_bytes(payload)
                 with self.subTest(payload=payload), self.assertRaises(ValueError):
                     read_candidate(path)
