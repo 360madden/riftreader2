@@ -17,6 +17,8 @@ LANES = {
     "planning": (
         "tests.test_waypoint_exclusions",
         "tests.test_waypoint_local_plan",
+        "tests.test_waypoint_local_detour",
+        "tests.test_waypoint_obstacle_detour",
         "tests.test_waypoint_navigation_candidate",
     ),
     "adoption": (

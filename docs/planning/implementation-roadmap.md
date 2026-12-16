@@ -1,7 +1,9 @@
 # RR2 roadmap
 
 **December 16, 2026 · Offline navigation.** The local planner now considers
-operator-specified exclusion zones when comparing approaches. Replay can
+operator-specified exclusion zones when comparing approaches. For one
+explicit goal, [`--try-detour`](../workflows/codex.md#try-a-detour-to-the-same-goal)
+can query both sides of a blocking zone and compare two-leg paths. Replay can
 distinguish motion patterns and withdraw a detour suggestion after later
 movement. See [stall review and alternate approaches](../workflows/codex.md#review-a-stall-and-compare-alternate-approaches).
 These checks use synthetic paths. Map alignment and physical traversal still

@@ -447,6 +447,8 @@ def main(argv=None):
                         metavar="X,Y,Z,RADIUS,HALF_HEIGHT",
                         help="exclude paths touching a closed Y-up cylinder in source coordinates "
                              "(repeat up to eight times, include desired clearance in dimensions)")
+    parser.add_argument("--try-detour", action="store_true",
+                        help="try both sides of the first blocking zone for a single explicit start and goal")
     parser.add_argument("--out-dir", dest="output_directory", type=Path, required=True)
     parser.add_argument("--patch", type=Path)
     parser.add_argument("--build", type=Path)
@@ -461,7 +463,12 @@ def main(argv=None):
     try:
         args = parser.parse_args(argv)
         args.avoid_zones = [[float(n) for n in zone.split(",")] for zone in args.avoid_zones]
-        result = plan_local(**vars(args))
+        planner = plan_local
+        if args.try_detour:
+            from scripts.waypoint_local_detour import plan_detour
+            planner = plan_detour
+        del args.try_detour
+        result = planner(**vars(args))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(json.dumps({"status": "blocked", "reason": str(error), "inputSent": False}))
         return 2

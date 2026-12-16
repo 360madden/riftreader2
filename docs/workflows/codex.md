@@ -111,14 +111,39 @@ for negative X. Supply up to eight zones. The same filter works with
 RR2 screens each path segment, including the short projections at both ends.
 Touching a boundary excludes that approach. Starting inside excludes every
 approach. The planner ranks the remaining results by existing path cost.
-It does not generate a new path around the cylinder. If every approach is
-unavailable, the command exits 2 and saves the reasons in `plan.json`.
+By default, RR2 considers only the supplied approaches. If none qualify,
+the command exits 2 and saves the reasons in `plan.json`.
 
 An excluded row retains the peer's `plannerStatus`. Its `exclusionHit`
 identifies the first contact by zone index, segment index, section, fraction
 and XYZ. Both indices start at zero. Segment order follows the requested
 start, projected start, returned path points, projected goal and requested
 goal. No result changes the loaded route or authorizes movement.
+
+### Try a detour to the same goal
+
+Use `--try-detour` with either planner backend, an explicit `--from`, one
+`--to` and at least one `--avoid-zone`. Omit `--session` and `--from-current`.
+
+```powershell
+python -B scripts/waypoint_local_plan.py `
+  --expected-host "$([Environment]::MachineName)" `
+  --patch PATCH_JSON --build NAVIGATION_JSON `
+  --from=-4,1,0 --to=4,1,0 --avoid-zone=0,1,0,1,1 `
+  --try-detour --out-dir artifacts/NEW_DETOUR
+```
+
+RR2 queries the direct path once. Only if a zone blocks that path does RR2
+try one point on each side of the first blocking cylinder at the height of
+first contact. Both legs must pass the same planner and all zone checks.
+The first leg must end exactly where the second begins.
+RR2 makes at most five queries and selects the lowest combined score.
+
+`plan.json` always describes the direct attempt. Read `detour.json`
+(`rr2.local-detour-review/1`) for the overall result. If no path qualifies,
+`selected` is null. Otherwise `selected.legs` contains one hash-pinned
+direct leg (`selected.viaXYZ` is null) or two hash-pinned legs meeting at
+`selected.viaXYZ`. These paths are for review only. RR2 sends no input.
 
 ### Continuous integration
 
