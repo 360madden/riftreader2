@@ -15,6 +15,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 LANES = {
     "planning": (
+        "tests.test_waypoint_exclusions",
         "tests.test_waypoint_local_plan",
         "tests.test_waypoint_navigation_candidate",
     ),

@@ -1,0 +1,97 @@
+"""Regression cases for route screening in the planner's Y-up map frame."""
+import math
+import unittest
+
+from scripts.waypoint_exclusions import first_intersection, normalize_zones
+
+
+UNIT = (0, 0, 0, 1, 1)
+
+
+class ExclusionTests(unittest.TestCase):
+    def test_segment_crosses_without_a_waypoint_inside(self):
+        self.assertEqual({"zoneIndex": 0, "segmentIndex": 0, "fraction": .25},
+                         first_intersection([[-2, 0, 0], [2, 0, 0]], [UNIT]))
+
+    def test_skip_overpass_and_select_first_crossing_in_traversal_order(self):
+        path = [[-5, 4, 0], [5, 4, 0], [5, 0, 0], [-5, 0, 0], [5, 0, 0]]
+        zones = [(-2, 0, 0, .5, 1), (2, 0, 0, .5, 1)]
+        self.assertEqual({"zoneIndex": 1, "segmentIndex": 2, "fraction": .25},
+                         first_intersection(path, zones))
+
+    def test_entry_requires_simultaneous_height_and_radius_contact(self):
+        # The segment enters the horizontal disk at 1/4 and leaves at 3/4.
+        start = [-2, 0, 0]
+        self.assertIsNone(first_intersection([start, [2, 5, 0]], [UNIT]))
+        self.assertEqual(.25, first_intersection([start, [2, 4, 0]], [UNIT])["fraction"])
+        self.assertEqual(.5, first_intersection([[-2, 3, 0], [2, -1, 0]], [UNIT])["fraction"])
+
+    def test_closed_caps_and_side_tangency(self):
+        for y in (-1, 1):
+            hit = first_intersection([[1, y, -2], [1, y, 2]], [UNIT])
+            self.assertEqual(.5, hit["fraction"])
+        self.assertIsNone(first_intersection([[1.000001, 0, -2], [1.000001, 0, 2]], [UNIT]))
+        self.assertIsNone(first_intersection([[-2, 1.000001, 0], [2, 1.000001, 0]], [UNIT]))
+        self.assertEqual(1, first_intersection([[0, 0, -3], [0, 0, -1]], [UNIT])["fraction"])
+
+    def test_oblique_tangent_and_departure_from_edge(self):
+        # Direction (8, -15) is tangent at (15, 8) on a radius-17 circle.
+        hit = first_intersection([[7, 0, 23], [31, 0, -22]], [(0, 0, 0, 17, 1)])
+        self.assertAlmostEqual(1 / 3, hit["fraction"], places=13)
+        for edge, outside, radius in (([0, 0, 18], [-5, -3, 19], 18),
+                                      ([8, 0, -6], [4, 0, -12], 10)):
+            self.assertEqual(0, first_intersection([edge, outside], [(0, 0, 0, radius, 1)])["fraction"])
+            self.assertEqual(1, first_intersection([outside, edge], [(0, 0, 0, radius, 1)])["fraction"])
+
+    def test_translated_decimal_boundaries_and_near_misses(self):
+        # 10.3 - 10 rounds above .3. Translation must preserve which floor
+        # intersects the path and whether a tangent hits the cylinder.
+        for offset in (10., 20000., -20000.):
+            for sign in (-1, 1):
+                p = [-10, offset, offset]
+                q = [-5, offset, offset]
+                for extra in (0., 1e-10):
+                    edge = offset + sign * (.3 + extra)
+                    cases = [
+                        ([p, q], [-7, edge, offset, .25, .3], .55),
+                        ([p, q], [-7, offset, edge, .3, .25], .6),
+                        ([p], [-10, offset, edge, .3, .25], 0),
+                        ([p, [-10, offset + 1, offset]], [-10, offset, edge, .3, 1], 0),
+                        ([[-10, offset - sign, offset], p], [-10, edge, offset, 1, .3], 1),
+                    ]
+                    for path, zone, fraction in cases:
+                        with self.subTest(path=path, zone=zone):
+                            hit = first_intersection(path, [zone])
+                            if extra:
+                                self.assertIsNone(hit)
+                            else:
+                                self.assertIsNotNone(hit)
+                                self.assertAlmostEqual(fraction, hit["fraction"], places=12)
+
+    def test_vertical_and_zero_length_paths(self):
+        self.assertEqual(.25, first_intersection([[0, -2, 0], [0, 2, 0]], [UNIT])["fraction"])
+        self.assertIsNone(first_intersection([[2, 2, 0], [2, -2, 0]], [UNIT]))
+        self.assertIsNone(first_intersection([[2, 0, 0], [2, 0, 0]], [UNIT]))
+        for path in ([[1, 0, 0]], [[1, 0, 0], [1, 0, 0]], [[0, 0, 0], [10, 10, 10]]):
+            self.assertEqual({"zoneIndex": 0, "segmentIndex": 0, "fraction": 0.0},
+                             first_intersection(path, [UNIT, UNIT]))
+
+    def test_zone_validation_and_no_exclusions(self):
+        self.assertEqual([list(UNIT)] * 8, normalize_zones((UNIT,) * 8))
+        self.assertIsNone(first_intersection([[0, 0, 0]], []))
+        for zones in (None, "0,0,0,1,1", [UNIT] * 9, [UNIT[:-1]], [None],
+                      [(0, 0, 0, 0, 1)], [(0, 0, 0, 1, -1)],
+                      [(True, 0, 0, 1, 1)], [(0, 0, 0, "1", 1)],
+                      [(0, math.inf, 0, 1, 1)], [(0, 0, 0, 1, math.nan)]):
+            with self.subTest(zones=zones), self.assertRaises(ValueError):
+                normalize_zones(zones)
+
+    def test_bad_path_never_counts_as_clear(self):
+        for path in (None, [], [[1, 2]], [[0, 0, 0], [0, 1, False]], [[0, math.nan, 0]],
+                     [[0, 10**500, 0]], [[-1e308, 0, 0], [1e308, 0, 0]]):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                first_intersection(path, [UNIT])
+
+
+if __name__ == "__main__":
+    unittest.main()
