@@ -27,7 +27,7 @@ def candidate(start, goal, points, *, status="complete"):
     return sign(value)
 
 
-class LocalPlanTests(unittest.TestCase):
+class LocalPlanFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.patch = self.root / "patch.json"
@@ -45,6 +45,32 @@ class LocalPlanTests(unittest.TestCase):
         self.calls = 0
         self.change = None
 
+    def obstacle_receipt(self, layer, goal, *, start=None):
+        points = [self.start if start is None else start, goal]
+        return {
+            "schema": "riftworld.obstacle-aware-route/1", "area": "A",
+            "requestedStartXYZ": points[0], "requestedGoalXYZ": points[1],
+            "obstacles": {"descriptor": layer["path"], "sha256": layer["sha256"], "obstacleLayerId": "layer"},
+            "navigationSafetyVerified": False, "nativeCollisionVerified": False, "traversalVerified": False,
+            "status": "known-geometry-clear", "coverageStatus": "complete", "obstacleCleared": True,
+            "coverage": {"complete": True}, "allowUnknownCoverage": False,
+            "knownDecodedGeometryStatus": "clear", "points": points,
+            "physicalAgentProfile": {"agent_radius": .5, "agent_height": 1.8},
+            "plannerResult": {"status": "complete", "waypoints": [
+                {"pos": point, "flags": i+1} for i, point in enumerate(points)]},
+            "verification": {"schema": "riftworld.obstacle-route-verification/1", "area": "A",
+                             "knownDecodedGeometryStatus": "clear",
+                             "knownDecodedGeometryAvoidanceVerified": True, "obstacleLayerSource": layer,
+                             "obstacleLayerId": "layer", "route": {"points": points},
+                             "capsule": {"agentRadius": .5, "agentHeight": 1.8}},
+            "verifiedPolylineSha256": local.shared._identity(points),
+            "endpointConnectors": {name: {"requestedXYZ": point, "snappedXYZ": point,
+                "traversalVerified": False, "status": "projection-only-not-in-verified-route"}
+                for name, point in zip(("start", "goal"), points)},
+        }
+
+
+class LocalPlanTests(LocalPlanFixture):
     def runner(self, args, **kwargs):
         self.assertEqual(args[2:5], ["-m", "riftworld", "query"])
         self.assertEqual(kwargs["timeout"], 120)
@@ -367,30 +393,6 @@ class LocalPlanTests(unittest.TestCase):
             with self.subTest(override=override), self.assertRaises(ValueError):
                 self.plan(**override)
         self.assertEqual(0, self.calls)
-
-    def obstacle_receipt(self, layer, goal):
-        points = [self.start, goal]
-        return {
-            "schema": "riftworld.obstacle-aware-route/1", "area": "A",
-            "requestedStartXYZ": points[0], "requestedGoalXYZ": points[1],
-            "obstacles": {"descriptor": layer["path"], "sha256": layer["sha256"], "obstacleLayerId": "layer"},
-            "navigationSafetyVerified": False, "nativeCollisionVerified": False, "traversalVerified": False,
-            "status": "known-geometry-clear", "coverageStatus": "complete", "obstacleCleared": True,
-            "coverage": {"complete": True}, "allowUnknownCoverage": False,
-            "knownDecodedGeometryStatus": "clear", "points": points,
-            "physicalAgentProfile": {"agent_radius": .5, "agent_height": 1.8},
-            "plannerResult": {"status": "complete", "waypoints": [
-                {"pos": point, "flags": i+1} for i, point in enumerate(points)]},
-            "verification": {"schema": "riftworld.obstacle-route-verification/1", "area": "A",
-                             "knownDecodedGeometryStatus": "clear",
-                             "knownDecodedGeometryAvoidanceVerified": True, "obstacleLayerSource": layer,
-                             "obstacleLayerId": "layer", "route": {"points": points},
-                             "capsule": {"agentRadius": .5, "agentHeight": 1.8}},
-            "verifiedPolylineSha256": local.shared._identity(points),
-            "endpointConnectors": {name: {"requestedXYZ": point, "snappedXYZ": point,
-                "traversalVerified": False, "status": "projection-only-not-in-verified-route"}
-                for name, point in zip(("start", "goal"), points)},
-        }
 
     def test_mapped_obstacles_keep_good_alternate_and_explain_rejections(self):
         # Exercise the same on-disk publication and ranking path as the peer
