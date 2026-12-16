@@ -1,5 +1,12 @@
 # RR2 roadmap
 
+**December 16, 2026 · Offline navigation.** The local planner now considers
+operator-specified exclusion zones when comparing approaches. Replay can
+distinguish motion patterns and withdraw a detour suggestion after later
+movement. See [stall review and alternate approaches](../workflows/codex.md#review-a-stall-and-compare-alternate-approaches).
+These checks use synthetic paths. Map alignment and physical traversal still
+need independent verification before any route can be used for movement.
+
 **November 27 navigation priority:** Resume functional local navigation ahead of
 additional player-stat discovery. The coordinate-driven local planner now
 queries the persisted Detour mesh without an LLM or authored destination catalog,

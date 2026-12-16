@@ -72,6 +72,52 @@ Historical UTC differences do not prove monotonic timing or current freshness.
 A replan suggestion is review-only: the command leaves the checkpoint intact
 and does not plan, adopt, retry or send input.
 
+### Review a stall and compare alternate approaches
+
+In the replay report, `status` describes the interval when the forward key
+was held. Check `nativeOutcome` and `terminalObservation` for the final result.
+If the player moved after the hold or finished near the goal, replay can
+withdraw its detour suggestion and explain why in `replanSuppressedReason`.
+For motion without forward progress, `motionPatternCandidate` distinguishes
+backtracking, reversal along the leg, lateral reversal, lateral drift and
+unresolved motion.
+
+`historicalStall` records the last supported stall position and intended goal
+in native XYZ for review. A stall alone cannot establish an obstacle. Verify
+the location in the source map before choosing an exclusion. The planner
+never imports a stall automatically.
+
+Use the local planner to compare up to four acceptable approach points for
+one objective. This example uses illustrative source coordinates and requires
+a compatible saved patch, navigation build and configured RiftWorld checkout.
+
+```powershell
+python -B scripts/waypoint_local_plan.py `
+  --expected-host "$([Environment]::MachineName)" `
+  --patch PATCH_JSON --build NAVIGATION_JSON `
+  --from=0,1,2 --to=3,1,2 --to=2,1,5 `
+  --avoid-zone=1.5,1,2,0.25,0.5 `
+  --out-dir artifacts/NEW_LOCAL_PLAN
+```
+
+Each `--avoid-zone=X,Y,Z,RADIUS,HALF_HEIGHT` describes a cylinder in map
+units. Y points up. The example covers heights 0.5 through 1.5. Include
+clearance in the radius and half-height, both positive. Use the equals sign
+for negative X. Supply up to eight zones. The same filter works with
+`--obstacles LAYER_JSON --area AREA` in place of the saved patch and build.
+
+RR2 screens each path segment, including the short projections at both ends.
+Touching a boundary excludes that approach. Starting inside excludes every
+approach. The planner ranks the remaining results by existing path cost.
+It does not generate a new path around the cylinder. If every approach is
+unavailable, the command exits 2 and saves the reasons in `plan.json`.
+
+An excluded row retains the peer's `plannerStatus`. Its `exclusionHit`
+identifies the first contact by zone index, segment index, section, fraction
+and XYZ. Both indices start at zero. Segment order follows the requested
+start, projected start, returned path points, projected goal and requested
+goal. No result changes the loaded route or authorizes movement.
+
 ### Continuous integration
 
 GitHub Actions runs the `RR2 CI` workflow on worker pull requests targeting
