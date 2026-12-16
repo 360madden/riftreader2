@@ -233,6 +233,39 @@ class LocalPlanTests(unittest.TestCase):
         self.assertEqual(0, result["selected"]["index"])
         self.assertIn("endpoint-snap", result["alternatives"][1]["reason"])
 
+    def test_nominal_snap_boundary_does_not_discard_the_shorter_approach(self):
+        self.start = [7, 1, 2]
+        self.goals = [[9, 1, 2], [10, 1, 2]]
+
+        def change(index, value):
+            if index == 1:
+                value.update(candidate(self.start, self.goals[index], [self.start, [10.3, 1, 2]]))
+
+        self.change = change
+        self.assertEqual(1, self.plan()["selected"]["index"])
+
+    def test_projection_boundaries_allow_only_roundoff(self):
+        for offset in (10, -20000, 20000):
+            start, goal = [offset - 5, offset, 0], [offset, offset, 0]
+            for dimension, bound, error in ((0, .30, "snap"), (1, .30, "snap"), (2, .002, "projection")):
+                def cost(delta):
+                    projection = goal.copy()
+                    endpoint = goal.copy()
+                    if dimension == 2:
+                        endpoint[0] += delta
+                    else:
+                        projection[dimension] += delta
+                        endpoint = projection
+                    return local._snap_cost(start, goal, [start, endpoint], start, projection, .30, .30)
+                with self.subTest(offset=offset, dimension=dimension):
+                    self.assertGreater(cost(bound)[0], 0)
+                    with self.assertRaisesRegex(ValueError, error):
+                        cost(bound + 1e-10)
+        goal = [2, 1, 2]
+        shifted = [1.0000000000000002, 1, 2]
+        with self.assertRaisesRegex(ValueError, "snap"):
+            local._snap_cost([1, 1, 2], goal, [shifted, goal], shifted, goal, 0, 0)
+
     def test_source_mutation_aborts_before_publication(self):
         self.change = lambda *_: self.patch.write_text("changed", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "local-planning-input-changed"):

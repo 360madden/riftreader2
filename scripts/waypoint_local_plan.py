@@ -65,6 +65,18 @@ def _length(points):
     return math.fsum(math.dist(a, b) for a, b in zip(points, points[1:]))
 
 
+def _exceeds_limit(a, b, limit):
+    # A translated step such as 10.3 - 10 can round just above 0.30.
+    # Only differing axes contribute roundoff. A zero limit stays exact.
+    distance = math.dist(a, b)
+    if distance <= limit:
+        return False
+    if limit == 0:
+        return True
+    rounding = max(max(math.ulp(x), math.ulp(y)) for x, y in zip(a, b) if x != y)
+    return distance - limit > min(1e-9, 4 * max(rounding, math.ulp(limit)))
+
+
 def _snap_cost(start, goal, points, snapped_start, snapped_goal, horizontal, vertical):
     """Keep actual requested-to-snapped connectors out of the route itself."""
     if not isinstance(points, list) or not 2 <= len(points) <= 50000:
@@ -72,12 +84,12 @@ def _snap_cost(start, goal, points, snapped_start, snapped_goal, horizontal, ver
     points = [_xyz(point) for point in points]
     snapped = [_xyz(snapped_start), _xyz(snapped_goal)]
     for requested, projected, endpoint in zip((start, goal), snapped, (points[0], points[-1])):
-        if (math.hypot(requested[0]-projected[0], requested[2]-projected[2]) > horizontal
-                or abs(requested[1]-projected[1]) > vertical):
+        if (_exceeds_limit(requested[::2], projected[::2], horizontal)
+                or _exceeds_limit(requested[1:2], projected[1:2], vertical)):
             raise ValueError("endpoint-snap-exceeds-limit")
         # Float32 source-world coordinates may differ slightly between the
         # projected point and surface-following waypoint. Never join a gap.
-        if math.dist(projected, endpoint) > .002:
+        if _exceeds_limit(projected, endpoint, .002):
             raise ValueError("path-endpoint-disagrees-with-projection")
     length = _length(points)
     if not math.isfinite(length) or length <= 0:

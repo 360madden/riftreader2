@@ -79,6 +79,14 @@ def _entry(a, b, zone):
     enter = _finite((along - half) / length)
     leave = _finite((along + half) / length)
     if leave < low or enter > high:
+        # On a slope, subtracting translated heights can move the cap
+        # fraction just past the disk rim. Check Y at the nearer chord
+        # boundary in height units, without widening the horizontal disk.
+        rim = leave if leave < low else enter
+        if 0 <= rim <= 1:
+            height = _finite(a[1] + rim * (b[1] - a[1]))
+            if abs(_vertical_offset(height, y, half_height)) <= half_height:
+                return rim
         # An isolated contact at the clipped end can round past the interval.
         end_distance = _finite(math.hypot(px - high * dx, pz - high * dz))
         return high if end_distance - radius <= tolerance else None

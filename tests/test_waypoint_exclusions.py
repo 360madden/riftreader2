@@ -26,6 +26,21 @@ class ExclusionTests(unittest.TestCase):
         self.assertEqual(.25, first_intersection([start, [2, 4, 0]], [UNIT])["fraction"])
         self.assertEqual(.5, first_intersection([[-2, 3, 0], [2, -1, 0]], [UNIT])["fraction"])
 
+    def test_sloped_path_touches_translated_cap_rim_in_both_directions(self):
+        # At the midpoint the path enters the disk just as it leaves the
+        # slab. 300.6 - 300 rounds high and can put those events out of order.
+        for y in (30., 300., 1000., 10000., -10000.):
+            for sign in (-1, 1):
+                path = [[100, y, 0], [110, y + sign * .6, 0]]
+                for points in (path, path[::-1]):
+                    with self.subTest(points=points):
+                        zone = [105.5, y, 0, .5, .3]
+                        self.assertAlmostEqual(.5, first_intersection(points, [zone])["fraction"])
+                        # Lowering the cap or shifting the disk along X
+                        # separates the two intervals by a real gap.
+                        self.assertIsNone(first_intersection(points, [[105.5, y, 0, .5, .3 - 1e-10]]))
+                        self.assertIsNone(first_intersection(points, [[105.5 + 1e-9, y, 0, .5, .3]]))
+
     def test_closed_caps_and_side_tangency(self):
         for y in (-1, 1):
             hit = first_intersection([[1, y, -2], [1, y, 2]], [UNIT])
