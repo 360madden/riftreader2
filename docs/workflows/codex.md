@@ -76,8 +76,10 @@ and does not plan, adopt, retry or send input.
 
 In the replay report, `status` describes the interval when the forward key
 was held. Check `nativeOutcome` and `terminalObservation` for the final result.
-If the player moved after the hold or finished near the goal, replay can
-withdraw its detour suggestion and explain why in `replanSuppressedReason`.
+When available, the last position from a post-halt check appears with
+`phase: post-halt-check`. Later movement or a final position near the goal
+can withdraw a detour suggestion. See `replanSuppressedReason` for the cause.
+These observations cannot confirm arrival or extend the held interval.
 For motion without forward progress, `motionPatternCandidate` distinguishes
 backtracking, reversal along the leg, lateral reversal, lateral drift and
 unresolved motion.

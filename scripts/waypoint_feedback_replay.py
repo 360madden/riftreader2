@@ -59,6 +59,14 @@ def _near_endpoint(position, point, radius=.30):
             and abs(position["y"] - point["y"]) <= .50 + 1e-9)
 
 
+def _check_stop_reason(source):
+    for key in ("reason", "originalReason", "qualification"):
+        reason = source.get(key)
+        if reason is not None and (not isinstance(reason, str) or
+                                   re.search(r"\bstop(?:ped)?\b", reason, re.IGNORECASE)):
+            raise ValueError("STOP-or-unqualified-outcome")
+
+
 def _check_outcome(run, native):
     # A failed stationary check can turn an operator STOP into a generic halt
     # while preserving its cause only in originalReason or stopVerification.
@@ -81,17 +89,23 @@ def _check_outcome(run, native):
             or (failure or {}).get("inputRecovery") is not None
             or any(e.get("inputRecovery") is not None for e in events)):
         raise ValueError("untrusted-move-input-recovery")
+    for event in events:
+        status = event.get("status")
+        if status in ("stopping", "stopped") or event.get("inputReleaseFault", False) is not False:
+            raise ValueError("inconsistent-retained-event")
+        # Only terminal events report the final release or mirror the failure.
+        # In-flight progress can legitimately describe held keys.
+        if status in ("halted", "arrived"):
+            _check_stop_reason(event)
+            if event.get("releaseSucceeded", True) is not True or event.get("desktopInputsDown", []) != []:
+                raise ValueError("inconsistent-retained-event")
     if run.get("inputReceiptPresent", True) is not True:
         raise ValueError("native-receipt-not-present")
     verification = run.get("stopVerification")
     if verification is not None and not isinstance(verification, dict):
         raise ValueError("invalid-stop-verification")
     for source in (failure or {}, verification or {}, native):
-        for key in ("reason", "originalReason", "qualification"):
-            reason = source.get(key)
-            if reason is not None and (not isinstance(reason, str) or
-                                       re.search(r"\bstop(?:ped)?\b", reason, re.IGNORECASE)):
-                raise ValueError("STOP-or-unqualified-outcome")
+        _check_stop_reason(source)
 
 
 def _check_first_guide(passes, first, poses, selected_start):
@@ -177,13 +191,20 @@ def read_pinned(path, expected_sha256):
     return value
 
 
-def _reconcile_terminal(result, poses, release, goal, outcome):
+def _reconcile_terminal(result, poses, release, goal, outcome, verification):
     """Later observations can withdraw a suggestion, never confirm an arrival."""
     up_start, up_end = release
     tick, last = poses[-1]
     phase = "held" if tick <= up_start else "release-call" if tick < up_end else "after-release"
-    near = _near_endpoint(last, goal)
-    result["terminalObservation"] = {"phase": phase, "position": last, "nearGoal": near}
+    # verify_stopped_pose records up to two later reads. Its acquired values
+    # use a different clock and cannot extend the native UTC hold window.
+    samples = verification.get("samples", [])
+    if not isinstance(samples, list) or len(samples) > 2 or any(not isinstance(s, dict) for s in samples):
+        raise ValueError("invalid-stop-verification-samples")
+    later = [_xyz(s.get("position")) for s in samples]
+    terminal = later[-1] if later else last
+    result["terminalObservation"] = {"phase": "post-halt-check" if later else phase,
+                                     "position": terminal, "nearGoal": _near_endpoint(terminal, goal)}
     result["replanSuppressedReason"] = result["historicalStall"] = None
     if not result["replanSuggested"]:
         return
@@ -193,11 +214,13 @@ def _reconcile_terminal(result, poses, release, goal, outcome):
     # Apply its stationary-pair limits to the whole suffix so a return to
     # the anchor cannot hide a sampled excursion. This is a veto only.
     anchor = max(i for i, (t, _) in enumerate(poses) if t <= up_start)
-    suffix = [p for _, p in poses[anchor:]]
+    suffix = [p for _, p in poses[anchor:]] + later
     if outcome == "arrived":
         reason = "native-arrival"
-    elif near:
+    elif any(_near_endpoint(p, goal) for p in [last, *later]):
         reason = "terminal-near-goal"
+    elif verification.get("status") == "movement-detected":
+        reason = "movement-after-hold"
     elif any(math.hypot(a["x"]-b["x"], a["z"]-b["z"]) > .05 + 1e-9
              or abs(a["y"]-b["y"]) > .10 + 1e-9
              for i, a in enumerate(suffix) for b in suffix[i+1:]):
@@ -310,7 +333,7 @@ def assess_retained_leg(route, checkpoint, run, native, *, route_sha256):
         # seconds. Otherwise 2.3 - 0.8 displays a qualifying 1.5 s as shorter.
         start_tick = selected[-tail["sampleCount"]][0]
         tail["durationSeconds"] = (selected[-1][0] - start_tick) / _TICKS_PER_SECOND
-    _reconcile_terminal(result, poses, windows[1], goal, native["status"])
+    _reconcile_terminal(result, poses, windows[1], goal, native["status"], run.get("stopVerification") or {})
     return dict(result, initialGuideVerified=initial_guide, nativeOutcome=native["status"],
                 schema="rr2.retained-leg-feedback/1", candidateOnly=True,
                 automaticRetry=False, requiresExplicitNewRun=True,

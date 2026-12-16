@@ -107,6 +107,64 @@ class ReplayTests(unittest.TestCase):
         self.append_pose(data, "01.950", x=-.04)
         self.assertEqual("movement-after-hold", self.assess(data)["replanSuppressedReason"])
 
+    def test_post_halt_samples_can_only_veto_the_held_stall(self):
+        for status, xs, reason in (
+                ("movement-detected", (0, 0), "movement-after-hold"),  # yaw alone
+                ("pass", (3.9, 3.91), "terminal-near-goal"),
+                ("pass", (.20, .24), "movement-after-hold"),
+                ("unavailable", (.20,), "movement-after-hold"),
+                ("pass", (.01, .02), None)):
+            with self.subTest(status=status, xs=xs):
+                data = fixture()
+                samples = [{"position": {"x": x, "y": 10, "z": 0}, "source": "fixture",
+                            "bearing": 90 + (i if status == "movement-detected" else 0),
+                            "acquired": 250.0 + i*.25} for i, x in enumerate(xs)]
+                data[2]["stopVerification"] = {"status": status, "samples": samples,
+                                               "qualification": "Two native candidate poses after halt"}
+                before = copy.deepcopy(data)
+                result = self.assess(data)
+                self.assertEqual("stalled-candidate", result["status"])
+                self.assertEqual("halted", result["nativeOutcome"])
+                self.assertEqual({"phase": "post-halt-check", "position": samples[-1]["position"],
+                                  "nearGoal": reason == "terminal-near-goal"}, result["terminalObservation"])
+                self.assertEqual(reason, result["replanSuppressedReason"])
+                self.assertEqual(reason is None, result["replanSuggested"])
+                if reason:
+                    self.assertIsNone(result["historicalStall"])
+                else:
+                    self.assertEqual(data[3]["position"], result["historicalStall"]["position"])
+                self.assertFalse(result["inputSent"] or result["automaticRetry"])
+                self.assertEqual(before, data)
+
+    def test_post_halt_samples_cannot_erase_prior_excursions_or_hide_invalid_positions(self):
+        data = fixture()
+        self.append_pose(data, "01.950", x=3.9)
+        sample = {"position": {"x": 0, "y": 10, "z": 0}}
+        data[2]["stopVerification"] = {"status": "pass", "samples": [sample, sample]}
+        self.assertEqual("terminal-near-goal", self.assess(data)["replanSuppressedReason"])
+        for bad in (None, {}, [None], [{"position": {"x": True, "y": 10, "z": 0}}], [sample]*3):
+            with self.subTest(samples=bad), self.assertRaises(ValueError):
+                data[2]["stopVerification"]["samples"] = bad
+                self.assess(data)
+
+    def test_event_history_rejects_explicit_stop_and_release_faults_only(self):
+        data = fixture()
+        history = data[2]["events"] = [
+            {"status": "moving", "reason": "STOP remains available"},
+            {"status": "route-progress", "desktopInputsDown": ["W"], "trusted": False},
+            {"status": "halted", "releaseSucceeded": True, "desktopInputsDown": []},
+            {"status": "halted", "originalReason": "progress-stalled", "inputReleaseFault": False}]
+        self.assertTrue(self.assess(data)["replanSuggested"])
+        for event in ({"status": "stopping"}, {"status": "stopped"},
+                      {"status": "halted", "originalReason": "operator STOP; native movement release verified"},
+                      {"status": "halted", "reason": "STOP requested; stationary check unavailable"},
+                      {"status": "halted", "inputReleaseFault": True},
+                      {"status": "halted", "releaseSucceeded": False},
+                      {"status": "halted", "desktopInputsDown": ["W"]}):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                data[2]["events"] = [event, *history]
+                self.assess(data)
+
     def test_stall_is_historical_and_distinguishes_release_call_boundaries(self):
         for stamp, phase in ((None, "held"), ("01.8000000", "held"),
                              ("01.8000001", "release-call"), ("01.8999999", "release-call"),
