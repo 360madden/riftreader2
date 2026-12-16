@@ -29,7 +29,9 @@ def candidate(start, goal, points, *, status="complete"):
 
 class LocalPlanFixture(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        # Match the resolved paths returned by the real toolchain helpers.
+        # Windows can spell the temporary root with a short-name alias.
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.patch = self.root / "patch.json"
         self.build = self.root / "navigation.json"
         self.patch.write_text(json.dumps({"patchId": "a"*64}), encoding="utf-8")
