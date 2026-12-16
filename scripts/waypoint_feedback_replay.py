@@ -3,6 +3,7 @@
 Requires hash-pinned route, checkpoint, externally pinned go run receipt and its single-record
 native input receipt. A matching initial guide may precede the assessed window.
 The status describes the held interval. nativeOutcome describes the whole receipt.
+historicalStall is for review in native XYZ only. It is never a map exclusion.
 No source here establishes current identity or freshness.
 """
 from __future__ import annotations
@@ -176,6 +177,39 @@ def read_pinned(path, expected_sha256):
     return value
 
 
+def _reconcile_terminal(result, poses, release, goal, outcome):
+    """Later observations can withdraw a suggestion, never confirm an arrival."""
+    up_start, up_end = release
+    tick, last = poses[-1]
+    phase = "held" if tick <= up_start else "release-call" if tick < up_end else "after-release"
+    near = _near_endpoint(last, goal)
+    result["terminalObservation"] = {"phase": phase, "position": last, "nearGoal": near}
+    result["replanSuppressedReason"] = result["historicalStall"] = None
+    if not result["replanSuggested"]:
+        return
+
+    # Keep the last held sample as the anchor. FollowRouteCommand can halt
+    # with no post-release samples, or coast after the last held observation.
+    # Apply its stationary-pair limits to the whole suffix so a return to
+    # the anchor cannot hide a sampled excursion. This is a veto only.
+    anchor = max(i for i, (t, _) in enumerate(poses) if t <= up_start)
+    suffix = [p for _, p in poses[anchor:]]
+    if outcome == "arrived":
+        reason = "native-arrival"
+    elif near:
+        reason = "terminal-near-goal"
+    elif any(math.hypot(a["x"]-b["x"], a["z"]-b["z"]) > .05 + 1e-9
+             or abs(a["y"]-b["y"]) > .10 + 1e-9
+             for i, a in enumerate(suffix) for b in suffix[i+1:]):
+        reason = "movement-after-hold"
+    else:
+        if result["status"] == "stalled-candidate":
+            result["historicalStall"] = {"reviewOnly": True, "coordinateFrame": "rr2-native-xyz",
+                                         "position": suffix[0], "goal": goal}
+        return
+    result.update(replanSuggested=False, replanSuppressedReason=reason)
+
+
 def assess_retained_leg(route, checkpoint, run, native, *, route_sha256):
     """Pure diagnosis of a single final leg; never changes the supplied cursor."""
     if not all(isinstance(doc, dict) for doc in (route, checkpoint, run, native)):
@@ -276,10 +310,7 @@ def assess_retained_leg(route, checkpoint, run, native, *, route_sha256):
         # seconds. Otherwise 2.3 - 0.8 displays a qualifying 1.5 s as shorter.
         start_tick = selected[-tail["sampleCount"]][0]
         tail["durationSeconds"] = (selected[-1][0] - start_tick) / _TICKS_PER_SECOND
-    # Samples during key-down can end before the final settled pose.
-    # Never suggest a detour for an already completed run.
-    if native["status"] == "arrived":
-        result["replanSuggested"] = False
+    _reconcile_terminal(result, poses, windows[1], goal, native["status"])
     return dict(result, initialGuideVerified=initial_guide, nativeOutcome=native["status"],
                 schema="rr2.retained-leg-feedback/1", candidateOnly=True,
                 automaticRetry=False, requiresExplicitNewRun=True,

@@ -32,6 +32,36 @@ def _meets_progress(distance, threshold):
     return distance >= threshold or math.isclose(distance, threshold, rel_tol=1e-9)
 
 
+def _motion_pattern(positions, start, goal, threshold):
+    """Describe observed motion when the leg has no net forward progress."""
+    # Route distance is clamped to the leg. Use the signed displacement
+    # instead so retreat behind the start and crossing the centerline show up.
+    dx, dz = goal["x"] - start["x"], goal["z"] - start["z"]
+    length = math.hypot(dx, dz)
+    ux, uz = dx / length, dz / length
+    origin = positions[0]
+    along, lateral = [], []
+    for pos in positions:
+        x, z = pos["x"] - origin["x"], pos["z"] - origin["z"]
+        along.append(x * ux + z * uz)
+        lateral.append(z * ux - x * uz)
+
+    def reversal(values):
+        # Remove the range explained by the first and last samples. The
+        # remaining excursion must clear the same threshold as progress.
+        return _meets_progress(max(values) - min(values) - abs(values[-1]), threshold)
+
+    if _meets_progress(-along[-1], threshold):
+        return "backtracking"
+    if reversal(along):
+        return "along-leg-reversal"
+    if _meets_progress(abs(lateral[-1]), threshold):
+        return "lateral-drift"
+    if reversal(lateral):
+        return "lateral-reversal"
+    return "unresolved"
+
+
 def _stationary_tail(positions, times, distances, duration, threshold):
     """Find the longest stationary suffix, including its first observed pose.
 
@@ -148,4 +178,5 @@ def assess_leg_feedback(cursor, samples, *, translation_expected,
                     stationaryTailCandidate=tail)
     if _meets_progress(progress, min_progress):
         return dict(result, status="forward-progress-candidate")
-    return dict(result, status="no-net-progress-candidate", replanSuggested=True)
+    return dict(result, status="no-net-progress-candidate", replanSuggested=True,
+                motionPatternCandidate=_motion_pattern(positions, a, goal, min_progress))
