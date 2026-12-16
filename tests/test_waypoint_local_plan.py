@@ -72,8 +72,121 @@ class LocalPlanTests(unittest.TestCase):
         self.assertFalse(result["movementEligible"])
         self.assertFalse(result["inputSent"])
         self.assertNotIn("waypoints", result)
+        self.assertNotIn("avoidZones", result)
+        self.assertTrue(all("exclusionHit" not in row for row in result["alternatives"]))
         self.assertEqual(2, self.calls)
         self.assertEqual(result, json.loads((self.output/"plan.json").read_text()))
+
+    def test_zone_between_vertices_replaces_shortest_path_with_clear_detour(self):
+        # The direct approach crosses the cylinder. Neither endpoint is inside.
+        zones = [[1.5, 1, 2, .25, .5]]
+        result = self.plan(avoid_zones=zones)
+        self.assertEqual(zones, result["avoidZones"])
+        self.assertEqual(0, result["selected"]["index"])
+        direct = result["alternatives"][1]
+        self.assertEqual("unavailable", direct["status"])
+        self.assertEqual("intersects-avoid-zone", direct["reason"])
+        hit = direct["exclusionHit"]
+        self.assertEqual(0, hit["zoneIndex"])
+        self.assertGreaterEqual(hit["segmentIndex"], 0)
+        self.assertAlmostEqual(1.25 / 3, hit["fraction"])
+        self.assertEqual(result, json.loads((self.output/"plan.json").read_text()))
+
+    def test_cli_repeated_zones_keep_decimal_cap_contact(self):
+        import io
+        from contextlib import redirect_stdout
+        from functools import partial
+
+        # The direct path is at Y=1, touching the cap at 1.3 - .3.
+        # Exercise real argument parsing, ranking and report publication.
+        output = io.StringIO()
+        planner = partial(local.plan_local, runner=self.runner)
+        with patch.object(local, "plan_local", planner), redirect_stdout(output):
+            code = local.main([
+                "--expected-host", "TEST-STATION", "--from=0,1,2", "--to=2,1,2", "--to=3,1,2",
+                "--avoid-zone=-7,1,2,.5,.5", "--avoid-zone=1.5,1.3,2,.25,.3",
+                "--out-dir", str(self.output), "--patch", str(self.patch), "--build", str(self.build)])
+        result = json.loads(output.getvalue())
+        self.assertEqual(0, code)
+        self.assertEqual(0, result["selected"]["index"])
+        self.assertEqual(1, result["alternatives"][1]["exclusionHit"]["zoneIndex"])
+        self.assertEqual(result, json.loads((self.output / "plan.json").read_text()))
+
+    def test_exclusions_on_interior_segments_can_rule_out_every_approach(self):
+        result = self.plan(avoid_zones=[[1, 1, 2, .2, .5], [1, 1, 5, .2, .5]])
+        self.assertEqual("unavailable", result["status"])
+        self.assertIsNone(result["selected"])
+        self.assertEqual([1, 0], [r["exclusionHit"]["zoneIndex"] for r in result["alternatives"]])
+        self.assertFalse(result["movementEligible"])
+        self.assertFalse(result["inputSent"])
+        self.assertFalse(result["currentRouteChanged"])
+
+    def test_other_floor_does_not_exclude_a_planar_crossing(self):
+        result = self.plan(avoid_zones=[[1.5, 3, 2, .5, .5]])
+        self.assertEqual(1, result["selected"]["index"])
+        self.assertNotIn("exclusionHit", result["selected"])
+
+    def test_start_and_goal_projection_connectors_are_checked_separately(self):
+        # Both mesh paths are clear. Only the short connector before the
+        # detour and the one after the direct route cross the declared zones.
+        def change(index, value):
+            points = [p["xyz"] for p in value["points"]]
+            points[0 if index == 0 else -1] = [-.25, 1, 2] if index == 0 else [2.75, 1, 2]
+            value.update(candidate(self.start, self.goals[index], points))
+        self.change = change
+        result = self.plan(avoid_zones=[[-.125, 1, 2, .0625, .5], [2.875, 1, 2, .0625, .5]])
+        self.assertIsNone(result["selected"])
+        for i, row in enumerate(result["alternatives"]):
+            self.assertEqual("intersects-avoid-zone", row["reason"])
+            self.assertEqual(i, row["exclusionHit"]["zoneIndex"])
+            self.assertAlmostEqual(.25, row["exclusionHit"]["fraction"])
+
+    def test_invalid_zones_refuse_before_planning_or_output(self):
+        for zones in ([[0, 1, 2, .5]], [[0, 1, 2, True, .5]], [[0, 1, 2, 0, .5]],
+                      [[0, 1, 2, .25, -1]], [[float("nan"), 1, 2, .25, .5]],
+                      [[0, 1, 2, .25, float("inf")]], [[x, 1, 2, .25, .5] for x in range(9)]):
+            with self.subTest(zones=zones), self.assertRaises(ValueError):
+                self.plan(avoid_zones=zones)
+        self.assertEqual(0, self.calls)
+        self.assertFalse(self.output.exists())
+
+    def test_malformed_peer_diagnostics_cannot_break_publication_of_a_clear_alternate(self):
+        partial = candidate(self.start, self.goals[0], [self.start, self.goals[0]], status="partial")
+        partial["reason"] = "unavailable-\udfff"
+        for i, raw in enumerate(('{"status":1e999}', r'{"status":"\ud800"}',
+                                 r'{"\ud800":0,"\ud800":1}', json.dumps(partial))):
+            def query(args, **kwargs):
+                response = self.runner(args, **kwargs)
+                if self.calls == 1:
+                    Path(args[args.index("--out")+1]).write_text(raw, encoding="utf-8")
+                return response
+
+            with self.subTest(i=i):
+                self.calls = 0
+                output = self.root / f"malformed-{i}"
+                result = self.plan(output_directory=output, runner=query)
+                self.assertEqual(1, result["selected"]["index"])
+                self.assertEqual("unavailable", result["alternatives"][0]["status"])
+                self.assertEqual(result, json.loads((output/"plan.json").read_text(encoding="utf-8")))
+
+    def test_obstacle_coordinates_distinguish_booleans_from_zero_and_one(self):
+        layer = {"path": str(self.root/"obstacles.json"), "sha256": "A"*64}
+        goal = self.goals[0]
+        for key in ("request", "connector", "waypoint", "verification"):
+            with self.subTest(key=key):
+                route = self.obstacle_receipt(layer, goal)
+                invalid = [False, True, 2]  # Compares equal to [0, 1, 2] in Python.
+                if key == "request":
+                    route["requestedStartXYZ"] = invalid
+                elif key == "connector":
+                    route["endpointConnectors"]["start"]["requestedXYZ"] = invalid
+                elif key == "waypoint":
+                    route["plannerResult"]["waypoints"][0]["pos"] = invalid
+                else:
+                    route["verification"]["route"]["points"] = [invalid, goal]
+                route["routeId"] = local.shared._identity(route)
+                with self.assertRaises(ValueError):
+                    local._obstacle_candidate(route, self.start, goal, layer, "A", .3, .5)
 
     def test_partial_path_cannot_win(self):
         def change(index, value):
@@ -276,6 +389,52 @@ class LocalPlanTests(unittest.TestCase):
         self.assertIn("unknown-coverage", result["alternatives"][1]["reason"])
         self.assertFalse(result["inputSent"])
         self.assertFalse(result["movementEligible"])
+
+    def test_verified_obstacle_clearance_cannot_override_local_avoid_zone(self):
+        layer = self.root / "obstacles.json"
+        layer.write_text("{}", encoding="utf-8")
+        source = local.shared._reference(layer)
+
+        def query(args, **kwargs):
+            route = self.obstacle_receipt(source, json.loads(args[7]))
+            route["routeId"] = local.shared._identity(route)
+            folder = Path(args[8])
+            folder.mkdir()
+            (folder / "route.json").write_text(json.dumps(route), encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        result = self.plan(patch=None, build=None, obstacles=layer, area="A", runner=query,
+                           goals=[[2, 1, 2], [0, 1, 6]], avoid_zones=[[1, 1, 2, .25, .5]])
+        self.assertEqual(1, result["selected"]["index"])
+        blocked = result["alternatives"][0]
+        self.assertEqual("known-geometry-clear", blocked["plannerStatus"])
+        self.assertEqual("intersects-avoid-zone", blocked["reason"])
+        self.assertAlmostEqual(.375, blocked["exclusionHit"]["fraction"])
+
+    def test_obstacle_planner_binds_raw_endpoints_and_digest(self):
+        layer = {"path": str(self.root/"obstacles.json"), "sha256": "A"*64}
+        start, goal = [-.125, 1, 2], [2.125, 1, 2]
+
+        def check(changed=None):
+            route = self.obstacle_receipt(layer, self.goals[0])
+            route.update(requestedStartXYZ=start, requestedGoalXYZ=goal)
+            route["endpointConnectors"]["start"]["requestedXYZ"] = start
+            route["endpointConnectors"]["goal"]["requestedXYZ"] = goal
+            raw = route["plannerResult"]
+            raw.update(requestedStartXYZ=start, requestedGoalXYZ=goal,
+                       snappedStartXYZ=self.start, snappedGoalXYZ=self.goals[0])
+            # Recompute both hashes after changing one nested endpoint so
+            # only its disagreement with the outer connector can reject it.
+            if changed and changed != "digest":
+                raw[changed] = [.25, 1, 2]
+            route["plannerResultSha256"] = "0"*64 if changed == "digest" else local.shared._identity(raw)
+            route["routeId"] = local.shared._identity(route)
+            return local._obstacle_candidate(route, start, goal, layer, "A", .3, .5)
+
+        self.assertEqual((2.0, 2.25), check())
+        for field in ("requestedStartXYZ", "requestedGoalXYZ", "snappedStartXYZ", "snappedGoalXYZ", "digest"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check(field)
 
     def test_obstacle_receipt_and_scope_boundary(self):
         layer = {"path": str(self.root/"obstacles.json"), "sha256": "A"*64}

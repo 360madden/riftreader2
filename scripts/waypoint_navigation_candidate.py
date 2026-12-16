@@ -37,13 +37,21 @@ def _reject_constant(value):
     raise ValueError(f"invalid JSON number: {value}")
 
 
+def _finite_float(token):
+    # Valid JSON exponents like 1e999 can still overflow Python floats.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("JSON number exceeds finite range")
+    return value
+
+
 def _read_document(path, limit):
     with Path(path).open("rb") as stream:
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"document exceeds {limit} bytes")
     document = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_json_object,
-                          parse_constant=_reject_constant)
+                          parse_constant=_reject_constant, parse_float=_finite_float)
     return document, hashlib.sha256(data).hexdigest().upper()
 
 
@@ -57,6 +65,7 @@ def _xyz(value, name):
         not _finite_number(n) for n in value
     ):
         raise ValueError(f"{name} must contain three finite numbers")
+    return value
 
 
 def _finite_number(value):
@@ -148,7 +157,15 @@ def inspect_candidate(candidate, *, casts=None, patch=None, candidate_sha256=Non
         if len(raw["waypoints"]) > MAX_POINTS:
             raise ValueError(f"planner result exceeds {MAX_POINTS} waypoints")
         try:
-            raw_points = [{"xyz": p["pos"], "flags": p["flags"]} for p in raw["waypoints"]]
+            # Re-check the producer's numeric types before equality. JSON
+            # booleans otherwise compare equal to integer 0 and 1 in Python.
+            raw_points = [{"xyz": _xyz(p["pos"], "planner waypoint"), "flags": p["flags"]}
+                          for p in raw["waypoints"]]
+            if any(type(p["flags"]) is not int for p in raw_points):
+                raise ValueError("invalid planner waypoint flags")
+            for field in ("requestedStartXYZ", "requestedGoalXYZ", "snappedStartXYZ", "snappedGoalXYZ"):
+                if raw[field] is not None:
+                    _xyz(raw[field], field)
             if (raw_points != [{"xyz": p["xyz"], "flags": p["flags"]} for p in points]
                 or raw["status"] != status or raw["cacheKey"] != planner["buildId"]
                 or any(raw[k] != query.get(k) for k in ("requestedStartXYZ", "requestedGoalXYZ", "snappedStartXYZ", "snappedGoalXYZ"))):
