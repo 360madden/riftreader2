@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "expectedHost": "LEGION",
+  "sharedBefore": "C:\\work\\Update Helper\\before-20261218-legion-01.json",
+  "sharedBeforeSha256": "95f06fce130b38a66775736be10a422b4168a0742e104838f4ee6b82a572ebd3",
+  "rr2Before": "artifacts/prepatch-20261218-legion-rr2.json",
+  "rr2BeforeSha256": "756299a12da9eb976898f407ce4f86add7f403463c0eaaa4c780f42c65722b03",
+  "beforeExeSha256": "df954b798331e18359be62a31cc74b49fc3f50b87385ebb080a5448256322c01",
+  "archivedExe": "C:\\work\\Update Helper\\.local\\prepatch\\df954b798331e18359be62a31cc74b49fc3f50b87385ebb080a5448256322c01\\rift_x64.exe",
+  "dotnet": "C:\\work\\tools\\dotnet\\10.0.302\\dotnet.exe",
+  "sdkVersion": "10.0.302",
+  "installedAddonReceipt": "artifacts/prepatch-20261218-legion-installed-addon/receipt.json",
+  "installedAddonReceiptSha256": "72b7d897f1fa85c2439634f15899d5f5cadbc283c26d8bcf44f360cf5a29e968"
+}
