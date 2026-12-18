@@ -26,20 +26,22 @@ public sealed class CurrentBuildOrientationSampleCommandTests
         Assert.Contains("native-current-orientation-summary/1", output.ToString());
     }
 
-    [Fact]
-    public async Task UpdatedBuildRequiresExplicitShaAndMatchingOpenProcess()
+    [Theory]
+    [InlineData(CurrentBuildPlayerLookup.UpdatedGameSha256)]
+    [InlineData(CurrentBuildPlayerLookup.Build1182Sha256)]
+    public async Task UpdatedBuildRequiresExplicitShaAndMatchingOpenProcess(string sha)
     {
         using var updated = new Fixture();
-        updated.Options["--sha256"] = CurrentBuildPlayerLookup.UpdatedGameSha256;
+        updated.Options["--sha256"] = sha;
         updated.Session.Identity = updated.Session.Identity with
         {
-            ExecutableSha256 = CurrentBuildPlayerLookup.UpdatedGameSha256
+            ExecutableSha256 = sha
         };
         Assert.Equal(0, await updated.Run(new StringWriter()));
         Assert.True(updated.Session.Revalidated);
 
         using var mismatch = new Fixture();
-        mismatch.Options["--sha256"] = CurrentBuildPlayerLookup.UpdatedGameSha256;
+        mismatch.Options["--sha256"] = sha;
         await Assert.ThrowsAsync<InvalidDataException>(
             () => mismatch.Run(new StringWriter()));
         Assert.False(File.Exists(mismatch.Path));

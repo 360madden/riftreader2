@@ -24,7 +24,7 @@ internal static class CurrentBuildOrientationSampleCommand
     {
         var sha = options.TryGetValue("--sha256", out var requested)
             ? requested : CurrentBuildPlayerLookup.GameSha256;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(sha))
+        if (!CurrentBuildOrientationCandidateReader.SupportsBuild(sha))
             throw new ArgumentException("Unqualified executable SHA256 for native orientation.");
         return sha;
     }

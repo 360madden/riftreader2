@@ -59,12 +59,22 @@ class PostpatchNativeAdmissionTests(unittest.TestCase):
                     selection(sha.lower()), kind, self.folder / (kind + ".json"),
                     unit_keys=["1"] if kind in ("unit-names", "unit-levels") else None,
                 )
-                if kind in ("position", "player-context", "vitals", "stats", "power", "zone-context", "experience-seed", "experience-values"):
+                if kind in ("position", "player-context", "vitals", "stats", "power", "zone-context",
+                            "experience-seed", "experience-values", "orientation", "facing"):
                     args = run.call_args.args[0]
                     self.assertEqual(args[args.index("--sha256") + 1], sha)
                 else:
                     self.assertEqual(result["status"], "blocked")
                     run.assert_not_called()
+
+    def test_1182_facing_blocks_unqualified_target_before_native_launch(self):
+        with patch.object(physical_rift.subprocess, "run") as run:
+            result = physical_rift.read_native(
+                selection(physical_rift.summarize_native_vitals_burst.BUILD_1182), "facing",
+                self.folder / "target.json", include_target=True,
+            )
+            self.assertEqual(result["reason"], "postpatch-native-target-unqualified")
+            run.assert_not_called()
 
     def test_unqualified_fields_are_refused_before_native_launch(self):
         # Old-build research is not an implicit qualification for build 1179.

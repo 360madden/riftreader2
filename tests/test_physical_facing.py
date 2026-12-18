@@ -99,6 +99,54 @@ class PhysicalFacingTests(unittest.TestCase):
         self.enterContext(patch.dict("os.environ", {
             "RR2_PHYSICAL_TOOLS_ROOT": "debug", "RR2_NATIVE_READER": "",
         }))
+    def test_1182_self_facing_requires_entity_xyz_and_refuses_target_pair(self):
+        source = report()
+        identity = dict(source["identity"], executableSha256=physical.summarize_native_vitals_burst.BUILD_1182)
+        source["identity"] = identity
+        for row in source["observations"]:
+            row["identity"] = row["positionOrientationCandidate"]["identity"] = identity
+            row["entityPositionCandidate"] = row["positionCandidate"]
+            row["entityPositionRawBits"] = row["rawBits"][4:]
+        result = physical._native_values("facing", source)
+        self.assertFalse(result["headingQualified"])
+        self.assertFalse(result["cameraYawQualified"])
+        self.assertIsNone(result["selectedTargetProjectionCandidate"])
+        for change in ({"entityPositionCandidate": None, "entityPositionRawBits": None},
+                       {"targetPositionPairCandidate": {}}, {"opticalCameraCandidate": optical_camera()}):
+            altered = deepcopy(source)
+            altered["observations"][0].update(change)
+            with self.subTest(fields=list(change)), self.assertRaisesRegex(ValueError, "1182-self-facing"):
+                physical._native_values("facing", altered)
+
+    def test_1182_orientation_binds_single_sample_identity_and_hash(self):
+        build = physical.summarize_native_vitals_burst.BUILD_1182
+        identity = dict(REPORT_IDENTITY, executableSha256=build)
+        selected = {"ownerHost": "AMD-DESKTOP", "target": dict(IDENTITY, executableSha256=build), "status": "ready"}
+        source = {"schemaVersion": 1, "status": "complete",
+                  "contractVersion": "native-current-orientation-candidate/1",
+                  "observation": sample("orientation", 1, 5, identity=identity)}
+        with tempfile.TemporaryDirectory() as directory:
+            reader = Path(directory) / "reader.exe"
+            reader.write_bytes(b"MZ")
+            def run(command, **kwargs):
+                path = Path(command[command.index("--output")+1])
+                path.write_text(json.dumps(source), encoding="utf-8")
+                receipt = {"recordType": "native-current-orientation-summary/1",
+                           "status": "complete", "output": str(path)}
+                return subprocess.CompletedProcess(command, 0, json.dumps(receipt), "")
+            with patch.object(physical.socket, "gethostname", return_value="AMD-DESKTOP"), \
+                 patch.object(physical, "NATIVE_EXE", reader), \
+                 patch.object(physical.subprocess, "run", side_effect=run):
+                path = Path(directory) / "single.json"
+                result = physical.read_native(selected, "orientation", path)
+                self.assertEqual(result["status"], "complete")
+                self.assertEqual(result["nativeSourceSha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+                self.assertFalse(result["nativeValues"]["headingQualified"])
+                source["identity"] = identity
+                source["observation"]["identity"]["processStartUtcTicks"] += 1
+                invalid = physical.read_native(selected, "orientation", Path(directory) / "wrong.json")
+                self.assertEqual(invalid["reason"], "invalid-native-reader-report")
+
 
     def test_entity_position_drives_geometry_while_snapshot_is_retained(self):
         source = report_with_target()

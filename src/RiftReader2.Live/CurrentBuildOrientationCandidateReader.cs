@@ -32,7 +32,19 @@ internal sealed record CurrentBuildOrientationCandidate(
 /// </summary>
 internal static class CurrentBuildOrientationCandidateReader
 {
-    private const ulong PositionIndexRva = 0x2F588A0;
+    // The 1182 lookup shares a selector with 1177 but its dispatch table moved.
+    // Admit only the specific additional build, independently of input commands.
+    private const ulong PositionVtable1182 = 0x26B68B0;
+    internal static bool SupportsBuild(string? sha) =>
+        CurrentBuildPlayerLookup.IsCoreBuild(sha) || CurrentBuildPlayerLookup.Is1182(sha);
+
+    private static void Verify1182Header(ReadOnlySpan<byte> header, ulong module, ulong entity)
+    {
+        if (BinaryPrimitives.ReadUInt64LittleEndian(header) != checked(module + PositionVtable1182) ||
+            BinaryPrimitives.ReadUInt64LittleEndian(header[0x10..]) != entity)
+            throw new InvalidDataException("Orientation position component type or entity backlink mismatch.");
+    }
+
     internal static CurrentBuildOrientationCandidate Read(IReadOnlyNativeMemorySession session) =>
         Read(session, source =>
         {
@@ -50,7 +62,7 @@ internal static class CurrentBuildOrientationCandidateReader
         ArgumentNullException.ThrowIfNull(resolveOwner);
         var started = DateTimeOffset.UtcNow;
         var identity = session.Identity;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(identity.ExecutableSha256)
+        if (!SupportsBuild(identity.ExecutableSha256)
             || identity.ProcessId <= 0 || identity.ProcessStartUtcTicks <= 0 ||
             identity.ModuleSize < CurrentBuildPlayerLookup.PositionIndexRvaFor(identity.ExecutableSha256) + 4)
             throw new InvalidDataException("Orientation candidate requires exact build and process epoch.");
@@ -59,6 +71,9 @@ internal static class CurrentBuildOrientationCandidateReader
         if (owner.UnitKey == 0) throw new InvalidDataException("Missing position owner.");
         var component = CurrentBuildPlayerLookup.Pointer(owner.ComponentAddress, 0x110);
         var raw = CurrentBuildPlayerLookup.Exact(session, component, 0x110);
+        var build1182 = CurrentBuildPlayerLookup.Is1182(identity.ExecutableSha256);
+        if (build1182)
+            Verify1182Header(raw, identity.ModuleBaseAddress, CurrentBuildPlayerLookup.Pointer(owner.EntityAddress));
         var primary = Decode(raw.AsSpan(0x60, 0x24), 0x60);
         var secondary = Decode(raw.AsSpan(0x94, 0x24), 0x94);
         var reread = CurrentBuildPlayerLookup.Exact(session, checked(component + 0x48), 0x70);
@@ -71,6 +86,10 @@ internal static class CurrentBuildOrientationCandidateReader
         PosePayloadCheck.Verify(reread.AsSpan(0x4C, 0x24), raw.AsSpan(0x94, 0x24), "secondary matrix", check);
         CurrentBuildPlayerLookup.RequireSame(
             CurrentBuildPlayerLookup.Exact(session, checked(component + 0x100), 9), raw.AsSpan(0x100, 9).ToArray());
+        // A replaced component must fail even when a facing burst tolerates a moving matrix.
+        if (build1182)
+            Verify1182Header(CurrentBuildPlayerLookup.Exact(session, component, 0x18),
+                identity.ModuleBaseAddress, owner.EntityAddress);
         owner.VerifyUnchanged();
         if (session.Identity != identity) throw new InvalidDataException("Orientation process identity changed.");
         return new(identity, started, DateTimeOffset.UtcNow, owner.UnitKey, component,

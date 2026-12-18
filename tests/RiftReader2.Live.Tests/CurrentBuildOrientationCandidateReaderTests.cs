@@ -29,6 +29,50 @@ public sealed class CurrentBuildOrientationCandidateReaderTests
         Assert.Contains("body-facing/axis/sign/passive-freshness/restart-unverified", o.Qualification);
     }
 
+    private static Fake Build1182(int? changedOffset = null)
+    {
+        var s = new Fake { ChangedOffset = changedOffset };
+        s.Identity = s.Identity with { ExecutableSha256 = CurrentBuildPlayerLookup.Build1182Sha256 };
+        BinaryPrimitives.WriteUInt64LittleEndian(s.Raw, s.Identity.ModuleBaseAddress + 0x26B68B0);
+        BinaryPrimitives.WriteUInt64LittleEndian(s.Raw.AsSpan(0x10), 0x20040000);
+        return s;
+    }
+
+    [Fact]
+    public void Build1182ReadsBothOwnerBoundMatrices()
+    {
+        var s = Build1182();
+        s.Matrix(0x94, [0, 0, -1, 0, 1, 0, 1, 0, 0]);
+        var sample = Read(s);
+        Assert.Equal(42UL, sample.UnitKey);
+        Assert.Equal(0, sample.Primary.PlanarAngleDegreesCandidate!.Value, 8);
+        Assert.Equal(90, sample.Secondary.PlanarAngleDegreesCandidate!.Value, 8);
+    }
+
+    [Theory]
+    [InlineData(0, 0x1426C35C0UL)] // 1179
+    [InlineData(0, 0x1426B4FB0UL)] // 1177
+    [InlineData(0x10, 0x20040008UL)]
+    public void Build1182RejectsStaleTypeOrAnotherEntity(int offset, ulong value)
+    {
+        var s = Build1182();
+        BinaryPrimitives.WriteUInt64LittleEndian(s.Raw.AsSpan(offset), value);
+        Assert.Throws<InvalidDataException>(() => Read(s));
+        Assert.Equal(1, s.Reads);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(0x10)]
+    public void Build1182RejectsReplacedComponentEvenDuringPoseRetry(int offset)
+    {
+        var s = Build1182(offset);
+        var check = new PosePayloadCheck();
+        Assert.Throws<InvalidDataException>(() => CurrentBuildOrientationCandidateReader.Read(s,
+            _ => new(42, 0x20040000, Component, () => { }), check));
+        Assert.Null(check.ChangedField);
+    }
+
     [Theory]
     [InlineData(0x60)]
     [InlineData(0x94)]
@@ -142,7 +186,7 @@ public sealed class CurrentBuildOrientationCandidateReaderTests
                 return new("unavailable", [], null, "hole");
             var offset = checked((int)(address - Component));
             var value = Raw.AsSpan(offset, length).ToArray();
-            if (address != Component && ChangedOffset is int changed && changed >= offset && changed < offset + length)
+            if (length != Raw.Length && ChangedOffset is int changed && changed >= offset && changed < offset + length)
                 value[changed - offset] ^= 1;
             return new("success", value, null, null);
         }

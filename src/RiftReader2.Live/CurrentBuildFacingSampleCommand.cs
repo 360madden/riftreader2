@@ -25,7 +25,7 @@ internal static class CurrentBuildFacingSampleCommand
     {
         var sha = options.TryGetValue("--sha256", out var requested)
             ? requested : CurrentBuildPlayerLookup.GameSha256;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(sha))
+        if (!CurrentBuildFacingCandidateReader.SupportsSelfFacing(sha))
             throw new ArgumentException("Unqualified executable SHA256 for native facing.");
         return sha;
     }
@@ -50,6 +50,8 @@ internal static class CurrentBuildFacingSampleCommand
             (rawTarget == "true" ? true : rawTarget == "false" ? false :
              throw new ArgumentException("--include-target must be true or false."));
         var expectedSha = ExpectedSha(options);
+        if (includeTarget && CurrentBuildPlayerLookup.Is1182(expectedSha))
+            throw new ArgumentException("Build 1182 supports self-facing only. Target projection is unqualified.");
         ct.ThrowIfCancellationRequested();
         if (File.Exists(path)) throw new IOException("Facing output already exists.");
         await using var lease = await acquireLease(pid, ticks, ct);
@@ -122,6 +124,8 @@ internal static class CurrentBuildFacingSampleCommand
         CurrentBuildFacingCandidate sample, CurrentBuildPairedPositionObservation pair,
         CurrentBuildFacingCandidate after, RiftReader2.Domain.NativeProcessIdentity identity, TimeSpan elapsed)
     {
+        if (CurrentBuildPlayerLookup.Is1182(identity.ExecutableSha256))
+            throw new InvalidDataException("Build 1182 target projection is unqualified.");
         if (pair.Identity != identity || after.Identity != identity ||
             pair.Self.UnitKey != sample.PlayerKeyDecimal || after.PlayerKey != sample.PlayerKey ||
             after.PlayerEntity != sample.PlayerEntity || after.PlayerSystem != sample.PlayerSystem ||

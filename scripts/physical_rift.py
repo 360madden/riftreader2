@@ -1115,8 +1115,15 @@ def _native_values(kind, report, *, expect_position=False, expect_translation_so
             primary_bearings.append(primary)
             system_bearings.append(system_bearing)
             aim_bearings.append(camera)
-            optical = _optical_camera_values(row.get("opticalCameraCandidate"))
             entity_xyz = _facing_entity_position(row)
+            # Build 1182 is self-only. Never substitute the legacy player-system
+            # position or consume camera/target fields from an older projection.
+            if (str(row["identity"].get("executableSha256", "")).upper() == summarize_native_vitals_burst.BUILD_1182
+                    and (entity_xyz is None or any(row.get(name) is not None for name in (
+                        "opticalCameraCandidate", "opticalCameraAfterTargetCandidate",
+                        "targetPositionPairCandidate", "targetProjectionCameraStableCandidate")))):
+                raise ValueError("invalid-native-1182-self-facing")
+            optical = _optical_camera_values(row.get("opticalCameraCandidate"))
             current_xyz = entity_xyz or dict(zip(("x", "y", "z"), raw_values[4:]))
             player_screen = _project_world_point(row.get("opticalCameraCandidate"),
                                                 current_xyz)
@@ -1789,7 +1796,10 @@ def read_native(selection, kind, output=None, *, samples=None, interval_ms=None,
     build_1182 = summarize_native_vitals_burst.BUILD_1182
     if str(target.get("executableSha256", "")).upper() == build_1182:
         # The player lookup was recovered separately from the control and targeting paths.
-        if kind not in ("position", "player-context", "vitals", "stats", "power", "zone-context", "experience-seed", "experience-values"):
+        if include_target:
+            return dict(selection, status="blocked", reason="postpatch-native-target-unqualified")
+        if kind not in ("position", "player-context", "vitals", "stats", "power", "zone-context",
+                        "experience-seed", "experience-values", "orientation", "facing"):
             return dict(selection, status="blocked", reason="postpatch-native-read-unqualified")
         command.extend(("--sha256", build_1182))
     elif kind == "power":
@@ -1878,6 +1888,17 @@ def read_native(selection, kind, output=None, *, samples=None, interval_ms=None,
                 or str(identity.get("executableSha256", "")).casefold()
                     != str(target.get("executableSha256", "")).casefold()):
             raise ValueError("report-identity-or-status-mismatch")
+        if kind == "orientation" and str(identity.get("executableSha256", "")).upper() == build_1182:
+            # Single observations carry their own identity. Bursts additionally
+            # bind the report and every row to that epoch and component.
+            burst = samples is not None and samples > 1
+            contract = ("native-current-orientation-candidate-burst/1" if burst
+                        else "native-current-orientation-candidate/1")
+            if (report.get("schemaVersion") != 1 or report.get("contractVersion") != contract
+                    or not isinstance(observation, dict) or observation.get("identity") != identity
+                    or (burst and summary.get("completedSamples") != samples)
+                    or (not burst and report.get("observations") is not None)):
+                raise ValueError("invalid-native-orientation-envelope")
         if kind == "position":
             expected_count = 3 if samples is None else samples
             rows = report.get("observations")
@@ -1985,7 +2006,7 @@ def read_native(selection, kind, output=None, *, samples=None, interval_ms=None,
                 nativeOutput=str(path), nativeSummary=summary, nativeValues=values,
                 qualification="candidate-only; changed-state/freshness/restart-unverified",
                 **({"nativeSourceSha256": hashlib.sha256(report_bytes).hexdigest()}
-                    if timed_read or kind in ("power", "facing", "position", "stats", "selected-target", "selected-position") else {}),
+                    if timed_read or kind in ("power", "facing", "orientation", "position", "stats", "selected-target", "selected-position") else {}),
                 **({"nativeBurstSummary": burst_summary} if burst_summary is not None else {}),
                 **({"nativeBurstValues": selected_burst_values} if selected_burst_values is not None else {}))
 

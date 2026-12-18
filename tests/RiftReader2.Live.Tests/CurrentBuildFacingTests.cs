@@ -24,6 +24,49 @@ public sealed class CurrentBuildFacingTests
     }
 
     [Fact]
+    public void Build1182SelfFacingUsesEntityPositionWithoutOpticalOrTargetSources()
+    {
+        var session = new Fake { ComponentVptrRva = 0x26B68B0, ComponentPosition = new(101, 22, 203) };
+        session.Identity = session.Identity with { ExecutableSha256 = CurrentBuildPlayerLookup.Build1182Sha256 };
+        var value = Read(session);
+        Assert.True(session.OwnerVerified);
+        Assert.Equal(session.ComponentPosition, value.EntityPositionCandidate);
+        Assert.Equal(new CurrentBuildXyz(100, 20, 200), value.PositionCandidate);
+        Assert.Equal(-90, value.BodyBearingDegreesCandidate!.Value, 4);
+        Assert.Null(value.OpticalCameraCandidate);
+        Assert.Null(value.TargetPositionPairCandidate);
+        Assert.False(value.HeadingQualified);
+        Assert.False(value.CameraYawQualified);
+    }
+
+    [Theory]
+    [InlineData(0x26B4FB0UL)]
+    [InlineData(0x26C35C0UL)]
+    public void Build1182SelfFacingRejectsHistoricalPositionType(ulong vptrRva)
+    {
+        var session = new Fake { ComponentVptrRva = vptrRva };
+        session.Identity = session.Identity with { ExecutableSha256 = CurrentBuildPlayerLookup.Build1182Sha256 };
+        Assert.Throws<InvalidDataException>(() => Read(session));
+    }
+
+    [Fact]
+    public async Task Build1182RejectsTargetProjectionBeforeLeaseOrSession()
+    {
+        var options = new Dictionary<string, string>
+        {
+            ["--pid"] = "123", ["--start-ticks"] = "456", ["--output"] = "unused.json",
+            ["--sha256"] = CurrentBuildPlayerLookup.Build1182Sha256, ["--include-target"] = "true"
+        };
+        var error = await Assert.ThrowsAsync<ArgumentException>(() =>
+            CurrentBuildFacingSampleCommand.RunAsync(options, TextWriter.Null, CancellationToken.None,
+                (_, _, _) => throw new InvalidOperationException("Unexpected lease."),
+                (_, _, _) => throw new InvalidOperationException("Unexpected session."),
+                _ => throw new InvalidOperationException("Unexpected observation."),
+                _ => throw new InvalidOperationException("Unexpected target bracket.")));
+        Assert.Contains("self-facing only", error.Message);
+    }
+
+    [Fact]
     public void ReadsSeparateBodyAndAimBearingsFromMatchingSelfOwner()
     {
         var session = new Fake();
@@ -373,6 +416,7 @@ public sealed class CurrentBuildFacingTests
             CurrentBuildPlayerLookup.GameSha256, 0x140000000, 64 * 1024 * 1024);
         public byte[] Raw { get; } = new byte[0x400];
         public CurrentBuildXyz ComponentPosition { get; init; } = new(100, 20, 200);
+        public ulong ComponentVptrRva { get; init; } = 0x26B4FB0;
         public int? ChangeOnSecondRead { get; init; }
         public bool ChangeEveryReread { get; init; }
         public bool OwnerVerified { get; set; }
@@ -395,7 +439,7 @@ public sealed class CurrentBuildFacingTests
             if (address >= component && address + (ulong)length <= component + 0x110)
             {
                 var data = new byte[0x110];
-                BinaryPrimitives.WriteUInt64LittleEndian(data, Identity.ModuleBaseAddress + 0x26B4FB0);
+                BinaryPrimitives.WriteUInt64LittleEndian(data, Identity.ModuleBaseAddress + ComponentVptrRva);
                 BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(0x10), Entity);
                 BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(0x48), ComponentPosition.X);
                 BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(0x4C), ComponentPosition.Y);

@@ -59,6 +59,11 @@ internal sealed class PosePayloadCheck
 
 internal static class CurrentBuildFacingCandidateReader
 {
+    // Player-facing reads depend on the owner-checked position and orientation.
+    // This grant does not extend the separate camera, paired-target or control paths.
+    internal static bool SupportsSelfFacing(string? sha) =>
+        CurrentBuildPlayerLookup.IsCoreBuild(sha) || CurrentBuildPlayerLookup.Is1182(sha);
+
     internal static CurrentBuildFacingCandidate ReadStableObservation(
         IReadOnlyNativeMemorySession session, CancellationToken token)
     {
@@ -112,7 +117,7 @@ internal static class CurrentBuildFacingCandidateReader
     {
         var identity = session.Identity;
         if (identity.ProcessId <= 0 || identity.ProcessStartUtcTicks <= 0 ||
-            !CurrentBuildPlayerLookup.IsCoreBuild(identity.ExecutableSha256))
+            !SupportsSelfFacing(identity.ExecutableSha256))
             throw new InvalidDataException("Facing requires the exact current game build and epoch.");
         var started = DateTimeOffset.UtcNow;
         var owner = resolve(session);
@@ -142,7 +147,10 @@ internal static class CurrentBuildFacingCandidateReader
         // copy, for current coordinate arithmetic. Reuse the existing type/backlink checks.
         var entityPosition = CurrentBuildPositionCandidateReader.ReadOwned(session,
             _ => new(owner.Key, entity, orientation.ComponentAddress, owner.Verify), check);
-        var camera = CurrentBuildOpticalCameraCandidateReader.TryRead(session, system);
+        // On 1182 the optical roots remain unqualified. Leave the camera absent
+        // so reports cannot attribute a legacy source address to this build.
+        var camera = CurrentBuildPlayerLookup.Is1182(identity.ExecutableSha256)
+            ? null : CurrentBuildOpticalCameraCandidateReader.TryRead(session, system);
         PosePayloadCheck.Verify(CurrentBuildPlayerLookup.Exact(session, system + 0x304, 4), yaw, "yaw", check);
         PosePayloadCheck.Verify(CurrentBuildPlayerLookup.Exact(session, system + 0x30C, 12), aim, "aim", check);
         PosePayloadCheck.Verify(CurrentBuildPlayerLookup.Exact(session, system + 0x320, 12), xyz, "player-system XYZ", check);
