@@ -93,6 +93,25 @@ public sealed class CurrentBuildStatsSampleCommandTests
     [Fact] public void MappingAndValueMutationFail() { var s = Fixture(); var changedMap = s.Get(Map); BinaryPrimitives.WriteInt32LittleEndian(changedMap.AsSpan(37 * 4, 4), 1); s.Change(Map, changedMap); Assert.Throws<InvalidDataException>(() => Read(s)); s = Fixture(); s.Change(A, Q(124)); Assert.Throws<InvalidDataException>(() => Read(s)); }
     [Fact] public void WrongRecordTypeFails() { var s = Fixture(); s.Put(R, Q(M + 0x1234)); Assert.Throws<InvalidDataException>(() => Read(s)); }
     [Fact]
+    public void Build1182ReadsNewStatMapAndRefusesOldType()
+    {
+        var s = Fixture(build1182: true);
+        s.Put(M + 0x335FA60, Q(S));
+        s.Put(O, Q(M + 0x2922FB8));
+        s.Put(M + 0x2922FF8, Q(M + 0x19C9170));
+        s.Put(R, Q(M + 0x2C1F008));
+        s.Put(M + 0x2C1F048, Q(M + 0x20C1790));
+        s.Put(M + 0x355A040, Q(M + 0x2C279E0));
+        s.Put(M + 0x2C279E8, Q(M + 0x20EF470));
+        s.Put(M + 0x33E1168, Q(Map));
+        Assert.Equal(123L, Read(s).Stats[0].Ordinary.RawSigned64);
+        Assert.Equal(2, s.ReadCount(M + 0x33E1168));
+        Assert.Equal(0, s.ReadCount(M + 0x33E3AE8));
+        s.Put(R, Q(M + 0x2C2B330));
+        Assert.Throws<InvalidDataException>(() => Read(s));
+    }
+
+    [Fact]
     public void UpdatedBuildReadsPatchedStatsAndDoesNotUseHistoricalGlobals()
     {
         var s = Fixture(updated: true); var result = Read(s);
@@ -149,9 +168,9 @@ public sealed class CurrentBuildStatsSampleCommandTests
         Assert.DoesNotContain("Unknown option", error.ToString());
     }
     static StatsObservation Read(Fake s) => CurrentBuildStatsSampleCommand.Read(s, _ => new(s.Identity, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, 44, E, H, O, H, 0, "x", null, null, 0, "x", 0, "x", false), _ => new(44, E, H, () => { }));
-    static Fake Fixture(bool updated = false)
+    static Fake Fixture(bool updated = false, bool build1182 = false)
     {
-        var s = new Fake(updated ? CurrentBuildPlayerLookup.UpdatedGameSha256 : CurrentBuildPlayerLookup.GameSha256); s.Put(M + 0x33623E0, Q(S)); s.Put(S + 0x360, Q(44)); s.Put(S + 0x3F8, Q(E)); s.Put(S + 0x400, Q(H)); s.Put(H + 0x10, Q(E)); s.Put(H + 0x40, Q(O)); s.Put(O, Q(M + 0x2927448)); s.Put(M + 0x2927488, Q(M + 0x19D21E0)); s.Put(M + 0x34731B0, Q(M + 0x2929BD0)); s.Put(M + 0x2929BD8, Q(M + 0x19F4D60)); s.Put(O + 0x640, Q(R)); s.Put(R, Q(M + 0x2C0EE88)); s.Put(M + 0x2C0EEC8, Q(M + 0x20CCC60)); s.Put(M + 0x355F430, Q(M + 0x2C281B0)); s.Put(M + 0x2C281B8, Q(M + 0x20F2480)); s.Put(M + 0x33E3AE8, Q(Map)); var rawMap = new byte[336]; for (var i = 0; i < 84; i++) BinaryPrimitives.WriteInt32LittleEndian(rawMap.AsSpan(i * 4, 4), -1); BinaryPrimitives.WriteInt32LittleEndian(rawMap.AsSpan(37 * 4, 4), 0); s.Put(Map, rawMap); s.Put(R + 0x78, Header(A)); s.Put(R + 0x148, Header(U)); s.Put(A, Q(123)); s.Put(U, BitConverter.GetBytes(-7L));
+        var s = new Fake(build1182 ? CurrentBuildPlayerLookup.Build1182Sha256 : updated ? CurrentBuildPlayerLookup.UpdatedGameSha256 : CurrentBuildPlayerLookup.GameSha256); s.Put(M + 0x33623E0, Q(S)); s.Put(S + 0x360, Q(44)); s.Put(S + 0x3F8, Q(E)); s.Put(S + 0x400, Q(H)); s.Put(H + 0x10, Q(E)); s.Put(H + 0x40, Q(O)); s.Put(O, Q(M + 0x2927448)); s.Put(M + 0x2927488, Q(M + 0x19D21E0)); s.Put(M + 0x34731B0, Q(M + 0x2929BD0)); s.Put(M + 0x2929BD8, Q(M + 0x19F4D60)); s.Put(O + 0x640, Q(R)); s.Put(R, Q(M + 0x2C0EE88)); s.Put(M + 0x2C0EEC8, Q(M + 0x20CCC60)); s.Put(M + 0x355F430, Q(M + 0x2C281B0)); s.Put(M + 0x2C281B8, Q(M + 0x20F2480)); s.Put(M + 0x33E3AE8, Q(Map)); var rawMap = new byte[336]; for (var i = 0; i < 84; i++) BinaryPrimitives.WriteInt32LittleEndian(rawMap.AsSpan(i * 4, 4), -1); BinaryPrimitives.WriteInt32LittleEndian(rawMap.AsSpan(37 * 4, 4), 0); s.Put(Map, rawMap); s.Put(R + 0x78, Header(A)); s.Put(R + 0x148, Header(U)); s.Put(A, Q(123)); s.Put(U, BitConverter.GetBytes(-7L));
         if (updated)
         {
             s.Put(M + 0x3373BA0, Q(S));

@@ -19,12 +19,16 @@ public static class PowerCandidateReader
     public const string Recipe = "player-power-7C356C9D-v1";
     public const string UpdatedExecutableSha256 = "DF954B798331E18359BE62A31CC74B49FC3F50B87385EBB080A5448256322C01";
     public const string UpdatedRecipe = "player-power-DF954B79-v1";
+    public const string Build1182Sha256 = "DE789D4CBFF7CAD24F2DC8E065454E25401ACAA5774A6DD3E68EB69F50378A79";
+    public const string Build1182Recipe = "player-power-DE789D4C-v1";
 
     public static bool IsSupportedBuild(string? sha) =>
+        string.Equals(sha, Build1182Sha256, StringComparison.OrdinalIgnoreCase) ||
         string.Equals(sha, ExecutableSha256, StringComparison.OrdinalIgnoreCase) ||
         string.Equals(sha, UpdatedExecutableSha256, StringComparison.OrdinalIgnoreCase);
 
     public static string RecipeFor(string? sha) =>
+        string.Equals(sha, Build1182Sha256, StringComparison.OrdinalIgnoreCase) ? Build1182Recipe :
         string.Equals(sha, UpdatedExecutableSha256, StringComparison.OrdinalIgnoreCase) ? UpdatedRecipe : Recipe;
 
     private sealed record Layout(ulong RootRva, ulong ComponentVtable, ulong WrapperVtable,
@@ -35,7 +39,9 @@ public static class PowerCandidateReader
             ? new(0x32E0200, 0x2648E90, 0x27184F0, 0x2B378D8, 0x335A0E0, 0x2649B94)
             : string.Equals(sha, UpdatedExecutableSha256, StringComparison.OrdinalIgnoreCase)
                 ? new(0x3373BA0, 0x26BE1B0, 0x278DB40, 0x2BCF4F0, 0x33EDA70, 0x26BEEB4)
-                : throw new InvalidDataException("exact-build-mismatch");
+                : string.Equals(sha, Build1182Sha256, StringComparison.OrdinalIgnoreCase)
+                    ? new(0x335FA60, 0x26B14A0, 0x2780E20, 0x2BB78A0, 0x33D9930, 0x26B21A4)
+                    : throw new InvalidDataException("exact-build-mismatch");
 
     public static async Task<PowerCandidateObservation> ReadAsync(
         IReadOnlyNativeMemorySession session, CancellationToken cancellationToken)

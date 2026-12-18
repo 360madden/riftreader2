@@ -66,6 +66,19 @@ class VitalsBurstTests(unittest.TestCase):
             "RR2_PHYSICAL_TOOLS_ROOT": "debug", "RR2_NATIVE_READER": "",
         }))
 
+    def test_1182_replays_hp_but_rejects_unqualified_energy(self):
+        report = burst()
+        report["sourceBuildSha256"] = tool.BUILD_1182
+        report["identity"]["executableSha256"] = tool.BUILD_1182
+        for row in [report["observation"], *report["observations"]]:
+            row["identity"] = report["identity"]
+            row["resourceKindCandidate"] = 4
+            row["energy"] = unavailable("energy-build-unqualified")
+        self.assertEqual(tool.summarize(report, "a"*64, current_acquisition=True)["sampleCount"], 3)
+        report["observations"][0]["energy"] = field(75, 100, kind="0x072B")
+        with self.assertRaisesRegex(ValueError, "resource-unavailable-provenance"):
+            tool.summarize(report, "a"*64)
+
     def test_physical_vitals_read_exposes_existing_offline_burst_summary(self):
         report = burst()
         selection = {"status": "ready", "ownerHost": "AMD-DESKTOP", "target": {

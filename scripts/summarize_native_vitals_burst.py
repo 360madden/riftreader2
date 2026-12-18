@@ -19,7 +19,8 @@ if str(ROOT) not in sys.path:
 from scripts.project_xyz_track import GAME_SHA
 
 UPDATED_GAME_SHA = "DF954B798331E18359BE62A31CC74B49FC3F50B87385EBB080A5448256322C01"
-SUPPORTED_GAME_SHA = (GAME_SHA, UPDATED_GAME_SHA)
+BUILD_1182 = "DE789D4CBFF7CAD24F2DC8E065454E25401ACAA5774A6DD3E68EB69F50378A79"
+SUPPORTED_GAME_SHA = (GAME_SHA, UPDATED_GAME_SHA, BUILD_1182)
 CONTRACT = "native-current-vitals-candidate-burst/1"
 QUALIFICATION = "candidate-only; semantics/passive-freshness/restart-unverified"
 SOURCE = "native-process-memory"
@@ -91,8 +92,8 @@ def _updated_unavailable(field, name, kind, required, wrong_kind, code):
              "resource-unavailable-provenance")
 
 
-def typed_resources(row, *, updated, current_acquisition=False):
-    """Return strictly decoded Mana/Energy candidates, never infer a 1179 kind."""
+def typed_resources(row, *, updated, current_acquisition=False, hp_only=False):
+    """Build 1182 only qualifies HP. Reject fabricated optional resources even on replay."""
     values = {name: _field(row.get(name), name) for name in ("mana", "energy")}
     kind = row.get("resourceKindCandidate")
     need(kind is None or (type(kind) is int and (not updated or 0 <= kind <= 16)),
@@ -100,7 +101,12 @@ def typed_resources(row, *, updated, current_acquisition=False):
     for name, required, other, excluded, wrong_kind, code in (
             ("mana", 3, "energy", "not-energy-kind-four", "not-mana-kind-three", "0x072A"),
             ("energy", 4, "mana", "not-mana-kind-three", "not-energy-kind-four", "0x072B")):
-        if values[name] is not None:
+        if hp_only:
+            reason = ("resource-kind-unavailable" if kind is None else
+                      f"{name}-build-unqualified" if kind == required else wrong_kind)
+            need(values[name] is None and row[name].get("inputs") is None
+                 and row[name].get("unavailableReason") == reason, "resource-unavailable-provenance")
+        elif values[name] is not None:
             need((kind == required or (not updated and kind is None))
                  and values[other] is None and row[other].get("unavailableReason") == excluded,
                  "resource-kind-conflict")
@@ -159,8 +165,8 @@ def summarize(report, source_sha, *, current_acquisition=False):
         if first_start is None:
             first_start = started
         last_end = completed
-        resources = typed_resources(row, updated=build_sha == UPDATED_GAME_SHA,
-                                    current_acquisition=current_acquisition)
+        resources = typed_resources(row, updated=build_sha != GAME_SHA,
+                                    current_acquisition=current_acquisition, hp_only=build_sha == BUILD_1182)
         for name in FIELDS:
             value = _field(row.get(name), name) if name == "health" else resources[name]
             per_field[name].append(value)
@@ -200,7 +206,7 @@ def summarize(report, source_sha, *, current_acquisition=False):
         "captureElapsedMilliseconds": elapsed,
         "resources": resources,
         **({"unavailableReasonProvenance": "current-reader-contract-checked" if current_acquisition
-            else "reported-only; historical reader generation unknown"} if build_sha == UPDATED_GAME_SHA else {}),
+            else "reported-only; historical reader generation unknown"} if build_sha != GAME_SHA else {}),
         "qualification": "strict same process/build/player and nonoverlapping UTC samples; "
                          "native values are calculated candidates; saved-file host provenance, "
                          "HP/resource semantics, passive freshness and gameplay causality "

@@ -25,6 +25,12 @@ def updated():
 
 
 class UpdatedBuildNativeBracketTests(unittest.TestCase):
+    def setUp(self):
+        # Fixture hostnames must never select a developer's registered physical tools.
+        self.enterContext(patch.dict("os.environ", {
+            "RR2_PHYSICAL_TOOLS_ROOT": "debug", "RR2_NATIVE_READER": "",
+        }))
+
     def test_exact_1179_context_xyz_bracket_stays_candidate_only(self):
         a, p, b, s = updated()
         result = evaluate(a, p, b, s)

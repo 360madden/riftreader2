@@ -30,7 +30,7 @@ internal static class CurrentBuildPlayerContextSampleCommand
     {
         var sha = options.TryGetValue("--sha256", out var requested)
             ? requested : CurrentBuildPlayerLookup.GameSha256;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(sha))
+        if (!CurrentBuildPlayerLookup.SupportsPlayerLookup(sha))
             throw new ArgumentException("Unqualified executable SHA256 for player context.");
         return sha;
     }

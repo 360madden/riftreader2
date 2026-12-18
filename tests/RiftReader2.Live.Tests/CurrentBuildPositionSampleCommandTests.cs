@@ -30,6 +30,36 @@ public sealed class CurrentBuildPositionSampleCommandTests
         Assert.True(session.Calls >= 20);
     }
 
+    [Theory]
+    [InlineData(0x26B68B0UL, true)]
+    [InlineData(0x26C35C0UL, false)] // The 1179 type must fail even if XYZ looks valid.
+    [InlineData(0x26B4FB0UL, false)]
+    public void Build1182RequiresOwnRootsAndPositionType(ulong typeRva, bool valid)
+    {
+        const string build = "DE789D4CBFF7CAD24F2DC8E065454E25401ACAA5774A6DD3E68EB69F50378A79";
+        var session = Fixture();
+        session.Identity = session.Identity with { ExecutableSha256 = build };
+        Assert.False(CurrentBuildPlayerLookup.IsCoreBuild(build));
+        session.Remove(ModuleBase + 0x33624A8, 8);
+        session.Remove(ModuleBase + 0x33623E0, 8);
+        session.Set(ModuleBase + 0x335FB28, Bytes64(Manager));
+        session.Set(ModuleBase + 0x335FA60, Bytes64(PlayerSystem));
+        var raw = session.Get(Position, 0x110);
+        BinaryPrimitives.WriteUInt64LittleEndian(raw, ModuleBase + typeRva);
+        session.Set(Position, raw);
+        session.Set(Position, Bytes64(ModuleBase + typeRva));
+        if (!valid)
+        {
+            Assert.Throws<InvalidDataException>(() => CurrentBuildPositionCandidateReader.ReadOwned(session));
+            return;
+        }
+        var sample = CurrentBuildPositionCandidateReader.ReadOwned(session);
+        Assert.Equal(Key, sample.UnitKey);
+        Assert.Equal(7181.80078125f, sample.Position.X);
+        session.ChangeOwnerKeyOnFinalXyzRead = true;
+        Assert.Throws<InvalidDataException>(() => CurrentBuildPositionCandidateReader.ReadOwned(session));
+    }
+
     [Fact]
     public void OwnedReadRetainsSamePlayerKeyWithoutAdditionalReads()
     {

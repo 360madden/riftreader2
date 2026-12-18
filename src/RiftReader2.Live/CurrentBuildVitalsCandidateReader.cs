@@ -41,9 +41,10 @@ internal static class CurrentBuildVitalsCandidateReader
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(resolveOwner);
         var identity = session.Identity;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(identity.ExecutableSha256) || identity.ProcessId <= 0 ||
+        var build1182 = CurrentBuildPlayerLookup.Is1182(identity.ExecutableSha256);
+        if (!CurrentBuildPlayerLookup.SupportsPlayerLookup(identity.ExecutableSha256) || identity.ProcessId <= 0 ||
             identity.ProcessStartUtcTicks <= 0 || identity.ModuleSize <
-                (CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256) ? 0x3572B38UL : 0x35AEB88UL))
+                (build1182 ? 0x355A048UL : CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256) ? 0x3572B38UL : 0x35AEB88UL))
             throw new InvalidDataException("Current-build vitals require exact build and process epoch.");
         var started = DateTimeOffset.UtcNow;
         var owner = resolveOwner(session);
@@ -65,7 +66,7 @@ internal static class CurrentBuildVitalsCandidateReader
         var component = Pointer(owner.ComponentAddress);
         var module = Pointer(identity.ModuleBaseAddress);
         var clockOwner = Ptr(checked(module +
-            (CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256) ? 0x33EDA70UL : 0x33DC2B0UL)));
+            (build1182 ? 0x33D9930UL : CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256) ? 0x33EDA70UL : 0x33DC2B0UL)));
         // Clock itself may advance normally; bracket the pointer, not its value.
         var clock = F32(Take(checked(clockOwner + 0x18), 4, false));
         // The HP owner pointer and HP cache are adjacent in this exact build.
@@ -76,12 +77,14 @@ internal static class CurrentBuildVitalsCandidateReader
         var healthRecord = Ptr(checked(container + 0x640));
         var healthRaw = Take(healthRecord, 128);
         var hpCache = healthOwnerAndCache[8..16];
-        if (CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256))
+        if (build1182)
+            CheckType(healthRaw, 0x2C1F008, 0x20C1790, 0x355A040, 0x2C279E0, 0x20EF470);
+        else if (CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256))
             CheckType(healthRaw, 0x2C2B330, 0x20C7AC0, 0x3572B30, 0x2C3A098, 0x20F8D10);
         else
             CheckType(healthRaw, 0x2C0EE88, 0x20CCC60, 0x355F430, 0x2C281B0, 0x20F2480);
         var health = CalculateHealth(healthRaw, hpCache, clock);
-        if (CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256))
+        if (build1182 || CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256))
         {
             // Optional resource reads cannot invalidate independent HP. Bracket kind across
             // the full field acquisition, then validate the original HP/player/epoch below.
@@ -100,7 +103,14 @@ internal static class CurrentBuildVitalsCandidateReader
                 {
                     CurrentBuildVitalCandidate field = new("unavailable", "not-mana-kind-three");
                     CurrentBuildVitalCandidate energyField = new("unavailable", "not-energy-kind-four");
-                    if (candidate == 3)
+                    // HP has its own fingerprint. Never follow the older mana or
+                    // energy descriptor chains just because the resource kind matches.
+                    if (build1182 && candidate is 3 or 4)
+                    {
+                        if (candidate == 3) field = new("unavailable", "mana-build-unqualified");
+                        else energyField = new("unavailable", "energy-build-unqualified");
+                    }
+                    else if (candidate == 3)
                     {
                         try
                         {

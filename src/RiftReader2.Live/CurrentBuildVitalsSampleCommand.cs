@@ -44,7 +44,7 @@ internal static class CurrentBuildVitalsSampleCommand
     {
         var sha = options.TryGetValue("--sha256", out var value)
             ? value : CurrentBuildPlayerLookup.GameSha256;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(sha))
+        if (!CurrentBuildPlayerLookup.SupportsPlayerLookup(sha))
             throw new ArgumentException("Unqualified executable SHA256 for native vitals.");
         return sha;
     }

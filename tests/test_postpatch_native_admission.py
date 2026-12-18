@@ -48,6 +48,24 @@ class PostpatchNativeAdmissionTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_1182_only_dispatches_recovered_readers_with_exact_hash(self):
+        sha = "DE789D4CBFF7CAD24F2DC8E065454E25401ACAA5774A6DD3E68EB69F50378A79"
+        for kind in physical_rift.NATIVE_READS:
+            with self.subTest(kind=kind), patch.object(
+                physical_rift.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 3, "", "offline-refusal"),
+            ) as run:
+                result = physical_rift.read_native(
+                    selection(sha.lower()), kind, self.folder / (kind + ".json"),
+                    unit_keys=["1"] if kind in ("unit-names", "unit-levels") else None,
+                )
+                if kind in ("position", "player-context", "vitals", "stats", "power"):
+                    args = run.call_args.args[0]
+                    self.assertEqual(args[args.index("--sha256") + 1], sha)
+                else:
+                    self.assertEqual(result["status"], "blocked")
+                    run.assert_not_called()
+
     def test_unqualified_fields_are_refused_before_native_launch(self):
         # Old-build research is not an implicit qualification for build 1179.
         for kind in (

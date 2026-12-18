@@ -31,6 +31,31 @@ public sealed class CurrentBuildVitalsCandidateReaderTests
     }
 
     [Fact]
+    public void Build1182ChecksHpTypeAndWithholdsEnergy()
+    {
+        var session = Fixture();
+        session.Identity = session.Identity with
+        {
+            ExecutableSha256 = CurrentBuildPlayerLookup.Build1182Sha256
+        };
+        session.Put(Module + 0x33D9930, Q(Clock));
+        var raw = HealthRaw();
+        Q(Module + 0x2C1F008).CopyTo(raw, 0);
+        session.Put(Hp, raw);
+        session.Put(Module + 0x2C1F048, Q(Module + 0x20C1790));
+        session.Put(Module + 0x355A040, Q(Module + 0x2C279E0));
+        session.Put(Module + 0x2C279E8, Q(Module + 0x20EF470));
+        var observation = Read(session);
+        Assert.Equal(10635, observation.Health.Current);
+        Assert.Equal(10635, observation.Health.Maximum);
+        Assert.Equal("energy-build-unqualified", observation.Energy.UnavailableReason);
+        Assert.Equal("not-mana-kind-three", observation.Mana.UnavailableReason);
+        Assert.Equal(4, observation.ResourceKindCandidate);
+        session.Put(Module + 0x2C279E8, Q(Module + 0x20EF471));
+        Assert.Throws<InvalidDataException>(() => Read(session));
+    }
+
+    [Fact]
     public void UpdatedBuildReadsHealthOnlyAndWithholdsUnqualifiedResources()
     {
         var session = Fixture();

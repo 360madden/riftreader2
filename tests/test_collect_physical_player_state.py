@@ -76,9 +76,13 @@ class StateTests(unittest.TestCase):
                                  row["sourceSha256"])
 
     def test_updated_build_collects_three_or_four_pinned_sources(self):
+        for sha in (state.context.UPDATED_BUILD_SHA, state.context.BUILD_1182):
+            with self.subTest(build=sha):
+                self.check_updated_collection(sha)
+
+    def check_updated_collection(self, sha):
         updated = deepcopy(SELECTION)
-        updated["target"]["executableSha256"] = next(
-            sha for sha in state.SUPPORTED_BUILDS if sha != state.BUILD_SHA)
+        updated["target"]["executableSha256"] = sha
         def fake(selection, kind, path, **options):
             return (self.stats_read(selection, kind, path, **options) if kind == "stats"
                     else self.fake_read(selection, kind, path, **options))
@@ -413,8 +417,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual("a" * 64, shown["sources"]["player-context"])
         self.assertEqual(report["qualification"], shown["qualification"])
 
-        report["target"]["executableSha256"] = next(
-            sha for sha in state.SUPPORTED_BUILDS if sha != state.BUILD_SHA)
+        report["target"]["executableSha256"] = state.context.UPDATED_BUILD_SHA
         report["sources"]["vitals"]["candidateValues"].update(
             resourceKindCandidate=1, resourceKindSamplesCandidate=[1, 1])
         updated_output = StringIO()

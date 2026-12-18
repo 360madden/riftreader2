@@ -15,17 +15,18 @@ internal static class CurrentBuildPlayerContextCandidateReader
     {
         var started = DateTimeOffset.UtcNow; var id = session.Identity;
         var updated = CurrentBuildPlayerLookup.IsUpdatedBuild(id.ExecutableSha256);
-        if (id.ProcessId <= 0 || id.ProcessStartUtcTicks <= 0 || id.ModuleSize < (updated ? 0x3373BA8UL : 0x34731B8UL) || !CurrentBuildPlayerLookup.IsCoreBuild(id.ExecutableSha256)) throw new InvalidDataException("Invalid player context build or epoch.");
+        var build1182 = CurrentBuildPlayerLookup.Is1182(id.ExecutableSha256);
+        if (id.ProcessId <= 0 || id.ProcessStartUtcTicks <= 0 || id.ModuleSize < (build1182 ? 0x335FB30UL : updated ? 0x3373BA8UL : 0x34731B8UL) || !CurrentBuildPlayerLookup.SupportsPlayerLookup(id.ExecutableSha256)) throw new InvalidDataException("Invalid player context build or epoch.");
         var lookup = resolve(session); if (lookup.Key == 0) throw new InvalidDataException("Missing self key.");
         var anchors = new Dictionary<(ulong, int), byte[]>(); int budget = 0;
         byte[] Take(ulong a, int n, bool remember = true) { budget = checked(budget + n); if (budget > 2 * 1024 * 1024) throw new InvalidDataException("Read budget exceeded."); var raw = CurrentBuildPlayerLookup.Exact(session, a, n); if (remember) { if (anchors.TryGetValue((a, n), out var old) && !old.AsSpan().SequenceEqual(raw)) throw new InvalidDataException("Player context changed."); anchors[(a, n)] = raw.ToArray(); } return raw; }
         ulong Ptr(ulong a, int n = 8) => CurrentBuildPlayerLookup.Pointer(a, n); ulong Q(ulong a) => U64(Take(a, 8));
-        var entity = Ptr(lookup.Entity, 128); var health = Ptr(lookup.Health, 0x328); var system = Ptr(Q(id.ModuleBaseAddress + (updated ? 0x3373BA0UL : 0x33623E0UL)), 0x408);
+        var entity = Ptr(lookup.Entity, 128); var health = Ptr(lookup.Health, 0x328); var system = Ptr(Q(id.ModuleBaseAddress + CurrentBuildPlayerLookup.PlayerSystemRvaFor(id.ExecutableSha256)), 0x408);
         if (Q(system + 0x360) != lookup.Key || Q(system + 0x3F8) != entity || Q(health + 0x10) != entity) throw new InvalidDataException("Cached self identity mismatch.");
         var cachedContext = Q(system + 0x400); var owner = Ptr(Q(health + 0x40), 0x19E);
-        var ownerVptr = updated ? 0x2933218UL : 0x2927448UL;
-        var ownerGetter = updated ? 0x19D2020UL : 0x19D21E0UL;
-        if (Q(owner) != id.ModuleBaseAddress + ownerVptr || Q(id.ModuleBaseAddress + ownerVptr + 0x40) != id.ModuleBaseAddress + ownerGetter || (!updated && (Q(id.ModuleBaseAddress + 0x34731B0) != id.ModuleBaseAddress + 0x2929BD0 || Q(id.ModuleBaseAddress + 0x2929BD8) != id.ModuleBaseAddress + 0x19F4D60))) throw new InvalidDataException("Player owner type fingerprint mismatch.");
+        var ownerVptr = build1182 ? 0x2922FB8UL : updated ? 0x2933218UL : 0x2927448UL;
+        var ownerGetter = build1182 ? 0x19C9170UL : updated ? 0x19D2020UL : 0x19D21E0UL;
+        if (Q(owner) != id.ModuleBaseAddress + ownerVptr || Q(id.ModuleBaseAddress + ownerVptr + 0x40) != id.ModuleBaseAddress + ownerGetter || (!updated && !build1182 && (Q(id.ModuleBaseAddress + 0x34731B0) != id.ModuleBaseAddress + 0x2929BD0 || Q(id.ModuleBaseAddress + 0x2929BD8) != id.ModuleBaseAddress + 0x19F4D60))) throw new InvalidDataException("Player owner type fingerprint mismatch.");
         var fallback = Q(owner + 0x20); var level = BinaryPrimitives.ReadInt32LittleEndian(Take(owner + 0x100, 4)); var combat = Take(owner + 0x19D, 1)[0]; var calling = BinaryPrimitives.ReadUInt32LittleEndian(Take(owner + 0x168, 4));
         byte Selector(ulong rva) { var index = BinaryPrimitives.ReadInt32LittleEndian(Take(id.ModuleBaseAddress + rva, 4)); if (index is < 0 or >= 0x60) throw new InvalidDataException("Invalid component selector."); return Take(entity + 0x18 + (ulong)index, 1)[0]; }
         ulong Component(byte slot) { if (slot == 0xFF) return 0; var table = Ptr(Q(entity + 0x78)); return Q(checked(table + slot * 8UL)); }

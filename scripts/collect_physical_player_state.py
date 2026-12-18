@@ -20,8 +20,7 @@ from scripts import physical_rift
 from scripts import compare_physical_player_context_pair as context
 from scripts.compare_physical_player_context_pair import BUILD_SHA
 
-SUPPORTED_BUILDS = frozenset((BUILD_SHA,
-    "DF954B798331E18359BE62A31CC74B49FC3F50B87385EBB080A5448256322C01"))
+SUPPORTED_BUILDS = context.SUPPORTED_BUILD_SHAS
 KINDS = ("player-context", "position", "vitals")
 ONE_SHOT_CONTRACTS = {
     "stats": "native-current-stats-candidate/1",
@@ -115,7 +114,10 @@ def collect(pid, output_dir, *, samples=3, interval_ms=200, include_stats=False,
     build_sha = str(owner["executableSha256"]).upper()
     require(not include_power or build_sha in physical_rift.POWER_RECIPES,
             "power-build-unsupported")
-    # Standalone stats are now separately qualified for both exact builds.
+    # Avoid leaving partial evidence for options with no build-specific reader.
+    if build_sha == context.BUILD_1182:
+        require(not include_zone, "zone-build-unsupported")
+        require(not include_experience, "experience-build-unsupported")
     output_dir = Path(output_dir)
     if not output_dir.is_absolute():
         output_dir = ROOT / output_dir

@@ -17,10 +17,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.physical_rift import _native_values
+from scripts.summarize_native_vitals_burst import BUILD_1182
 
 BUILD_SHA = "1935A05C9DB6D468E34E0055014A4A99C1B5AFCEB1695884E24600F5C20A4BE8"
 UPDATED_BUILD_SHA = "DF954B798331E18359BE62A31CC74B49FC3F50B87385EBB080A5448256322C01"
-SUPPORTED_BUILD_SHAS = frozenset((BUILD_SHA, UPDATED_BUILD_SHA))
+SUPPORTED_BUILD_SHAS = frozenset((BUILD_SHA, UPDATED_BUILD_SHA, BUILD_1182))
 MAX_BYTES = 8_000_000
 QUALIFICATION = "candidate-only; same-epoch passive comparison, not live self/target qualification"
 

@@ -641,6 +641,7 @@ def _zone_id_candidate(zone_key, child_key):
 POWER_RECIPES = {
     "7C356C9DDE9E12FCBFF3C08D953B0630B48B1510A0FFB36E4EC164606E7B17BD": "player-power-7C356C9D-v1",
     "DF954B798331E18359BE62A31CC74B49FC3F50B87385EBB080A5448256322C01": "player-power-DF954B79-v1",
+    summarize_native_vitals_burst.BUILD_1182: "player-power-DE789D4C-v1",
 }
 
 
@@ -1605,12 +1606,11 @@ def _native_values(kind, report, *, expect_position=False, expect_translation_so
                 raise ValueError("invalid-native-vitals-report")
             result[resource] = {name: entry.get(name) for name in
                                 ("status", "current", "maximum", "unavailableReason")}
-        # Expose the newly probed raw kind on 1179; historical projection contracts
-        # remain unchanged for SHA-pinned replay of earlier player-state receipts.
+        # Preserve historical replay while checking exact resource provenance on newer builds.
         observation_identity = observation.get("identity", {})
         reported_identity = report.get("identity", observation_identity)
-        updated_sha = summarize_native_vitals_burst.UPDATED_GAME_SHA
-        if any(isinstance(identity, dict) and str(identity.get("executableSha256", "")).upper() == updated_sha
+        resource_builds = (summarize_native_vitals_burst.UPDATED_GAME_SHA, summarize_native_vitals_burst.BUILD_1182)
+        if any(isinstance(identity, dict) and str(identity.get("executableSha256", "")).upper() in resource_builds
                for identity in (observation_identity, reported_identity)):
             if reported_identity != observation_identity:
                 raise ValueError("invalid-native-vitals-report-identity")
@@ -1620,7 +1620,9 @@ def _native_values(kind, report, *, expect_position=False, expect_translation_so
                    for kind in kinds):
                 raise ValueError("invalid-native-vitals-resource-kind")
             for row in rows:
-                summarize_native_vitals_burst.typed_resources(row, updated=True, current_acquisition=current_acquisition)
+                summarize_native_vitals_burst.typed_resources(
+                    row, updated=True, current_acquisition=current_acquisition,
+                    hp_only=observation_identity["executableSha256"].upper() == summarize_native_vitals_burst.BUILD_1182)
             result["unavailableReasonProvenance"] = (
                 "current-reader-contract-checked" if current_acquisition else "reported-only; historical reader generation unknown")
             result["resourceKindCandidate"] = kinds[-1]
@@ -1782,7 +1784,13 @@ def read_native(selection, kind, output=None, *, samples=None, interval_ms=None,
     # Loaded-unit positions use the exact 1179 manager and position-selector roots.
     # Other older-build native readers must not silently inherit admission.
     updated_sha = "DF954B798331E18359BE62A31CC74B49FC3F50B87385EBB080A5448256322C01"
-    if kind == "power":
+    build_1182 = summarize_native_vitals_burst.BUILD_1182
+    if str(target.get("executableSha256", "")).upper() == build_1182:
+        # The player lookup was recovered separately from the control and targeting paths.
+        if kind not in ("position", "player-context", "vitals", "stats", "power"):
+            return dict(selection, status="blocked", reason="postpatch-native-read-unqualified")
+        command.extend(("--sha256", build_1182))
+    elif kind == "power":
         sha = str(target.get("executableSha256", "")).upper()
         if sha not in POWER_RECIPES:
             return dict(selection, status="blocked", reason="native-power-build-unqualified")

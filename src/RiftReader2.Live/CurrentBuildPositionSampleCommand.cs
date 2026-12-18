@@ -34,7 +34,7 @@ internal static class CurrentBuildPositionSampleCommand
     private static string ExpectedSha(IReadOnlyDictionary<string, string> options)
     {
         var sha = options.TryGetValue("--sha256", out var requested) ? requested : GameSha256;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(sha))
+        if (!CurrentBuildPlayerLookup.SupportsPlayerLookup(sha))
             throw new ArgumentException("Unqualified executable SHA256 for native position.");
         return sha;
     }
@@ -221,7 +221,7 @@ internal static class CurrentBuildPositionCandidateReader
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(resolveOwner);
         var identity = session.Identity;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(identity.ExecutableSha256)
+        if (!CurrentBuildPlayerLookup.SupportsPlayerLookup(identity.ExecutableSha256)
             || identity.ProcessId <= 0 || identity.ProcessStartUtcTicks <= 0 ||
             identity.ModuleSize < CurrentBuildPlayerLookup.PositionIndexRvaFor(identity.ExecutableSha256) + 4)
             throw new InvalidDataException("Current-build position requires exact build and process epoch.");
@@ -231,8 +231,10 @@ internal static class CurrentBuildPositionCandidateReader
         var entity = CurrentBuildPlayerLookup.Pointer(owner.EntityAddress);
         var component = CurrentBuildPlayerLookup.Pointer(owner.ComponentAddress, 0x110);
         var valueRaw = CurrentBuildPlayerLookup.Exact(session, component, 0x110);
-        var vptrRva = CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256)
-            ? UpdatedPositionComponentVptrRva : PositionComponentVptrRva;
+        var vptrRva = CurrentBuildPlayerLookup.Is1182(identity.ExecutableSha256)
+            ? 0x26B68B0UL
+            : CurrentBuildPlayerLookup.IsUpdatedBuild(identity.ExecutableSha256)
+                ? UpdatedPositionComponentVptrRva : PositionComponentVptrRva;
         var expectedVptr = checked(identity.ModuleBaseAddress + vptrRva);
         if (BinaryPrimitives.ReadUInt64LittleEndian(valueRaw.AsSpan(0, 8)) != expectedVptr)
             throw new InvalidDataException("Position component dispatch pointer differs from exact-build position type.");

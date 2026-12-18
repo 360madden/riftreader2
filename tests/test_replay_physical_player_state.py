@@ -120,8 +120,7 @@ class StateReplayTests(unittest.TestCase):
 
     def synthetic_updated_build(self):
         """Re-pin each historical fixture source to a consistent synthetic 1179 owner."""
-        updated_sha = next(sha for sha in replay.state.SUPPORTED_BUILDS
-                           if sha != replay.state.BUILD_SHA)
+        updated_sha = replay.state.context.UPDATED_BUILD_SHA
         self.edit_summary(lambda s: s["target"].update(executableSha256=updated_sha))
         for kind in replay.state.KINDS:
             def update(report):

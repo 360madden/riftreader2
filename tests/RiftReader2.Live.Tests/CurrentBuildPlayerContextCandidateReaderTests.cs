@@ -8,6 +8,19 @@ public sealed class CurrentBuildPlayerContextCandidateReaderTests
     const ulong M = 0x140000000, E = 0x20000000, H = 0x20010000, O = 0x20020000, S = 0x20030000, T = 0x20040000, C = 0x20050000, State = 0x20060000;
     [Fact] public void DirectFallbackAndLevelCombat() { var x = Fixture(); var o = Read(x); Assert.Equal(42UL, o.TargetKeyCandidate); Assert.Equal("u000000000000002A", o.TargetUnitIdCandidate); Assert.Equal(65, o.RawLevel); Assert.True(o.CombatCandidate); Assert.Equal("numeric-getter-and-presentation-candidate", o.LevelStatus); }
     [Fact]
+    public void Build1182RequiresNewPlayerOwner()
+    {
+        var x = Fixture();
+        x.Identity = x.Identity with { ExecutableSha256 = CurrentBuildPlayerLookup.Build1182Sha256 };
+        x.Put(M + 0x335FA60, Q(S));
+        x.Put(O, Q(M + 0x2922FB8));
+        x.Put(M + 0x2922FF8, Q(M + 0x19C9170));
+        Assert.Equal(65, Read(x).RawLevel);
+        x.Put(M + 0x2922FF8, Q(M + 0x19D2020));
+        Assert.Throws<InvalidDataException>(() => Read(x));
+    }
+
+    [Fact]
     public void UpdatedBuildUsesRelocatedOwnerAndLevelSelectorsWithoutHistoricalDescriptor()
     {
         var x = UpdatedFixture(); var o = Read(x);

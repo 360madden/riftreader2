@@ -14,7 +14,7 @@ from tests import test_collect_physical_player_state as baseline
 
 SELF_KEY = "239816685251645959"
 ZONE_ID = "z487C9102D2EA79BE"
-UPDATED_SHA = next(sha for sha in state.SUPPORTED_BUILDS if sha != state.BUILD_SHA)
+UPDATED_SHA = state.context.UPDATED_BUILD_SHA
 
 
 class ZoneBracketTests(unittest.TestCase):

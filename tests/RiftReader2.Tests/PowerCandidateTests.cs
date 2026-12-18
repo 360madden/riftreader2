@@ -91,6 +91,24 @@ public sealed class PowerCandidateTests
         Assert.Null(invalid.Power);
     }
 
+    [Fact]
+    public async Task Build1182RequiresRelocatedPowerRecordAndExactScale()
+    {
+        var session = new Fixture(build1182: true);
+        var read = await PowerCandidateReader.ReadAsync(session, CancellationToken.None);
+        Assert.Equal("complete", read.Status);
+        Assert.Equal(100, read.Power);
+        Assert.Equal(PowerCandidateReader.Build1182Recipe,
+            PowerCandidateReader.RecipeFor(session.Identity.ExecutableSha256));
+        session.Pointer(0x600000, 0x142BCF4F0);
+        Assert.Equal("object-type-mismatch",
+            (await PowerCandidateReader.ReadAsync(session, CancellationToken.None)).Reason);
+        var wrongScale = new Fixture(build1182: true);
+        wrongScale.Int(0x1426B21A4, 0);
+        Assert.Equal("scale-constant-mismatch",
+            (await PowerCandidateReader.ReadAsync(wrongScale, CancellationToken.None)).Reason);
+    }
+
     private sealed class Fixture : IReadOnlyNativeMemorySession
     {
         public Dictionary<ulong, byte> Memory { get; } = [];
@@ -98,14 +116,17 @@ public sealed class PowerCandidateTests
         public int Validations { get; private set; }
         public int Reads { get; private set; }
         private int recordReads;
+        private readonly bool build1182;
         private readonly bool updated;
         public NativeProcessIdentity Identity => new(42, 12345, "rift_x64.exe",
             Fault == "build" ? new string('0', 64) :
+                build1182 ? PowerCandidateReader.Build1182Sha256 :
                 updated ? PowerCandidateReader.UpdatedExecutableSha256 : PowerCandidateReader.ExecutableSha256,
             0x140000000, 0x4000000);
-        public Fixture(bool updated = false)
+        public Fixture(bool updated = false, bool build1182 = false)
         {
             this.updated = updated;
+            this.build1182 = build1182;
             foreach (ulong address in new ulong[] { 0x300000, 0x400000, 0x600000 })
                 for (ulong i = 0; i < 64; i++) Memory[address + i] = 0;
             Pointer(0x140000000 + (updated ? 0x3373BA0UL : 0x32E0200UL), 0x200000);
@@ -123,6 +144,15 @@ public sealed class PowerCandidateTests
             Pointer(0x140000000 + (updated ? 0x33EDA70UL : 0x335A0E0UL), 0x700000);
             Float(0x700018, 100.5f);
             Int(0x140000000 + (updated ? 0x26BEEB4UL : 0x2649B94UL), unchecked((int)0xBC23D70A));
+            if (build1182)
+            {
+                Pointer(0x14335FA60, 0x200000);
+                Pointer(0x300000, 0x1426B14A0);
+                Pointer(0x400000, 0x142780E20);
+                Pointer(0x600000, 0x142BB78A0);
+                Pointer(0x1433D9930, 0x700000);
+                Int(0x1426B21A4, unchecked((int)0xBC23D70A));
+            }
         }
         private void Put(ulong address, byte[] value)
         {

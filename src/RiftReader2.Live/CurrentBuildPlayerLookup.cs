@@ -20,12 +20,21 @@ internal sealed class CurrentBuildPlayerLookup
     private const ulong PlayerSystemRva = 0x33623E0;
     private const ulong UpdatedManagerRva = 0x3373C68;
     private const ulong UpdatedPlayerSystemRva = 0x3373BA0;
+    // Build 1182 has moved globals. Keep it outside IsCoreBuild, which also
+    // admits movement, camera and other readers with separate layout checks.
+    internal const string Build1182Sha256 =
+        "DE789D4CBFF7CAD24F2DC8E065454E25401ACAA5774A6DD3E68EB69F50378A79";
+    internal static bool Is1182(string? sha) =>
+        string.Equals(sha, Build1182Sha256, StringComparison.OrdinalIgnoreCase);
+    internal static bool SupportsPlayerLookup(string? sha) => IsCoreBuild(sha) || Is1182(sha);
+    internal static ulong PlayerSystemRvaFor(string? sha) =>
+        Is1182(sha) ? 0x335FA60UL : IsUpdatedBuild(sha) ? UpdatedPlayerSystemRva : PlayerSystemRva;
     internal static bool IsUpdatedBuild(string? sha) =>
         string.Equals(sha, UpdatedGameSha256, StringComparison.OrdinalIgnoreCase);
     internal static bool IsCoreBuild(string? sha) => IsUpdatedBuild(sha) ||
         string.Equals(sha, GameSha256, StringComparison.OrdinalIgnoreCase);
     internal static ulong ManagerRvaFor(string? sha) =>
-        IsUpdatedBuild(sha) ? UpdatedManagerRva : ManagerRva;
+        Is1182(sha) ? 0x335FB28UL : IsUpdatedBuild(sha) ? UpdatedManagerRva : ManagerRva;
     internal static ulong PositionIndexRvaFor(string? sha) =>
         IsUpdatedBuild(sha) ? 0x2F698A0UL : 0x2F588A0UL;
     private const ulong MinimumUserAddress = 0x10000;
@@ -50,10 +59,10 @@ internal sealed class CurrentBuildPlayerLookup
         ArgumentNullException.ThrowIfNull(session);
         var lookup = new CurrentBuildPlayerLookup(session);
         var identity = lookup.identity;
-        if (!IsCoreBuild(identity.ExecutableSha256))
+        if (!SupportsPlayerLookup(identity.ExecutableSha256))
             throw new InvalidDataException("Player lookup requires a qualified exact executable SHA256.");
-        var managerRva = IsUpdatedBuild(identity.ExecutableSha256) ? UpdatedManagerRva : ManagerRva;
-        var playerSystemRva = IsUpdatedBuild(identity.ExecutableSha256) ? UpdatedPlayerSystemRva : PlayerSystemRva;
+        var managerRva = ManagerRvaFor(identity.ExecutableSha256);
+        var playerSystemRva = PlayerSystemRvaFor(identity.ExecutableSha256);
         if (identity.ProcessId <= 0 || identity.ProcessStartUtcTicks <= 0 ||
             identity.ModuleBaseAddress < MinimumUserAddress ||
             identity.ModuleBaseAddress > MaximumUserAddress ||
@@ -78,7 +87,7 @@ internal sealed class CurrentBuildPlayerLookup
     private ulong ResolveEntity(ulong key)
     {
         if (key == 0) throw new InvalidDataException("Native unit key missing.");
-        var managerRva = IsUpdatedBuild(identity.ExecutableSha256) ? UpdatedManagerRva : ManagerRva;
+        var managerRva = ManagerRvaFor(identity.ExecutableSha256);
         var manager = Pointer(ReadU64(Take(checked(identity.ModuleBaseAddress + managerRva), 8)));
         var table = Pointer(ReadU64(Take(checked(manager + 0x50), 8)));
         var header = Take(table, 24);
