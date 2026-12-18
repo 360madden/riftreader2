@@ -750,9 +750,18 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
         controller = WaypointController(adapter.calibrations(start), start.position, goal)
         leg_started = time.monotonic()
         turns = []
+        target = None
         if face_waypoints and planar_distance(current.position, goal) > .30:
             target = math.degrees(math.atan2(goal.x-current.position.x, goal.z-current.position.z))
             current, turns = align_heading(adapter, target, current, stop, lease, budget, emit, focus=focus)
+
+        def check_forward_heading(pose):
+            # Each segment owns its planned bearing, even when its pose is refreshed.
+            if face_waypoints and target is None and planar_distance(pose.position, goal) > controller.tolerance:
+                raise WaypointError("Player left the arrival radius without an aligned heading; stopped")
+            if target is not None and abs(heading_error(target, pose.bearing)) > 4:
+                raise WaypointError("Facing drifted from the planned heading; stopped")
+
         calibrations = adapter.calibrations(current)
         if face_waypoints:
             calibrations = {"w": calibrations["w"]}
@@ -765,6 +774,7 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
             lease.check()
             if time.monotonic() - current.acquired > 2:
                 current = adapter.read()
+                check_forward_heading(current)
             controller.calibrations = adapter.calibrations(current)
             if face_waypoints:
                 controller.calibrations = {"w": controller.calibrations["w"]}
@@ -779,6 +789,7 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
                 controller.confirm_released_settle(settled.position, current.position)
                 if controller.status != "arrived":
                     raise WaypointError("Player left the arrival radius while settling")
+                check_forward_heading(settled)
                 result = {"status": "arrived", "start": asdict(start.position),
                           "goal": asdict(goal), "position": asdict(settled.position),
                           "acquired":settled.acquired,
@@ -812,6 +823,7 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
                     verify_translation(before, current, adapter.calibrations(before)[action.key], receipt),
                     beforeSource=before.source, afterSource=current.source)
             feedback = controller.record_feedback(current.position, time.monotonic() - started)
+            check_forward_heading(current)
             emit({"status": feedback.status, "position": asdict(current.position),
                   "acquired":current.acquired,"distance": feedback.distance_after, "pulse": len(actions), "bearing": current.bearing,
                   "key": action.key, "holdMs": action.hold_ms})

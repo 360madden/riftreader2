@@ -69,6 +69,67 @@ class HeadingTests(unittest.TestCase):
         self.assertTrue(all(not focus for _, focus in adapter.calls[1:]))
         self.assertEqual(result["totalHoldMs"], sum(a.hold_ms for a, _ in adapter.calls))
 
+    def test_forward_progress_cannot_hide_heading_drift(self):
+        class DriftingRift(TurningRift):
+            def pulse(self, action, *, focus):
+                receipt = super().pulse(action, focus=focus)
+                self.bearing += 10
+                return receipt
+
+        adapter = DriftingRift()
+        with self.assertRaisesRegex(WaypointError, "Facing drifted"):
+            run_route(adapter, [("Forward", 0, 2)], ImmediateStop(), face_waypoints=True)
+        self.assertGreater(adapter.position.z, 0)
+        self.assertEqual([a.key for a, _ in adapter.calls], ["w"])
+
+    def test_expired_aligned_pose_refresh_blocks_first_forward_pulse_on_drift(self):
+        adapter = TurningRift()
+        with patch("time.monotonic", return_value=100.) as clock:
+            def drift(event):
+                if event["status"] == "moving":
+                    adapter.bearing = 10
+                    clock.return_value += 3
+
+            with self.assertRaisesRegex(WaypointError, "Facing drifted"):
+                run_route(adapter, [("Forward", 0, 2)], ImmediateStop(), drift, face_waypoints=True)
+        self.assertFalse(adapter.calls)
+
+    def test_settle_cannot_report_arrival_after_heading_drift(self):
+        adapter = TurningRift()
+
+        def drift(event):
+            if event["status"] == "confirming-arrival":
+                adapter.bearing = -10
+
+        with self.assertRaisesRegex(WaypointError, "Facing drifted"):
+            run_route(adapter, [("Forward", 0, .8)], ImmediateStop(), drift, face_waypoints=True)
+        self.assertEqual([a.key for a, _ in adapter.calls], ["w"])
+
+    def test_settle_accepts_small_heading_change_across_wrap(self):
+        adapter = TurningRift()
+        adapter.bearing = 179
+
+        def wrap(event):
+            if event["status"] == "confirming-arrival":
+                adapter.bearing = -179
+
+        leg = run_route(adapter, [("South", 0, -.8)], ImmediateStop(), wrap, face_waypoints=True)[0]
+        self.assertEqual(leg["status"], "arrived")
+        self.assertEqual(leg["bearing"], -179)
+        self.assertEqual([a.key for a, _ in adapter.calls], ["w"])
+
+    def test_expired_already_arrived_pose_cannot_start_an_unaligned_walk(self):
+        adapter = TurningRift()
+        with patch("time.monotonic", return_value=100.) as clock:
+            def move(event):
+                if event["status"] == "moving":
+                    adapter.position = Position(0, 10, -1)
+                    clock.return_value += 3
+
+            with self.assertRaisesRegex(WaypointError, "without an aligned heading"):
+                run_route(adapter, [("Here", 0, 0)], ImmediateStop(), move, face_waypoints=True)
+        self.assertFalse(adapter.calls)
+
     def test_facing_changes_yaw_without_translation(self):
         adapter = TurningRift()
         result = run_facing(adapter, ImmediateStop(), bearing=-90)
