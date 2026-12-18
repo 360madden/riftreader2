@@ -94,6 +94,32 @@ class CalibrationPreflightTests(unittest.TestCase):
                 preflight.prepare("RIFT-STATION", self.target["processId"], self.output)
         self.assertFalse((self.output / preflight.SUMMARY).exists())
 
+    def test_inspection_reports_only_known_missing_window_denial(self):
+        reason = "No visible top-level client window belongs to the target process."
+        blocked = {"status": "blocked", "inputSent": False, "errorType": "InvalidOperationException",
+                   "reason": reason}
+        for code, receipt, expected in (
+            (2, blocked, "movement-visible-client-required"),
+            (2, dict(blocked, reason=reason + " private details"), "movement-inspection-unavailable"),
+            (2, dict(blocked, inputSent=True), "movement-inspection-unavailable"),
+            (0, blocked, "movement-inspection-unavailable"),
+            (2, None, "movement-inspection-unavailable"),
+        ):
+            completed = SimpleNamespace(returncode=code, stdout=json.dumps(receipt))
+            with self.subTest(code=code, receipt=receipt), \
+                 patch.object(physical_rift, "select_physical", return_value=self.selection), \
+                 patch.object(physical_rift.subprocess, "run", return_value=completed) as run, \
+                 patch.object(physical_rift, "read_native") as read, \
+                 patch("builtins.print") as output:
+                status = preflight.main(["--expected-host", "RIFT-STATION", "--physical-pid",
+                                         str(self.target["processId"]), "--output-dir", str(self.output)])
+                self.assertEqual(status, 2)
+                self.assertEqual(json.loads(output.call_args.args[0]),
+                                 {"status": "blocked", "reason": expected, "inputSent": False, "focusRequested": False})
+                self.assertEqual(run.call_count, 1)
+                read.assert_not_called()
+                self.assertFalse(self.output.exists())
+
     def test_identity_inspection_cli_has_no_action_or_focus_flags(self):
         target = self.target
         published = self.root / "published-reader.exe"

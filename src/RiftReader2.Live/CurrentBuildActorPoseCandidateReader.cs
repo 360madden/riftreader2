@@ -63,6 +63,11 @@ internal static class CurrentBuildActorPoseCandidateReader
     internal const ulong PositionSelectorRva = 0x2F588A0;
     internal const ulong UpdatedActorSelectorRva = 0x2F69490;
 
+    internal static bool SupportsBuild(string? sha) =>
+        CurrentBuildPlayerLookup.IsCoreBuild(sha) || CurrentBuildPlayerLookup.Is1182(sha);
+
+    // The 1182 selector moved back to the earlier RVA. Verify the new component
+    // types and entity backlinks independently before trusting either payload.
     private static ulong ActorSelectorRvaFor(string? sha) =>
         CurrentBuildPlayerLookup.IsUpdatedBuild(sha) ? UpdatedActorSelectorRva : ActorSelectorRva;
 
@@ -73,6 +78,8 @@ internal static class CurrentBuildActorPoseCandidateReader
         IReadOnlyNativeMemorySession session, bool includeTranslationSources = true)
     {
         ArgumentNullException.ThrowIfNull(session);
+        if (!SupportsBuild(session.Identity.ExecutableSha256))
+            throw new InvalidDataException("Actor pose requires an admitted executable.");
         var lookup = CurrentBuildPlayerLookup.Resolve(session);
         return ReadResolved(session, session.Identity, DateTimeOffset.UtcNow,
             lookup.PlayerKey, lookup.EntityAddress,
@@ -91,17 +98,33 @@ internal static class CurrentBuildActorPoseCandidateReader
         ArgumentNullException.ThrowIfNull(verifyOwner);
         if (session.Identity != identity || identity.ProcessId <= 0
             || identity.ProcessStartUtcTicks <= 0 || playerKey == 0
-            || !CurrentBuildPlayerLookup.IsCoreBuild(identity.ExecutableSha256)
+            || !SupportsBuild(identity.ExecutableSha256)
             || identity.ModuleSize < Math.Max(ActorSelectorRvaFor(identity.ExecutableSha256),
                  CurrentBuildPlayerLookup.PositionIndexRvaFor(identity.ExecutableSha256)) + 4)
             throw new InvalidDataException("Actor pose requires exact current-build process and owner.");
         CurrentBuildPlayerLookup.Pointer(playerEntity, 128);
+        var build1182 = CurrentBuildPlayerLookup.Is1182(identity.ExecutableSha256);
         var actor = CurrentBuildPlayerLookup.Pointer(actorComponent,
             includeTranslationSources ? 0x77C : 0x418);
         var position = CurrentBuildPlayerLookup.Pointer(positionComponent,
-            includeTranslationSources ? 0x94 : 1);
+            includeTranslationSources ? 0x94 : build1182 ? 0x18 : 1);
         if (actor == position)
             throw new InvalidDataException("Actor and position components unexpectedly alias.");
+
+        void VerifyComponent(ulong component, ulong typeRva)
+        {
+            var header = CurrentBuildPlayerLookup.Exact(session, component, 0x18);
+            if (BinaryPrimitives.ReadUInt64LittleEndian(header) != checked(identity.ModuleBaseAddress + typeRva)
+                || BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(0x10)) != playerEntity)
+                throw new InvalidDataException("Actor pose component type or owner changed.");
+        }
+        void Verify1182Components()
+        {
+            if (!build1182) return;
+            VerifyComponent(actor, 0x26B5DC8);
+            VerifyComponent(position, 0x26B68B0);
+        }
+        Verify1182Components();
 
         var flagsAddress = checked(actor + 0x1C0);
         var actorAddress = checked(actor + 0x398);
@@ -119,7 +142,10 @@ internal static class CurrentBuildActorPoseCandidateReader
         byte[]? renderRaw = null;
         ulong renderAddress = 0;
         var renderStatus = "alternate-reference-branch-not-followed";
-        if ((flags & 1) == 0)
+        // The self actor and position checks do not establish a renderer layout.
+        if (build1182 && (flags & 1) == 0)
+            renderStatus = "normal-render-path-unqualified";
+        else if ((flags & 1) == 0)
         {
             pointerRaw = CurrentBuildPlayerLookup.Exact(session, pointerAddress, 8);
             var pointer = BinaryPrimitives.ReadUInt64LittleEndian(pointerRaw);
@@ -160,6 +186,7 @@ internal static class CurrentBuildActorPoseCandidateReader
             CurrentBuildPlayerLookup.RequireSame(CurrentBuildPlayerLookup.Exact(session, firstOffsetAddress, 12), firstOffsetRaw);
             CurrentBuildPlayerLookup.RequireSame(CurrentBuildPlayerLookup.Exact(session, secondOffsetAddress, 12), secondOffsetRaw);
         }
+        Verify1182Components();
         if (session.Identity != identity)
             throw new InvalidDataException("Actor pose process identity changed.");
         var delta = CompositionDelta(actorMatrix.RowMajorF32, modelMatrix.RowMajorF32,

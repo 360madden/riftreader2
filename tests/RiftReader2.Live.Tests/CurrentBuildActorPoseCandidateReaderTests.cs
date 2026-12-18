@@ -158,10 +158,50 @@ public sealed class CurrentBuildActorPoseCandidateReaderTests
             changed, Identity, DateTimeOffset.UtcNow, 1, PlayerEntity, Actor, Position, () => { }));
     }
 
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    public void Build1182VerifiesBothComponentsAndSkipsRenderer(uint flags)
+    {
+        var source = Source(flags, Renderer, includeRenderer: false,
+            includeTranslationSources: true, build1182: true);
+        var pose = CurrentBuildActorPoseCandidateReader.ReadResolved(source, source.Identity,
+            DateTimeOffset.UtcNow, 1, PlayerEntity, Actor, Position, () => { }, true);
+        Assert.Equal(2, source.ReadCount(Actor, 0x18));
+        Assert.Equal(2, source.ReadCount(Position, 0x18));
+        Assert.Equal(0, source.ReadCount(Actor + 0x410, 8));
+        Assert.Null(pose.RenderMatrix);
+        Assert.False(pose.ActorHeadingQualified);
+        Assert.Equal(flags == 0 ? "normal-render-path-unqualified" :
+            "alternate-reference-branch-not-followed", pose.RenderStatus);
+    }
+
+    [Theory]
+    [InlineData(Actor, 0, 1)]
+    [InlineData(Actor, 16, 2)]
+    [InlineData(Position, 16, 1)]
+    [InlineData(Position, 0, 2)]
+    public void Build1182RejectsIncorrectOrChangedTypeAndOwner(ulong address, int offset, int read)
+    {
+        var source = Source(1, 0, build1182: true);
+        source.HeaderMutation = (address, offset, read);
+        Assert.Throws<InvalidDataException>(() => CurrentBuildActorPoseCandidateReader.ReadResolved(
+            source, source.Identity, DateTimeOffset.UtcNow, 1, PlayerEntity, Actor, Position, () => { }));
+        Assert.Equal(read, source.ReadCount(address, 0x18));
+    }
+
+    [Fact]
+    public void UnsupportedBuildRejectedBeforeLookup()
+    {
+        var source = new FakeSession(Identity with { ExecutableSha256 = new string('F', 64) }, []);
+        Assert.Throws<InvalidDataException>(() => CurrentBuildActorPoseCandidateReader.Read(source));
+        Assert.Equal(0, source.Reads);
+    }
+
     private static FakeSession Source(uint flags, ulong render, bool includeRenderer = true,
         bool mutateActorOnSecondRead = false, float renderTranslationY = 22f,
         bool includeTranslationSources = false, float secondOffsetY = .5f,
-        bool mutateOffsetOnSecondRead = false)
+        bool mutateOffsetOnSecondRead = false, bool build1182 = false)
     {
         var blocks = new Dictionary<(ulong, int), byte[]>
         {
@@ -180,7 +220,18 @@ public sealed class CurrentBuildActorPoseCandidateReaderTests
             blocks[(Actor + 0x4F8, 12)] = Floats([0f, 1.5f, 0f], 12);
             blocks[(Actor + 0x770, 12)] = Floats([0f, secondOffsetY, 0f], 12);
         }
-        return new(Identity, blocks)
+        var identity = Identity;
+        if (build1182)
+        {
+            identity = Identity with { ExecutableSha256 = CurrentBuildPlayerLookup.Build1182Sha256 };
+            foreach (var (address, type) in new[] { (Actor, 0x26B5DC8UL), (Position, 0x26B68B0UL) })
+            {
+                var header = blocks[(address, 0x18)] = new byte[0x18];
+                BinaryPrimitives.WriteUInt64LittleEndian(header, identity.ModuleBaseAddress + type);
+                BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(0x10), PlayerEntity);
+            }
+        }
+        return new(identity, blocks)
         {
             MutateActorOnSecondRead = mutateActorOnSecondRead,
             MutateOffsetOnSecondRead = mutateOffsetOnSecondRead
@@ -202,6 +253,7 @@ public sealed class CurrentBuildActorPoseCandidateReaderTests
         public NativeProcessIdentity Identity { get; } = identity;
         public bool MutateActorOnSecondRead { get; init; }
         public bool MutateOffsetOnSecondRead { get; init; }
+        public (ulong Address, int Offset, int Read)? HeaderMutation { get; set; }
         public int Reads { get; private set; }
         public int ReadCount(ulong address, int size) =>
             counts.GetValueOrDefault((address, size));
@@ -214,6 +266,8 @@ public sealed class CurrentBuildActorPoseCandidateReaderTests
             if (!blocks.TryGetValue(key, out var bytes))
                 return new("unavailable", [], 299, "Unknown fixture range.");
             var copy = bytes.ToArray();
+            if (HeaderMutation is { } change && key == (change.Address, 0x18) && counts[key] == change.Read)
+                copy[change.Offset] ^= 1;
             if (MutateActorOnSecondRead && key == (Actor + 0x398, 0x30) && counts[key] == 2)
                 copy[0] ^= 1;
             if (MutateOffsetOnSecondRead && key == (Actor + 0x770, 12) && counts[key] == 2)

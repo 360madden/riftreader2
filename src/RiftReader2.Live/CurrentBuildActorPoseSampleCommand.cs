@@ -28,7 +28,7 @@ internal static class CurrentBuildActorPoseSampleCommand
     {
         var sha = options.TryGetValue("--sha256", out var requested)
             ? requested : CurrentBuildPlayerLookup.GameSha256;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(sha))
+        if (!CurrentBuildActorPoseCandidateReader.SupportsBuild(sha))
             throw new ArgumentException("Unqualified executable SHA256 for native actor pose.");
         return sha;
     }

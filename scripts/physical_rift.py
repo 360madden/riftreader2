@@ -207,6 +207,14 @@ def inspect_movement_target(target, *, native_reader=None):
         ], cwd=ROOT, capture_output=True, text=True, timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         result = json.loads(completed.stdout.splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, TypeError, AttributeError) as error:
+        raise ValueError("movement-inspection-unavailable") from error
+    # Blocked receipts may omit target. Only expose a known, no-input denial.
+    if (completed.returncode == 2 and isinstance(result, dict) and result.get("status") == "blocked"
+            and result.get("inputSent") is False and result.get("errorType") == "InvalidOperationException"
+            and result.get("reason") == "No visible top-level client window belongs to the target process."):
+        raise ValueError("movement-visible-client-required")
+    try:
         observed = result["target"]
         inputs_down = result.get("desktopInputsDown")
         matched = (completed.returncode == 0 and result["status"] == "inspected-target"
@@ -218,7 +226,7 @@ def inspect_movement_target(target, *, native_reader=None):
                    and observed["executablePath"].casefold() == target["executablePath"].casefold()
                    and int(observed["windowHandle"], 16) == target["hwnd"]
                    and isinstance(inputs_down, list) and all(isinstance(key, str) for key in inputs_down))
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError, TypeError, AttributeError) as error:
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
         raise ValueError("movement-inspection-unavailable") from error
     if not matched:
         raise ValueError("movement-inspection-identity-mismatch")
@@ -1799,7 +1807,7 @@ def read_native(selection, kind, output=None, *, samples=None, interval_ms=None,
         if include_target:
             return dict(selection, status="blocked", reason="postpatch-native-target-unqualified")
         if kind not in ("position", "player-context", "vitals", "stats", "power", "zone-context",
-                        "experience-seed", "experience-values", "orientation", "facing"):
+                        "experience-seed", "experience-values", "orientation", "facing", "actor-pose"):
             return dict(selection, status="blocked", reason="postpatch-native-read-unqualified")
         command.extend(("--sha256", build_1182))
     elif kind == "power":
