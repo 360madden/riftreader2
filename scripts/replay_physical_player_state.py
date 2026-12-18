@@ -66,7 +66,6 @@ def verify_receipt(receipt, receipt_sha, directory):
             and type(owner.get("processId")) is int and owner["processId"] > 0
             and str(owner.get("processStartUtcTicks", "")).isdecimal()
             and build_sha in state.SUPPORTED_BUILDS
-            and not (build_sha == state.context.BUILD_1182 and (has_zone or has_experience))
             and isinstance(receipt.get("sources"), dict)
             and set(receipt["sources"]) == set(kinds)
             and isinstance(receipt.get("selfKeyCandidate"), str)

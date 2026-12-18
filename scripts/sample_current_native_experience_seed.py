@@ -9,7 +9,8 @@ from scripts.inventory_passive_rift_sources import ps_literal
 from scripts.sample_current_native_xyz import digest
 GAME_SHA = '1935A05C9DB6D468E34E0055014A4A99C1B5AFCEB1695884E24600F5C20A4BE8'
 UPDATED_GAME_SHA = 'DF954B798331E18359BE62A31CC74B49FC3F50B87385EBB080A5448256322C01'
-SEED_BUILDS = frozenset((GAME_SHA, UPDATED_GAME_SHA))
+BUILD_1182 = 'DE789D4CBFF7CAD24F2DC8E065454E25401ACAA5774A6DD3E68EB69F50378A79'
+SEED_BUILDS = frozenset((GAME_SHA, UPDATED_GAME_SHA, BUILD_1182))
 READER_SHA = '723C499D90FA10B02AC22E85441DE132E525650178DA4CF841C73C9B6781448E'
 READER = ROOT / 'artifacts/native-experience-seed-20261107/publish/RiftReader2.Live.exe'
 EVIDENCE = ROOT / 'artifacts/native-experience-seed-20261107/runs'
@@ -24,7 +25,7 @@ def validate_report(report, *, pid, ticks, expected_sha=GAME_SHA):
     if not isinstance(o,dict) or o.get('qualification')!=QUALIFICATION: invalid()
     identity=o.get('identity')
     if not isinstance(identity,dict) or not integer(pid,1,2**31-1) or not integer(ticks,1,2**63-1) or type(identity.get('processId')) is not int or identity['processId']!=pid or type(identity.get('processStartUtcTicks')) is not int or identity['processStartUtcTicks']!=ticks or expected_sha not in SEED_BUILDS or identity.get('executableSha256')!=expected_sha: invalid()
-    updated = expected_sha == UPDATED_GAME_SHA
+    updated = expected_sha in (UPDATED_GAME_SHA, BUILD_1182)
     if updated:
         module_size = identity.get('moduleSize')
         module_base = identity.get('moduleBaseAddress')

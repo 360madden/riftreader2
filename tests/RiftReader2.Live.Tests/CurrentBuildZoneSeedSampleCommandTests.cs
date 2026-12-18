@@ -50,6 +50,24 @@ public sealed class CurrentBuildZoneSeedSampleCommandTests
     static CurrentBuildPlayerContextObservation Context(Fake s) => new(s.Identity, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, 44, E, H, O, H, 0, "x", null, null, 0, "x", 0, "x", false);
     static Fake Fixture() { var s = new Fake(); s.Put(H + 0x40, Q(O)); s.Put(H + 0x10, Q(E)); s.Put(O, Q(M + 0x2927448)); s.Put(M + 0x2927488, Q(M + 0x19D21E0)); s.Put(M + 0x34731B0, Q(M + 0x2929BD0)); s.Put(M + 0x2929BD8, Q(M + 0x19F4D60)); s.Put(M + 0x33623E0, Q(S)); s.Put(S + 0x3F8, Q(E)); s.Put(S + 0x360, Q(44)); s.Put(O + 0x150, BitConverter.GetBytes(1234U)); s.Put(M + 0x336EBF8, Q(P)); s.Put(P + 0x40, BitConverter.GetBytes((ushort)55)); s.Put(M + 0x3372C18, Q(W)); s.Put(W, Q(R)); s.Put(R + 0x274, new byte[4]); var ti = new byte[32]; Q(T).CopyTo(ti, 0); Q(123).CopyTo(ti, 16); Q(77).CopyTo(ti, 24); s.Put(T + 0x30, ti); s.Put(T + 0x1480, Q(0)); var h = new byte[32]; Q(B).CopyTo(h, 0); Q(24).CopyTo(h, 8); Q(1).CopyTo(h, 16); Q(1).CopyTo(h, 24); s.Put(R + 0x220, h); var n = new byte[24]; BinaryPrimitives.WriteUInt16LittleEndian(n.AsSpan(8), 55); BinaryPrimitives.WriteUInt32LittleEndian(n.AsSpan(12), 1234); Q(Holder).CopyTo(n, 16); s.Put(B, n); s.Put(Holder + 0x18, Q(Obj)); s.Put(Obj, Q(M + 0x1000)); s.Put(M + 0x1040, Q(M + 0x2000)); s.Put(Obj + 0x1F0, Q(0)); return s; }
     [Fact]
+    public void Build1182VerifiesBothTypesBeforePublishingZone()
+    {
+        var s = UpdatedTypedChild(42);
+        s.Identity = s.Identity with { ExecutableSha256 = CurrentBuildPlayerLookup.Build1182Sha256 };
+        s.Put(O, Q(M + 0x2922FB8)); s.Put(M + 0x2922FF8, Q(M + 0x19C9170));
+        s.Put(M + 0x335FA60, Q(S)); s.Put(M + 0x336C278, Q(P)); s.Put(M + 0x3370298, Q(W));
+        s.Put(Obj, Q(M + 0x2B224A8)); s.Put(M + 0x2B224E8, Q(M + 0x1E705A0));
+        s.Put(M + 0x350BA10, Q(M + 0x2B30030)); s.Put(M + 0x2B30038, Q(M + 0x1E9C180));
+        s.Put(Child, Q(M + 0x27F94F0)); s.Put(M + 0x27F9530, Q(M + 0x170E900));
+        s.Put(M + 0x3414030, Q(M + 0x2803370)); s.Put(M + 0x2803378, Q(M + 0x17324A0));
+        Assert.Equal("z000004D2E50C2DF1", Read(s).ZoneIdCandidate);
+        s.Put(M + 0x3414030, Q(M + 0x2810E50));
+        Assert.Null(Read(s).ZoneIdCandidate);
+        s.Put(M + 0x350BA10, Q(M + 0x2B3FD98));
+        Assert.Null(Read(s).ZoneIdCandidate);
+    }
+
+    [Fact]
     public void UpdatedBuildTypedOuterWithNullChildYieldsCandidate()
     {
         var s = UpdatedFixture(); var r = Read(s);

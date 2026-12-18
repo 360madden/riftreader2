@@ -20,9 +20,10 @@ internal static class CurrentBuildExperienceValuesCandidateReader
         Func<IReadOnlyNativeMemorySession, ExperienceSeedObservation> seedReader, Func<IReadOnlyList<NativeThreadEpoch>> threads)
     {
         var start = DateTimeOffset.UtcNow; var id = session.Identity; var seed = seedReader(session);
+        var build1182 = CurrentBuildPlayerLookup.Is1182(id.ExecutableSha256);
         var updated = CurrentBuildPlayerLookup.IsUpdatedBuild(id.ExecutableSha256);
         if (seed.Identity != id || id.ProcessId <= 0 || id.ProcessStartUtcTicks <= 0 || id.ModuleSize < 0x3590000 ||
-            !CurrentBuildPlayerLookup.IsCoreBuild(id.ExecutableSha256))
+            !CurrentBuildPlayerLookup.SupportsPlayerLookup(id.ExecutableSha256))
             throw new InvalidDataException("Invalid experience identity.");
         var anchors = new Dictionary<(ulong, int), byte[]>(); var budget = 0;
         byte[] ReadBytes(ulong a, int n, bool remember = true)
@@ -42,20 +43,24 @@ internal static class CurrentBuildExperienceValuesCandidateReader
         IReadOnlyList<NativeThreadEpoch>? epochs = null;
         string restedStatus = "unavailable"; byte? restedFlag = null; uint? restedBits = null; long? rested = null;
         if (seed.Branch == "indexed-raw-candidate" && seed.Selected is not null &&
-            !(updated
+            !(build1182
+                ? Type(Ptr(seed.Owner, 0x168), 0x2A42F20, 0x1C41EC0, 0x34C6E70, 0x2A4D4B8, 0x1C83150)
+                : updated
                 ? Type(Ptr(seed.Owner, 0x168), 0x2A31740, 0x1C503E0, 0x34DABC0, 0x2A5A880, 0x1C89BE0)
                 : Type(Ptr(seed.Owner, 0x168), 0x2A46738, 0x1C48CC0, 0x34C9670, 0x2A4B760, 0x1C84130)))
             status = "owner-type-unavailable";
         else if (seed.Branch == "indexed-raw-candidate" && seed.Selected is not null)
         {
             var selected = seed.Selected; var r = Ptr(selected.Address, 0x28);
-            if (!(updated
+            if (!(build1182
+                ? Type(r, 0x2BD9630, 0x201A780, 0x35445A0, 0x2BE2110, 0x2043900)
+                : updated
                 ? Type(r, 0x2BDF520, 0x201A040, 0x355B0C0, 0x2BF12B8, 0x204C3D0)
                 : Type(r, 0x2BD4388, 0x201A050, 0x3548720, 0x2BE0EF8, 0x20482A0))) status = "progress-type-unavailable";
             else
             {
                 var raw = BinaryPrimitives.ReadInt64LittleEndian(ReadBytes(r + 0x18, 8)); var l = I(r + 0x24); level = l;
-                var restedRoot = Q(id.ModuleBaseAddress + (updated ? 0x33F22C8UL : 0x33E0B08UL));
+                var restedRoot = Q(id.ModuleBaseAddress + (build1182 ? 0x33DE188UL : updated ? 0x33F22C8UL : 0x33E0B08UL));
                 if (restedRoot != 0)
                 {
                     restedRoot = Ptr(restedRoot, 0x88); restedFlag = ReadBytes(restedRoot + 0x87, 1)[0];
@@ -69,8 +74,8 @@ internal static class CurrentBuildExperienceValuesCandidateReader
                 if (raw != selected.RawInt64_18 || unchecked((uint)l) != selected.RawDword24) throw new InvalidDataException("Progress seed changed.");
                 // The updated cap helper and shared limit were independently decoded.
                 // Read only an already initialized provider; never call its initializer.
-                var capRoot = Q(id.ModuleBaseAddress + (updated ? 0x33F2270UL : 0x33E0AB0UL));
-                if (updated && capRoot == 0)
+                var capRoot = Q(id.ModuleBaseAddress + (build1182 ? 0x33DE130UL : updated ? 0x33F2270UL : 0x33E0AB0UL));
+                if ((updated || build1182) && capRoot == 0)
                 {
                     status = "cap-provider-uninitialized";
                 }
@@ -81,14 +86,16 @@ internal static class CurrentBuildExperienceValuesCandidateReader
                     Ptr(cb, checked((int)(ce - cb))); var count = (ce - cb) / 8;
                     var mi = unchecked((int)seed.RawDword160); var which = mi < 0 ? 0UL : (ulong)mi >= count ? count - 1 : (ulong)mi;
                     var cap = Ptr(Q(checked(cb + which * 8)), 0x38);
-                    if (!(updated
+                    if (!(build1182
+                        ? Type(cap, 0x2BA4258, 0x1FA5A80, 0x3533230, 0x2BAD898, 0x1FC9450)
+                        : updated
                         ? Type(cap, 0x2BB7430, 0x1FB15F0, 0x35497F0, 0x2BBD010, 0x1FD09D0)
                         : Type(cap, 0x2BA1608, 0x1FA64F0, 0x3538760, 0x2BADC68, 0x1FCBC00))) status = "cap-type-unavailable";
                     else
                     {
                         var capValue = I(cap + 0x34);
-                        var vb = Q(id.ModuleBaseAddress + (updated ? 0x33F2458UL : 0x33E0C98UL));
-                        var ve = Q(id.ModuleBaseAddress + (updated ? 0x33F2460UL : 0x33E0CA0UL));
+                        var vb = Q(id.ModuleBaseAddress + (build1182 ? 0x33DE318UL : updated ? 0x33F2458UL : 0x33E0C98UL));
+                        var ve = Q(id.ModuleBaseAddress + (build1182 ? 0x33DE320UL : updated ? 0x33F2460UL : 0x33E0CA0UL));
                         if (ve < vb || (ve - vb) % 8 != 0 || (ve - vb) / 8 > 65536 || (vb == 0) != (ve == 0)) throw new InvalidDataException("Invalid baseline vector.");
                         var n = (ve - vb) / 8; if (n > 0) Ptr(vb, checked((int)(n * 8)));
                         var lim = n == 0 ? capValue : Math.Min(capValue, checked((int)n - 1)); limit = lim;
@@ -100,12 +107,12 @@ internal static class CurrentBuildExperienceValuesCandidateReader
                             // Both exact builds use the independently decoded cache layout,
                             // composite key, double hash and mode-selected required-XP record.
                             // Read initialized cache data only; never call the miss/initializer path.
-                            var provider = Q(id.ModuleBaseAddress + (updated ? 0x33F2548UL : 0x33E0D88UL));
+                            var provider = Q(id.ModuleBaseAddress + (build1182 ? 0x33DE408UL : updated ? 0x33F2548UL : 0x33E0D88UL));
                             if (provider == 0) status = "provider-uninitialized";
                             else
                             {
                                 provider = Ptr(provider, 0x42); var selector = BinaryPrimitives.ReadUInt16LittleEndian(ReadBytes(provider + 0x40, 2));
-                                var wrapper = Ptr(Q(id.ModuleBaseAddress + (updated ? 0x33843D8UL : 0x3372C18UL))); var owner = Ptr(Q(wrapper), 0x278);
+                                var wrapper = Ptr(Q(id.ModuleBaseAddress + (build1182 ? 0x3370298UL : updated ? 0x33843D8UL : 0x3372C18UL))); var owner = Ptr(Q(wrapper), 0x278);
                                 var tls = BinaryPrimitives.ReadUInt32LittleEndian(ReadBytes(owner + 0x274, 4)); if (tls > 1087) throw new InvalidDataException("Invalid TLS index.");
                                 epochs = threads(); if (epochs.Count is < 1 or > 256 || epochs.Select(t => t.Id).Distinct().Count() != epochs.Count || epochs.Select(t => t.Teb).Distinct().Count() != epochs.Count) throw new InvalidDataException("Invalid thread set.");
                                 ulong? collection = null;
@@ -128,7 +135,9 @@ internal static class CurrentBuildExperienceValuesCandidateReader
                                     var next = link & ~1UL; if (next == 0) break; if (i == 128) throw new InvalidDataException("Cache chain budget exceeded."); address = next; head = false;
                                 }
                                 if (record == 0) status = "cold-cache-or-null";
-                                else if (!(updated
+                                else if (!(build1182
+                                    ? Type(Ptr(record, 0x2C), 0x2C09880, 0x208CBE0, 0x3552400, 0x2C0D4E8, 0x20AD3E0)
+                                    : updated
                                     ? Type(Ptr(record, 0x2C), 0x2C09F28, 0x2087E70, 0x3569260, 0x2C1D700, 0x20B6610)
                                     : Type(Ptr(record, 0x2C), 0x2C04110, 0x208AF40, 0x3557780, 0x2C0DC80, 0x20AFB30))) status = "needed-type-unavailable";
                                 else
@@ -166,7 +175,7 @@ internal static class CurrentBuildExperienceValuesSampleCommand
     private static string ExpectedSha(IReadOnlyDictionary<string, string> options)
     {
         var sha = options.TryGetValue("--sha256", out var requested) ? requested : CurrentBuildPlayerLookup.GameSha256;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(sha))
+        if (!CurrentBuildPlayerLookup.SupportsPlayerLookup(sha))
             throw new ArgumentException("Unqualified executable SHA256 for experience values.");
         return sha;
     }

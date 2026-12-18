@@ -9,10 +9,18 @@ namespace RiftReader2.Live;
 
 internal sealed record ZoneSeedObservation(object Identity, DateTimeOffset StartedAtUtc, DateTimeOffset CompletedAtUtc, ulong SelfKey, ulong SelfEntity, ulong Health, ulong Owner, uint RawZoneKey, string Status, ushort? Selector = null, uint? TlsIndex = null, ulong? Collection = null, ulong? RecordAddress = null, ulong? RecordVtable = null, ulong? RecordGetterRva = null, ulong? RawNameRef = null, string? ChildStatus = null, uint? ChildKey = null, string? ZoneIdCandidate = null)
 {
-    public string Qualification => Identity is RiftReader2.Domain.NativeProcessIdentity id && CurrentBuildPlayerLookup.IsUpdatedBuild(id.ExecutableSha256)
-     ? ZoneIdCandidate is not null ? "1179 zone ID candidate only; API correspondence, world instance, freshness and restart unverified" : "1179 outer type candidate only; child, zone ID, API agreement and restart unverified"
-     : "zone ID candidate only; API correspondence, name, freshness and restart unverified";
-    public bool? OuterVtableCandidate => Identity is RiftReader2.Domain.NativeProcessIdentity id && CurrentBuildPlayerLookup.IsUpdatedBuild(id.ExecutableSha256) && RecordVtable.HasValue && RecordGetterRva.HasValue ? RecordVtable.Value == id.ModuleBaseAddress + 0x2B37EA8 && RecordGetterRva.Value == 0x1E7F180 : null;
+    private bool Build1182 => Identity is RiftReader2.Domain.NativeProcessIdentity id && CurrentBuildPlayerLookup.Is1182(id.ExecutableSha256);
+    private bool TypedBuild => Build1182 || Identity is RiftReader2.Domain.NativeProcessIdentity id && CurrentBuildPlayerLookup.IsUpdatedBuild(id.ExecutableSha256);
+    private string BuildLabel => Build1182 ? "1182" : "1179";
+    public string Qualification => TypedBuild
+        ? ZoneIdCandidate is not null
+            ? $"{BuildLabel} zone ID candidate only; API correspondence, world instance, freshness and restart unverified"
+            : $"{BuildLabel} outer type candidate only; child, zone ID, API agreement and restart unverified"
+        : "zone ID candidate only; API correspondence, name, freshness and restart unverified";
+    public bool? OuterVtableCandidate => TypedBuild && Identity is RiftReader2.Domain.NativeProcessIdentity id &&
+        RecordVtable.HasValue && RecordGetterRva.HasValue
+        ? RecordVtable.Value == id.ModuleBaseAddress + (Build1182 ? 0x2B224A8UL : 0x2B37EA8UL) &&
+          RecordGetterRva.Value == (Build1182 ? 0x1E705A0UL : 0x1E7F180UL) : null;
     // Diagnostic duration only; excludes lease/session acquisition and command-level revalidation.
     // Null preserves honest absence for offline/legacy observations constructed without measurement.
     public double? AcquisitionElapsedMilliseconds { get; init; }
@@ -33,7 +41,7 @@ internal static class CurrentBuildZoneSeedSampleCommand
     internal static string ExpectedSha(IReadOnlyDictionary<string, string> options)
     {
         var sha = options.TryGetValue("--sha256", out var requested) ? requested : CurrentBuildPlayerLookup.GameSha256;
-        return CurrentBuildPlayerLookup.IsCoreBuild(sha) ? sha : throw new ArgumentException("Unsupported zone-seed build SHA256.");
+        return CurrentBuildPlayerLookup.SupportsPlayerLookup(sha) ? sha : throw new ArgumentException("Unsupported zone-seed build SHA256.");
     }
     // Explicit offline-only seam; production entry supplies the real lease.
     internal static async Task<int> RunAsync(IReadOnlyDictionary<string, string> options, TextWriter output, CancellationToken ct,
@@ -63,15 +71,16 @@ internal static class CurrentBuildZoneSeedSampleCommand
     internal static ZoneSeedObservation Read(IReadOnlyNativeMemorySession session, Func<IReadOnlyNativeMemorySession, CurrentBuildPlayerContextObservation> context, Func<IReadOnlyList<NativeThreadEpoch>> threads)
     {
         var startedTimestamp = Stopwatch.GetTimestamp(); var start = DateTimeOffset.UtcNow; var id = session.Identity; var updated = CurrentBuildPlayerLookup.IsUpdatedBuild(id.ExecutableSha256);
-        if (id.ProcessId <= 0 || id.ProcessStartUtcTicks <= 0 || id.ModuleSize < (updated ? 0x3521D98UL : 0x34731B8UL) || !CurrentBuildPlayerLookup.IsCoreBuild(id.ExecutableSha256)) throw new InvalidDataException("Unsupported build or process.");
+        var build1182 = CurrentBuildPlayerLookup.Is1182(id.ExecutableSha256);
+        if (id.ProcessId <= 0 || id.ProcessStartUtcTicks <= 0 || id.ModuleSize < (build1182 ? 0x350BA18UL : updated ? 0x3521D98UL : 0x34731B8UL) || !CurrentBuildPlayerLookup.SupportsPlayerLookup(id.ExecutableSha256)) throw new InvalidDataException("Unsupported build or process.");
         var before = context(session); if (before.Identity != id) throw new InvalidDataException("Self context identity mismatch.");
         var anchors = new Dictionary<(ulong, int), byte[]>(); int budget = 0; byte[] Take(ulong a, int n, bool save = true) { budget = checked(budget + n); if (budget > 2 * 1024 * 1024) throw new InvalidDataException("Zone budget exceeded."); var b = CurrentBuildPlayerLookup.Exact(session, a, n); if (save) { if (anchors.TryGetValue((a, n), out var old) && !old.AsSpan().SequenceEqual(b)) throw new InvalidDataException("Zone bytes changed."); anchors[(a, n)] = b.ToArray(); } return b; }
         ulong Ptr(ulong a, int n = 8) => CurrentBuildPlayerLookup.Pointer(a, n); ulong Q(ulong a) => U64(Take(a, 8));
         var health = Ptr(before.HealthComponent, 0x48); var entity = Ptr(before.Entity, 128); var selfOwner = Ptr(Q(health + 0x40), 0x154);
-        var ownerVptr = updated ? 0x2933218UL : 0x2927448UL;
-        var ownerGetter = updated ? 0x19D2020UL : 0x19D21E0UL;
-        if (Q(health + 0x10) != entity || selfOwner != before.Owner || Q(selfOwner) != id.ModuleBaseAddress + ownerVptr || Q(id.ModuleBaseAddress + ownerVptr + 0x40) != id.ModuleBaseAddress + ownerGetter || (!updated && (Q(id.ModuleBaseAddress + 0x34731B0) != id.ModuleBaseAddress + 0x2929BD0 || Q(id.ModuleBaseAddress + 0x2929BD8) != id.ModuleBaseAddress + 0x19F4D60))) throw new InvalidDataException("Self owner binding/type mismatch.");
-        var system = Ptr(Q(id.ModuleBaseAddress + (updated ? 0x3373BA0UL : 0x33623E0UL)), 0x400); if (Q(system + 0x3F8) != entity || Q(system + 0x360) != before.UnitKey) throw new InvalidDataException("Self cache mismatch.");
+        var ownerVptr = build1182 ? 0x2922FB8UL : updated ? 0x2933218UL : 0x2927448UL;
+        var ownerGetter = build1182 ? 0x19C9170UL : updated ? 0x19D2020UL : 0x19D21E0UL;
+        if (Q(health + 0x10) != entity || selfOwner != before.Owner || Q(selfOwner) != id.ModuleBaseAddress + ownerVptr || Q(id.ModuleBaseAddress + ownerVptr + 0x40) != id.ModuleBaseAddress + ownerGetter || (!updated && !build1182 && (Q(id.ModuleBaseAddress + 0x34731B0) != id.ModuleBaseAddress + 0x2929BD0 || Q(id.ModuleBaseAddress + 0x2929BD8) != id.ModuleBaseAddress + 0x19F4D60))) throw new InvalidDataException("Self owner binding/type mismatch.");
+        var system = Ptr(Q(id.ModuleBaseAddress + CurrentBuildPlayerLookup.PlayerSystemRvaFor(id.ExecutableSha256)), 0x400); if (Q(system + 0x3F8) != entity || Q(system + 0x360) != before.UnitKey) throw new InvalidDataException("Self cache mismatch.");
         var zoneKey = BinaryPrimitives.ReadUInt32LittleEndian(Take(selfOwner + 0x150, 4));
         IReadOnlyList<NativeThreadEpoch>? epochs = null;
         ZoneSeedObservation Finish(string status, ushort? selector = null, uint? index = null, ulong? collection = null, ulong? record = null, ulong? vt = null, ulong? getter = null, ulong? nameRef = null, string? childStatus = null, uint? childKey = null, string? zoneId = null)
@@ -82,8 +91,8 @@ internal static class CurrentBuildZoneSeedSampleCommand
             if (session.Identity != id) throw new InvalidDataException("Process identity changed.");
             return new(id, start, DateTimeOffset.UtcNow, before.UnitKey, entity, health, selfOwner, zoneKey, status, selector, index, collection, record, vt, getter, nameRef, childStatus, childKey, zoneId) { AcquisitionElapsedMilliseconds = Stopwatch.GetElapsedTime(startedTimestamp).TotalMilliseconds };
         }
-        var provider = Q(id.ModuleBaseAddress + (updated ? 0x33803B8UL : 0x336EBF8UL)); if (provider == 0) return Finish("null-provider"); Ptr(provider, 0x42);
-        var selector = BinaryPrimitives.ReadUInt16LittleEndian(Take(provider + 0x40, 2)); var wrapperRaw = Q(id.ModuleBaseAddress + (updated ? 0x33843D8UL : 0x3372C18UL)); if (wrapperRaw == 0) return Finish("null-registry", selector); var wrapper = Ptr(wrapperRaw); var registryRaw = Q(wrapper); if (registryRaw == 0) return Finish("null-registry", selector); var owner = Ptr(registryRaw, 0x278); var index = BinaryPrimitives.ReadUInt32LittleEndian(Take(owner + 0x274, 4)); if (index > 1087) throw new InvalidDataException("Invalid TLS index.");
+        var provider = Q(id.ModuleBaseAddress + (build1182 ? 0x336C278UL : updated ? 0x33803B8UL : 0x336EBF8UL)); if (provider == 0) return Finish("null-provider"); Ptr(provider, 0x42);
+        var selector = BinaryPrimitives.ReadUInt16LittleEndian(Take(provider + 0x40, 2)); var wrapperRaw = Q(id.ModuleBaseAddress + (build1182 ? 0x3370298UL : updated ? 0x33843D8UL : 0x3372C18UL)); if (wrapperRaw == 0) return Finish("null-registry", selector); var wrapper = Ptr(wrapperRaw); var registryRaw = Q(wrapper); if (registryRaw == 0) return Finish("null-registry", selector); var owner = Ptr(registryRaw, 0x278); var index = BinaryPrimitives.ReadUInt32LittleEndian(Take(owner + 0x274, 4)); if (index > 1087) throw new InvalidDataException("Invalid TLS index.");
         epochs = threads(); if (epochs.Count is < 1 or > 256 || epochs.Select(x => x.Id).Distinct().Count() != epochs.Count || epochs.Select(x => x.Teb).Distinct().Count() != epochs.Count) throw new InvalidDataException("Invalid thread set."); ulong? collection = null;
         foreach (var t in epochs) { Ptr(t.Teb, 0x1788); var ti = Take(t.Teb + 0x30, 32); if (t.Id <= 0 || t.Created <= 0 || U64(ti) != t.Teb || U64(ti.AsSpan(16)) != (ulong)id.ProcessId || U64(ti.AsSpan(24)) != (ulong)t.Id) throw new InvalidDataException("Invalid TEB identity."); ulong v; if (index < 64) v = Q(t.Teb + 0x1480 + index * 8UL); else { var expansion = Q(t.Teb + 0x1780); v = expansion == 0 ? 0 : Q(checked(Ptr(expansion) + (index - 64) * 8UL)); } var c = v == 0 ? checked(owner + 0x200) : Ptr(v); if (collection.HasValue && collection != c) throw new InvalidDataException("Thread collections disagree."); collection = c; }
         var ch = Take(collection!.Value + 0x20, 32); var cb = Ptr(U64(ch)); var cs = U64(ch.AsSpan(8)); var cc = U64(ch.AsSpan(16)); if (cs != 24 || cc is < 1 or > 4096) throw new InvalidDataException("Invalid cache header."); Ptr(cb, checked((int)(cc * 24)));
@@ -100,24 +109,28 @@ internal static class CurrentBuildZoneSeedSampleCommand
                 {
                     record = Ptr(obj, 0x1F8); status = "unqualified-cache-record"; vt = Q(obj);
                     if (vt >= id.ModuleBaseAddress && vt <= id.ModuleBaseAddress + id.ModuleSize - 0x48) { var target = Q(vt.Value + 0x40); if (target >= id.ModuleBaseAddress && target < id.ModuleBaseAddress + id.ModuleSize) getter = target - id.ModuleBaseAddress; }
-                    var outerVerified = updated
+                    var outerVerified = build1182
+                      ? vt == id.ModuleBaseAddress + 0x2B224A8 && getter == 0x1E705A0 &&
+                        Q(id.ModuleBaseAddress + 0x350BA10) == id.ModuleBaseAddress + 0x2B30030 &&
+                        Q(id.ModuleBaseAddress + 0x2B30038) == id.ModuleBaseAddress + 0x1E9C180
+                      : updated
                       ? vt == id.ModuleBaseAddress + 0x2B37EA8 && getter == 0x1E7F180 && Q(id.ModuleBaseAddress + 0x3521D90) == id.ModuleBaseAddress + 0x2B3FD98 && Q(id.ModuleBaseAddress + 0x2B3FDA0) == id.ModuleBaseAddress + 0x1EA56A0
                       : vt == id.ModuleBaseAddress + 0x2B254A8 && Q(id.ModuleBaseAddress + 0x2B254E8) == id.ModuleBaseAddress + 0x1E772C0 && Q(id.ModuleBaseAddress + 0x35109E0) == id.ModuleBaseAddress + 0x2B2FEE0 && Q(id.ModuleBaseAddress + 0x2B2FEE8) == id.ModuleBaseAddress + 0x1E9FD50;
                     if (outerVerified) status = "type-0073-candidate";
-                    if (updated && !outerVerified) childStatus = "unverified-type";
+                    if ((updated || build1182) && !outerVerified) childStatus = "unverified-type";
                     else
                     {
                         nameRef = Q(obj + 0x1F0);
                         if (nameRef == 0) childStatus = "null";
                         else
                         {
-                            // SHA-pinned 1179 producer 0x135A410 reads the +0x1F0 child, checks type 0x1E17, then reads its +0x18 key.
+                            // The 1182 producer also checks the child type before reading its key.
                             var child = Ptr(nameRef.Value, 0x1C);
-                            var childVt = updated ? 0x28067F8UL : 0x27F24F8UL;
-                            var childGetter = updated ? 0x1711C10UL : 0x170C5D0UL;
-                            var descriptor = updated ? 0x3428D50UL : 0x3417970UL;
-                            var descriptorVt = updated ? 0x2810E50UL : 0x2802E40UL;
-                            var descriptorMethod = updated ? 0x17360A0UL : 0x17361E0UL;
+                            var childVt = build1182 ? 0x27F94F0UL : updated ? 0x28067F8UL : 0x27F24F8UL;
+                            var childGetter = build1182 ? 0x170E900UL : updated ? 0x1711C10UL : 0x170C5D0UL;
+                            var descriptor = build1182 ? 0x3414030UL : updated ? 0x3428D50UL : 0x3417970UL;
+                            var descriptorVt = build1182 ? 0x2803370UL : updated ? 0x2810E50UL : 0x2802E40UL;
+                            var descriptorMethod = build1182 ? 0x17324A0UL : updated ? 0x17360A0UL : 0x17361E0UL;
                             if (Q(child) == id.ModuleBaseAddress + childVt && Q(id.ModuleBaseAddress + childVt + 0x40) == id.ModuleBaseAddress + childGetter &&
                                Q(id.ModuleBaseAddress + descriptor) == id.ModuleBaseAddress + descriptorVt && Q(id.ModuleBaseAddress + descriptorVt + 8) == id.ModuleBaseAddress + descriptorMethod)
                             {

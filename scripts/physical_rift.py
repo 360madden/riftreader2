@@ -800,16 +800,18 @@ def _native_values(kind, report, *, expect_position=False, expect_translation_so
                 or re.fullmatch(r"[0-9A-Fa-f]{64}", identity["executableSha256"]) is None):
             raise ValueError("invalid-native-zone-context-identity")
         zone_sha = identity["executableSha256"].casefold()
-        postpatch_zone = zone_sha == "df954b798331e18359be62a31cc74b49fc3f50b87385ebb080a5448256322c01"
+        build1182 = zone_sha == summarize_native_vitals_burst.BUILD_1182.lower()
+        postpatch_zone = build1182 or zone_sha == summarize_native_vitals_burst.UPDATED_GAME_SHA.lower()
         if not postpatch_zone and zone_sha != "1935a05c9db6d468e34e0055014a4a99c1b5afceb1695884e24600f5c20a4be8":
             raise ValueError("unsupported-native-zone-context-sha")
         if postpatch_zone:
-            qualification = ("1179 zone ID candidate only; API correspondence, world instance, freshness and restart unverified"
+            label = "1182" if build1182 else "1179"
+            qualification = (f"{label} zone ID candidate only; API correspondence, world instance, freshness and restart unverified"
                              if row.get("zoneIdCandidate") is not None else
-                             "1179 outer type candidate only; child, zone ID, API agreement and restart unverified")
+                             f"{label} outer type candidate only; child, zone ID, API agreement and restart unverified")
             # Older 1179 readers emitted only raw cache candidates, never a typed outer.
             raw_only = "1179 raw zone/cache candidates only; outer descriptor, child, zone ID and API agreement unverified"
-            if (row.get("qualification") == raw_only and row.get("status") != "type-0073-candidate"
+            if (not build1182 and row.get("qualification") == raw_only and row.get("status") != "type-0073-candidate"
                     and row.get("zoneIdCandidate") is None):
                 qualification = raw_only
         if row.get("qualification") != qualification:
@@ -851,12 +853,12 @@ def _native_values(kind, report, *, expect_position=False, expect_translation_so
 
                 base, size = identity.get("moduleBaseAddress"), identity.get("moduleSize")
                 vtable, getter = row.get("recordVtable"), row.get("recordGetterRva")
-                if (type(size) is not int or not 0x3521D98 <= size < 2**32
+                if (type(size) is not int or not (0x350BA18 if build1182 else 0x3521D98) <= size < 2**32
                         or not user_span(base, size) or base % 0x1000
                         or not user_span(row.get("recordAddress"), 0x1F8)
-                        or type(vtable) is not int or vtable != base + 0x2B37EA8
-                        or type(getter) is not int or getter != 0x1E7F180):
-                    raise ValueError("invalid-native-zone-1179-outer-geometry")
+                        or type(vtable) is not int or vtable != base + (0x2B224A8 if build1182 else 0x2B37EA8)
+                        or type(getter) is not int or getter != (0x1E705A0 if build1182 else 0x1E7F180)):
+                    raise ValueError(f"invalid-native-zone-{label}-outer-geometry")
                 if supports_id:
                     child_ref = row.get("rawNameRef")
                     if ((child_status == "null" and (type(child_ref) is not int or child_ref != 0))
@@ -1787,7 +1789,7 @@ def read_native(selection, kind, output=None, *, samples=None, interval_ms=None,
     build_1182 = summarize_native_vitals_burst.BUILD_1182
     if str(target.get("executableSha256", "")).upper() == build_1182:
         # The player lookup was recovered separately from the control and targeting paths.
-        if kind not in ("position", "player-context", "vitals", "stats", "power"):
+        if kind not in ("position", "player-context", "vitals", "stats", "power", "zone-context", "experience-seed", "experience-values"):
             return dict(selection, status="blocked", reason="postpatch-native-read-unqualified")
         command.extend(("--sha256", build_1182))
     elif kind == "power":

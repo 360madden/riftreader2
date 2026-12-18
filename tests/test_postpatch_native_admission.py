@@ -59,7 +59,7 @@ class PostpatchNativeAdmissionTests(unittest.TestCase):
                     selection(sha.lower()), kind, self.folder / (kind + ".json"),
                     unit_keys=["1"] if kind in ("unit-names", "unit-levels") else None,
                 )
-                if kind in ("position", "player-context", "vitals", "stats", "power"):
+                if kind in ("position", "player-context", "vitals", "stats", "power", "zone-context", "experience-seed", "experience-values"):
                     args = run.call_args.args[0]
                     self.assertEqual(args[args.index("--sha256") + 1], sha)
                 else:

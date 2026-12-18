@@ -112,9 +112,27 @@ public sealed class CurrentBuildExperienceValuesTests
 
     static ExperienceValuesObservation RunUpdated(Fake f) => Run(f);
 
-    static Fake UpdatedFixture()
+    [Fact]
+    public void Build1182UsesItsOwnProvidersAndRejectsHistoricalTypes()
     {
-        var f = new Fake(updated: true);
+        var f = UpdatedFixture(build1182: true);
+        var result = Run(f);
+        Assert.Equal("raw-values-candidate", result.ValueStatus);
+        Assert.Equal(107422L, result.AccumulatedCandidate);
+        Assert.Equal(300000, result.Needed);
+        f.Q(DATA, M + 0x2C09F28);
+        Assert.Equal("needed-type-unavailable", Run(f).ValueStatus);
+        f.Q(C, M + 0x2BB7430);
+        Assert.Equal("cap-type-unavailable", Run(f).ValueStatus);
+        f.Q(R, M + 0x2BDF520);
+        Assert.Equal("progress-type-unavailable", Run(f).ValueStatus);
+        f.Q(O, M + 0x2A31740);
+        Assert.Equal("owner-type-unavailable", Run(f).ValueStatus);
+    }
+
+    static Fake UpdatedFixture(bool build1182 = false)
+    {
+        var f = new Fake(updated: !build1182, build1182: build1182);
         f.Type(O, 0x2A31740, 0x1C503E0, 0x34DABC0, 0x2A5A880, 0x1C89BE0);
         f.Type(R, 0x2BDF520, 0x201A040, 0x355B0C0, 0x2BF12B8, 0x204C3D0);
         f.Q(R + 0x18, 3507422); f.D(R + 0x24, 43);
@@ -142,17 +160,30 @@ public sealed class CurrentBuildExperienceValuesTests
         f.Put(bucket, node); f.Q(HOLDER + 0x18, DATA);
         f.Type(DATA, 0x2C09F28, 0x2087E70, 0x3569260, 0x2C1D700, 0x20B6610);
         f.D(M + 0x2FA6CF4, 2); f.D(DATA + 0x20, 300000);
+        if (build1182)
+        {
+            f.Type(O, 0x2A42F20, 0x1C41EC0, 0x34C6E70, 0x2A4D4B8, 0x1C83150);
+            f.Type(R, 0x2BD9630, 0x201A780, 0x35445A0, 0x2BE2110, 0x2043900);
+            f.Type(C, 0x2BA4258, 0x1FA5A80, 0x3533230, 0x2BAD898, 0x1FC9450);
+            f.Type(DATA, 0x2C09880, 0x208CBE0, 0x3552400, 0x2C0D4E8, 0x20AD3E0);
+            f.Q(M + 0x33DE188, 0); f.Q(M + 0x33DE130, G);
+            f.Q(M + 0x33DE318, BV); f.Q(M + 0x33DE320, BV + 52 * 8);
+            f.Q(M + 0x33DE408, P); f.Q(M + 0x3370298, W); f.D(M + 0x2F95CF4, 2);
+            // Poison the older provider so a fallback cannot pass this fixture.
+            f.Q(M + 0x33F2548, 0);
+        }
         return f;
     }
 
     static ExperienceValuesObservation Run(Fake f) => CurrentBuildExperienceValuesCandidateReader.Read(f, _ => Seed(f), () => [new(7, 8, TEB)]);
     static ExperienceSeedObservation Seed(Fake f)
     {
+        var build1182 = CurrentBuildPlayerLookup.Is1182(f.Identity.ExecutableSha256);
         var updated = CurrentBuildPlayerLookup.IsUpdatedBuild(f.Identity.ExecutableSha256);
         return new(f.Identity, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, 1, 0x21000000, 0x21010000, O,
-            updated ? 0x2A31740UL : 0x2A46738UL, updated ? 0x1C503E0UL : 0x1C48CC0UL,
+            build1182 ? 0x2A42F20UL : updated ? 0x2A31740UL : 0x2A46738UL, build1182 ? 0x1C41EC0UL : updated ? 0x1C503E0UL : 0x1C48CC0UL,
             0, 0, 0, 0x21020000, 0x21020008, [R], "indexed-raw-candidate",
-            new(R, updated ? 0x2BDF520UL : 0x2BD4388UL, updated ? 0x201A040UL : 0x201A050UL,
+            new(R, build1182 ? 0x2BD9630UL : updated ? 0x2BDF520UL : 0x2BD4388UL, build1182 ? 0x201A780UL : updated ? 0x201A040UL : 0x201A050UL,
                 3507422, 43, 0, 0), null, null);
     }
     static Fake Fixture()
@@ -166,10 +197,11 @@ public sealed class CurrentBuildExperienceValuesTests
         var node = new byte[24]; BinaryPrimitives.WriteUInt16LittleEndian(node.AsSpan(8), 83); BinaryPrimitives.WriteUInt32LittleEndian(node.AsSpan(12), 43); BinaryPrimitives.WriteUInt64LittleEndian(node.AsSpan(16), HOLDER); f.Put(TABLE, node); f.Q(HOLDER + 0x18, DATA);
         f.Type(DATA, 0x2C04110, 0x208AF40, 0x3557780, 0x2C0DC80, 0x20AFB30); f.D(M + 0x2F95CF4, 2); f.D(DATA + 0x20, 200); return f;
     }
-    sealed class Fake(bool updated = false) : IReadOnlyNativeMemorySession
+    sealed class Fake(bool updated = false, bool build1182 = false) : IReadOnlyNativeMemorySession
     {
         readonly Dictionary<(ulong, int), byte[]> data = []; readonly Dictionary<(ulong, int), int> reads = []; public (ulong, int)? Changed { get; set; }
         public NativeProcessIdentity Identity { get; } = new(1, 2, "rift.exe",
+            build1182 ? CurrentBuildPlayerLookup.Build1182Sha256 :
             updated ? CurrentBuildPlayerLookup.UpdatedGameSha256 : CurrentBuildPlayerLookup.GameSha256,
             M, 64 * 1024 * 1024);
         public void Put(ulong a, byte[] b) => data[(a, b.Length)] = b; public void Q(ulong a, ulong v) { var b = new byte[8]; BinaryPrimitives.WriteUInt64LittleEndian(b, v); Put(a, b); }

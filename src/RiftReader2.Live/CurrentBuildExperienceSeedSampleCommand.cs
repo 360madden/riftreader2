@@ -33,11 +33,12 @@ internal static class CurrentBuildExperienceSeedCandidateReader
     internal static ExperienceSeedObservation ReadResolved(IReadOnlyNativeMemorySession session, NativeProcessIdentity id,
         DateTimeOffset start, ulong key, ulong entity, ulong health, ulong component, Action verifyOwner)
     {
-        var updated = CurrentBuildPlayerLookup.IsUpdatedBuild(id.ExecutableSha256);
-        var systemRva = updated ? 0x3373BA0UL : 0x33623E0UL;
+        var updated = CurrentBuildPlayerLookup.IsUpdatedBuild(id.ExecutableSha256) ||
+            CurrentBuildPlayerLookup.Is1182(id.ExecutableSha256);
+        var systemRva = CurrentBuildPlayerLookup.PlayerSystemRvaFor(id.ExecutableSha256);
         if (session.Identity != id || id.ProcessId <= 0 || id.ProcessStartUtcTicks <= 0 ||
             key == 0 || id.ModuleSize < systemRva + 8 ||
-            !CurrentBuildPlayerLookup.IsCoreBuild(id.ExecutableSha256))
+            !CurrentBuildPlayerLookup.SupportsPlayerLookup(id.ExecutableSha256))
             throw new InvalidDataException("Invalid experience seed identity.");
         ArgumentNullException.ThrowIfNull(verifyOwner);
         var anchors = new Dictionary<(ulong, int), byte[]>(); int budget = 0;
@@ -110,7 +111,7 @@ internal static class CurrentBuildExperienceSeedSampleCommand
     private static string ExpectedSha(IReadOnlyDictionary<string, string> options)
     {
         var sha = options.TryGetValue("--sha256", out var requested) ? requested : CurrentBuildPlayerLookup.GameSha256;
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(sha))
+        if (!CurrentBuildPlayerLookup.SupportsPlayerLookup(sha))
             throw new ArgumentException("Unqualified executable SHA256 for raw experience seed.");
         return sha;
     }

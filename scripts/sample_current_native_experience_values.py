@@ -8,7 +8,7 @@ from scripts.lab_codex import LabCodex
 from scripts.inventory_passive_rift_sources import ps_literal
 from scripts.sample_current_native_xyz import digest
 from scripts.sample_current_native_experience_seed import (
-    validate_report as validate_seed, UPDATED_GAME_SHA, SEED_BUILDS,
+    validate_report as validate_seed, BUILD_1182, UPDATED_GAME_SHA, SEED_BUILDS,
 )
 GAME_SHA = '1935A05C9DB6D468E34E0055014A4A99C1B5AFCEB1695884E24600F5C20A4BE8'
 READER_SHA = 'A96508FE963E4DFDE6EABD50889FD0432A72C0309AEC562E35CBF87B584F49D9'
@@ -35,7 +35,7 @@ def validate_report(report, *, pid, ticks, expected_sha=GAME_SHA):
     except (KeyError,TypeError,AttributeError,ValueError): invalid()
     if seed_start<start or seed_end>end: invalid()
     status=o.get('valueStatus'); level=o.get('level'); limit=o.get('limit'); mode=o.get('mode'); baseline=o.get('baseline'); needed=o.get('needed'); accumulated=o.get('accumulatedCandidate')
-    updated = expected_sha == UPDATED_GAME_SHA
+    updated = expected_sha in (UPDATED_GAME_SHA, BUILD_1182)
     # Retain historical partial receipts alongside the guarded full cache recipe.
     # The status, exact type references and checked arithmetic still constrain values.
     if not updated and status in ('cap-provider-uninitialized','needed-recipe-unqualified'): invalid()
@@ -50,11 +50,15 @@ def validate_report(report, *, pid, ticks, expected_sha=GAME_SHA):
     elif status in ('cap-type-unavailable','cap-provider-uninitialized','native-minus-one-level-cap','baseline-unavailable','needed-recipe-unqualified','provider-uninitialized','cold-cache-or-null','needed-type-unavailable','native-minus-one-needed','arithmetic-overflow','raw-values-candidate'):
         if seed['branch']!='indexed-raw-candidate' or level is None or (level & 0xffffffff)!=seed['selected']['rawDword24']: invalid()
         if updated:
-            # The current-build value reader must have passed both exact type guards.
-            if ((seed.get('ownerVtableRva'), seed.get('ownerGetterRva'))
-                    != (0x2A31740, 0x1C503E0)
-                    or (seed['selected'].get('vtableRva'), seed['selected'].get('getterRva'))
-                    != (0x2BDF520, 0x201A040)):
+            # Match both type pairs to the exact binary used for this capture.
+            # A plausible level and correct arithmetic cannot establish ownership.
+            owner, progress = (
+                ((0x2A42F20, 0x1C41EC0), (0x2BD9630, 0x201A780))
+                if expected_sha == BUILD_1182 else
+                ((0x2A31740, 0x1C503E0), (0x2BDF520, 0x201A040))
+            )
+            if ((seed.get('ownerVtableRva'), seed.get('ownerGetterRva')) != owner
+                    or (seed['selected'].get('vtableRva'), seed['selected'].get('getterRva')) != progress):
                 invalid()
         if status in ('cap-type-unavailable','cap-provider-uninitialized'):
             if any(x is not None for x in (limit,mode,baseline,needed,accumulated)): invalid()

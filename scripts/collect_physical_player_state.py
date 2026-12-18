@@ -114,10 +114,6 @@ def collect(pid, output_dir, *, samples=3, interval_ms=200, include_stats=False,
     build_sha = str(owner["executableSha256"]).upper()
     require(not include_power or build_sha in physical_rift.POWER_RECIPES,
             "power-build-unsupported")
-    # Avoid leaving partial evidence for options with no build-specific reader.
-    if build_sha == context.BUILD_1182:
-        require(not include_zone, "zone-build-unsupported")
-        require(not include_experience, "experience-build-unsupported")
     output_dir = Path(output_dir)
     if not output_dir.is_absolute():
         output_dir = ROOT / output_dir

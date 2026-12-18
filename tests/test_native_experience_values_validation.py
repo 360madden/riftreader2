@@ -37,6 +37,27 @@ class ExperienceValidationTests(unittest.TestCase):
     def validate(self, report):
         return values.validate_report(report, pid=123, ticks=456)
 
+    def test_1182_requires_matching_owner_and_selected_record(self):
+        report = fixture()
+        obs = report["observation"]
+        source = obs["seed"]
+        for item in (obs, source):
+            item["identity"].update(executableSha256=seed.BUILD_1182,
+                                    moduleBaseAddress=0x140000000, moduleSize=0x4000000)
+        source.update(ownerVtableRva=0x2A42F20, ownerGetterRva=0x1C41EC0)
+        source["selected"].update(vtableRva=0x2BD9630, getterRva=0x201A780)
+        self.assertEqual(values.project_values(report)["accumulatedCandidate"], 300)
+        for target, field, old in ((source, "ownerVtableRva", 0x2A31740),
+                                   (source, "ownerGetterRva", 0x1C503E0),
+                                   (source["selected"], "vtableRva", 0x2BDF520),
+                                   (source["selected"], "getterRva", 0x201A040)):
+            with self.subTest(field=field):
+                original = target[field]
+                target[field] = old
+                with self.assertRaises(ValueError):
+                    values.project_values(report)
+                target[field] = original
+
     def test_valid_normal_domain_and_zero_rested(self):
         self.assertEqual(self.validate(fixture())["accumulatedCandidate"], 300)
 
