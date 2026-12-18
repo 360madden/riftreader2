@@ -180,12 +180,14 @@ class LocalPlanTests(unittest.TestCase):
                 self.plan(**override)
         self.assertEqual(0, self.calls)
 
-    def bound_pose(self, *, after=None, change_owner=False):
+    def bound_pose(self, *, after=None, change_owner=False, bounds=None):
         owner = {"machine": "TEST-STATION", "gameBuildSha256": "A"*64, "unitKey": "123"}
         transform = {"kind": "identity", "qualification": "landmark-reprojection-candidate",
-                     "owner": owner, "boundsXYZ": [-1, -1, -1, 10, 10, 10]}
-        self.patch.write_text(json.dumps({"patchId": "a"*64, "coordinates": {
-            "transformToRr2Native": transform}}), encoding="utf-8")
+                     "owner": owner, "boundsXYZ": bounds if bounds is not None else [-1, -1, -1, 10, 10, 10]}
+        coordinates = sample()["coordinates"]
+        coordinates["transformToRr2Native"] = transform
+        self.patch.write_text(json.dumps({"patchId": "a"*64, "coordinates": coordinates}), encoding="utf-8")
+        self.change = lambda _, value: value.update(coordinates=deepcopy(coordinates))
         identity = {**owner, "processId": 42, "processStartUtcTicks": 100}
         before = {"nativeXYZ": self.start, "runtimeIdentity": identity,
                   "sampledAtUtc": "2026-11-27T00:00:00Z"}
@@ -240,6 +242,45 @@ class LocalPlanTests(unittest.TestCase):
         result = self.plan(start=None, from_current=True, session="test")
         self.assertIsNone(result["selected"])
         self.assertIn("owner-or-stop-epoch-changed", result["observationBlocker"])
+
+    def test_current_non_watch_scope_skips_outside_goal_and_accepts_boundary(self):
+        self.bound_pose(bounds=[0, 0, 2, 2, 2, 5])
+        result = self.plan(start=None, from_current=True, session="test")
+        self.assertEqual(1, self.calls)
+        self.assertEqual(0, result["selected"]["index"])
+        self.assertEqual("goal-outside-qualified-map-scope", result["alternatives"][1]["reason"])
+        self.assertFalse((self.output/"goal-01").exists())
+
+    def test_current_non_watch_scope_rejects_detour_and_snapped_goal_outside_box(self):
+        self.bound_pose(bounds=[0, 0, 2, 3, 2, 4])
+        pinned = self.change
+        def change(index, value):
+            pinned(index, value)
+            if index == 1:
+                value["query"]["snappedGoalXYZ"] = value["plannerResult"]["snappedGoalXYZ"] = [3.01, 1, 2]
+        self.change = change
+        result = self.plan(start=None, from_current=True, session="test")
+        self.assertIsNone(result["selected"])
+        self.assertEqual(["path-outside-qualified-map-scope"] * 2,
+                         [row["reason"] for row in result["alternatives"]])
+
+    def test_current_non_watch_scope_requires_same_frame_in_response(self):
+        self.bound_pose()
+        self.change = None
+        result = self.plan(start=None, from_current=True, session="test")
+        self.assertIsNone(result["selected"])
+        self.assertEqual(["local-query-source-mismatch"] * 2,
+                         [row["reason"] for row in result["alternatives"]])
+
+    def test_explicit_unknown_frame_is_still_source_only(self):
+        coordinates = sample()["coordinates"]
+        coordinates["transformToRr2Native"] = {"kind": "unknown", "qualification": "unqualified"}
+        self.patch.write_text(json.dumps({"patchId": "a"*64, "coordinates": coordinates}), encoding="utf-8")
+        self.change = lambda _, value: value.update(coordinates=deepcopy(coordinates))
+        result = self.plan()
+        self.assertEqual(1, result["selected"]["index"])
+        self.assertFalse(result["movementEligible"])
+        self.assertFalse(result["inputSent"])
 
     def test_current_pose_outside_scope_refuses_before_query(self):
         before, _ = self.bound_pose()

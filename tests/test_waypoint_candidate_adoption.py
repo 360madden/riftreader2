@@ -52,6 +52,55 @@ class AdoptionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "watch-coordinate-scope-owner-mismatch"):
             run(c)
 
+    def test_native_scope_checks_non_watch_owner_and_bounds_at_adoption_and_replay(self):
+        c = sample()
+        frame = c["coordinates"]["transformToRr2Native"]
+        owner = {"machine": "amd-desktop", "gameBuildSha256": "A"*64, "unitKey": "player"}
+        frame.update(scope="local-map", owner=owner, boundsXYZ=[0, 0, 1, 2, 2, 3])
+        route = run(sign(c))
+        meta = route["candidateAdoption"]
+        meta["integritySha256"] = _adoption_digest(route)
+        validate_adopted_route(route, meta["owner"], CTX, "forward")
+        cases = [
+            ({"owner": None}, "owner-mismatch"),
+            ({"owner": dict(owner, machine="LEGION")}, "owner-mismatch"),
+            ({"owner": dict(owner, gameBuildSha256="b"*64)}, "owner-mismatch"),
+            ({"owner": dict(owner, unitKey="PLAYER")}, "owner-mismatch"),
+            ({"boundsXYZ": None}, "invalid-coordinate-scope"),
+            ({"boundsXYZ": [0, 0, 1, True, 2, 3]}, "invalid-coordinate-scope"),
+            ({"boundsXYZ": [0, 0, 1, 0, 2, 3]}, "invalid-coordinate-scope"),
+            ({"boundsXYZ": [0, 0, 1, 1.99, 2, 3]}, "outside-coordinate-scope"),
+        ]
+        for changes, reason in cases:
+            with self.subTest(changes=changes):
+                other = copy.deepcopy(c)
+                other["coordinates"]["transformToRr2Native"].update(changes)
+                with self.assertRaisesRegex(ValueError, reason):
+                    run(sign(other))
+                # Model a previously admitted route with a valid older digest.
+                saved = copy.deepcopy(route)
+                metadata = saved["candidateAdoption"]
+                metadata["frame"] = other["coordinates"]
+                metadata["integritySha256"] = _adoption_digest(saved)
+                with self.assertRaisesRegex(ValueError, reason):
+                    validate_adopted_route(saved, meta["owner"], CTX, "forward")
+
+    def test_native_observations_must_stay_in_frame_even_inside_centerline_tolerance(self):
+        c = sample()
+        c["coordinates"]["transformToRr2Native"]["boundsXYZ"] = [0, 0, 1, 2, 1, 3]
+        n = native()
+        n["heights"][1] = 1.01
+        with self.assertRaisesRegex(ValueError, "outside-coordinate-scope"):
+            run(sign(c), n)
+
+    def test_scoped_endpoints_cannot_snap_outside_the_box(self):
+        for field in ("snappedGoalXYZ", "requestedGoalXYZ"):
+            c = sample()
+            c["coordinates"]["transformToRr2Native"]["boundsXYZ"] = [0, 0, 1, 2, 2, 3]
+            c["query"][field] = [2.01, 1, 2]
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "outside-coordinate-scope"):
+                run(sign(c))
+
     def test_different_vertex_densities_and_reverse_preserve_stops(self):
         result = run()
         self.assertEqual(["pass", "pass"], result["pointKinds"])

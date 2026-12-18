@@ -20,7 +20,7 @@ if __package__ in (None, ""):
 
 from scripts.waypoint_kinds import point_kinds
 from scripts.waypoint_measurements import parse_projection_route
-from scripts.waypoint_navigation_candidate import inspect_candidate, _read_document, MAX_CANDIDATE_BYTES
+from scripts.waypoint_navigation_candidate import inspect_candidate, _finite_number, _read_document, MAX_CANDIDATE_BYTES
 from scripts.waypoint_route_library import normalize_context, compare_context, _validate
 from scripts.waypoint_progress import _route
 
@@ -33,14 +33,39 @@ def _near(a, b):
     return math.hypot(a[0] - b[0], a[2] - b[2]) <= .50 + 1e-9 and abs(a[1] - b[1]) <= 1.0
 
 
-def _frame_owner(transform, owner):
-    if transform.get("scope") == "watch-pillar-corridor":
+def _valid_bounds(bounds):
+    return (isinstance(bounds, list) and len(bounds) == 6
+            and all(_finite_number(v) for v in bounds)
+            and all(bounds[i] < bounds[i+3] for i in range(3)))
+
+
+def _frame_bounds(transform, owner):
+    """Honor supplied native frame restrictions at both adoption and playback."""
+    if not isinstance(transform, dict) or transform.get("kind") != "identity":
+        raise ValueError("explicit-identity-frame-required")
+    watch = transform.get("scope") == "watch-pillar-corridor"
+    if watch or "owner" in transform:
         pinned = transform.get("owner")
         if not isinstance(pinned, dict) or any(
-            str(pinned.get(key, "")).casefold() != str(owner.get(key, "")).casefold()
+            not isinstance(pinned.get(key), str) or not pinned[key]
+            or (pinned[key] != owner[key] if key == "unitKey"
+                else pinned[key].casefold() != owner[key].casefold())
             for key in ("machine", "gameBuildSha256", "unitKey")
         ):
-            raise ValueError("watch-coordinate-scope-owner-mismatch")
+            raise ValueError("watch-coordinate-scope-owner-mismatch" if watch else "coordinate-scope-owner-mismatch")
+    if not watch and "boundsXYZ" not in transform:
+        return None
+    bounds = transform.get("boundsXYZ")
+    if not _valid_bounds(bounds):
+        raise ValueError("invalid-coordinate-scope-bounds")
+    return bounds
+
+
+def _check_frame_points(points, bounds):
+    if bounds is not None and any(
+            not _finite_number(v) or not bounds[axis] <= v <= bounds[axis + 3]
+            for point in points for axis, v in enumerate(point)):
+        raise ValueError("point-outside-coordinate-scope")
 
 
 def _polyline(points):
@@ -74,8 +99,6 @@ def _compare_candidate(candidate, native, context, *, candidate_start, candidate
     inspect_candidate(candidate)
     if candidate["status"] != "complete":
         raise ValueError("complete-candidate-required")
-    if candidate["coordinates"]["transformToRr2Native"].get("kind") != "identity":
-        raise ValueError("explicit-identity-frame-required")
     if direction != "forward":
         raise ValueError("candidate-reverse-requires-independent-evidence")
     _validate(native)
@@ -85,7 +108,7 @@ def _compare_candidate(candidate, native, context, *, candidate_start, candidate
     if compare_context(context, native_context) != "matching" or compare_context(native_context, context) != "matching":
         raise ValueError("matching-zone-context-required")
     owner = evidence["identity"]
-    _frame_owner(candidate["coordinates"]["transformToRr2Native"], owner)
+    bounds = _frame_bounds(candidate["coordinates"]["transformToRr2Native"], owner)
     for ctx in (context, native_context):
         if (not ctx.get("playerKey") or ctx["playerKey"] != owner["unitKey"]
             or ctx["target"]["hostName"].casefold() != owner["machine"].casefold()
@@ -102,10 +125,16 @@ def _compare_candidate(candidate, native, context, *, candidate_start, candidate
             raise ValueError("candidate-endpoint-snap-outside-bound")
     if not _near(candidates[0]["xyz"], query["snappedStartXYZ"]) or not _near(candidates[-1]["xyz"], query["snappedGoalXYZ"]):
         raise ValueError("candidate-endpoint-inconsistent")
+    if candidate_start == 0:
+        _check_frame_points((query["requestedStartXYZ"], query["snappedStartXYZ"]), bounds)
+    if candidate_end == len(candidates) - 1:
+        _check_frame_points((query["requestedGoalXYZ"], query["snappedGoalXYZ"]), bounds)
     c_indexes = list(range(candidate_start, candidate_end + 1))
     n_indexes = list(range(native_start, native_end + 1))
     candidate_line = [candidates[i]["xyz"] for i in c_indexes]
     native_line = [[native_points[i]["xyz"][axis] for axis in ("x", "y", "z")] for i in n_indexes]
+    _check_frame_points(candidate_line, bounds)
+    _check_frame_points(native_line, bounds)
     candidate_fractions, native_fractions = _polyline(candidate_line), _polyline(native_line)
     for fraction in sorted(set(candidate_fractions + native_fractions)):
         if not _near(_at(candidate_line, candidate_fractions, fraction),
@@ -137,6 +166,7 @@ def _compare_candidate(candidate, native, context, *, candidate_start, candidate
     # Inserting an exact native stop can bend the derived polyline. Recheck
     # that the final geometry, including every stop, remains within the envelope.
     derived = [[row[1], y, row[2]] for row, y in zip(rows, heights)]
+    _check_frame_points(derived, bounds)
     derived_fractions = _polyline(derived)
     for fraction in sorted(set(derived_fractions + native_fractions)):
         if not _near(_at(derived, derived_fractions, fraction), _at(native_line, native_fractions, fraction)):
@@ -331,7 +361,13 @@ def validate_adopted_route(document, identity, current_context, direction):
         or (owner[k].casefold() != identity[k].casefold() if k != "unitKey" else owner[k] != identity[k])
         for k in ("machine", "gameBuildSha256", "unitKey")):
         raise ValueError("candidate-adoption-owner-mismatch")
-    _frame_owner(metadata["frame"]["transformToRr2Native"], identity)
+    frame = metadata.get("frame")
+    bounds = _frame_bounds(frame.get("transformToRr2Native") if isinstance(frame, dict) else None, identity)
+    if bounds is not None:
+        points, heights = _route(document)
+        if heights is None:
+            raise ValueError("coordinate-scope-heights-required")
+        _check_frame_points(((row[1], y, row[2]) for row, y in zip(points, heights)), bounds)
     if direction not in metadata.get("supportedDirections", []):
         raise ValueError("candidate-adoption-direction-unsupported")
     context = normalize_context(current_context)

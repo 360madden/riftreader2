@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import waypoint_destination_plan as shared
+from scripts.waypoint_candidate_adoption import _valid_bounds
 from scripts.waypoint_navigation_candidate import inspect_candidate, _finite_number
 from scripts.waypoint_progress import write_json_atomic
 from scripts.observe_physical import valid_host_name
@@ -77,34 +78,30 @@ def _snap_cost(start, goal, points, snapped_start, snapped_goal, horizontal, ver
     return length, length + math.dist(start, snapped[0]) + math.dist(goal, snapped[1])
 
 
-def _valid_bounds(bounds):
-    return (isinstance(bounds, list) and len(bounds) == 6
-            and all(_finite_number(v) for v in bounds)
-            and all(bounds[i] < bounds[i+3] for i in range(3)))
-
-
-def _watch_bounds(patch):
-    """Use only the Watch transform's pinned box, never the wider scene bounds."""
+def _query_scope(patch, from_current):
+    """Keep native queries inside their transform's box, never wider scene bounds."""
     coordinates = patch.get("coordinates")
     frame = coordinates.get("transformToRr2Native") if isinstance(coordinates, dict) else None
     if not isinstance(frame, dict) or frame.get("scope") != "watch-pillar-corridor":
         source = patch.get("source")
         if isinstance(source, dict) and source.get("provider") == "riftworld-watch-pillar":
             raise ValueError("missing-watch-corridor-scope")
-        return None
+        if from_current:
+            # _scoped_pose has already validated this native transform and box.
+            return "map", frame["boundsXYZ"]
+        return None, None
     bounds = frame.get("boundsXYZ")
     if not _valid_bounds(bounds):
         raise ValueError("invalid-watch-corridor-bounds")
-    return bounds
+    return "watch", bounds
 
 
-def _saved_mesh_candidate(candidate, start, goal, patch, build_id, horizontal, vertical):
+def _saved_mesh_candidate(candidate, start, goal, patch, build_id, horizontal, vertical, scope, bounds):
     inspect_candidate(candidate)
     query = candidate["query"]
     if (candidate["patchId"] != patch["patchId"] or candidate["planner"]["buildId"] != build_id
             or query["requestedStartXYZ"] != start or query["requestedGoalXYZ"] != goal):
         raise ValueError("local-query-source-mismatch")
-    bounds = _watch_bounds(patch)
     if bounds is not None:
         if candidate["coordinates"] != patch["coordinates"]:
             raise ValueError("local-query-source-mismatch")
@@ -112,7 +109,7 @@ def _saved_mesh_candidate(candidate, start, goal, patch, build_id, horizontal, v
         snapped = (query.get("snappedStartXYZ"), query.get("snappedGoalXYZ"))
         if (any(not shared._inside_bounds(p, bounds) for p in snapped if p is not None)
                 or any(not shared._inside_bounds(p["xyz"], bounds) for p in candidate["points"])):
-            raise ValueError("path-outside-qualified-watch-scope")
+            raise ValueError(f"path-outside-qualified-{scope}-scope")
     if candidate["status"] != "complete":
         return None
     raw = candidate.get("plannerResult")
@@ -249,7 +246,7 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
         raise ValueError("new-output-directory-required")
     inputs, rows = {}, []
     observation = admission = None
-    watch_bounds = None
+    scope = bounds = None
     if obstacles is None:
         patch = Path(patch).resolve()
         build = Path(build).resolve()
@@ -267,7 +264,7 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
                 raise ValueError("zero-length requested path")
             if shared._hash(patch) != patch_sha or shared._hash(build) != build_sha:
                 raise ValueError("local-planning-input-changed-during-pose")
-        watch_bounds = _watch_bounds(patch_doc)
+        scope, bounds = _query_scope(patch_doc, from_current)
         output.mkdir(exist_ok=False)
         inputs = {"patch": {"path": str(patch), "sha256": patch_sha},
                   "build": {"path": str(build), "sha256": build_sha}}
@@ -294,11 +291,11 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
     for index, goal in enumerate(goals):
         unchanged()
         row = {"index": index, "goalXYZ": goal, "status": "unavailable"}
-        if watch_bounds is not None:
-            if not shared._inside_bounds(start, watch_bounds):
-                row["reason"] = "start-outside-qualified-watch-scope"
-            elif not shared._inside_bounds(goal, watch_bounds):
-                row["reason"] = "goal-outside-qualified-watch-scope"
+        if bounds is not None:
+            if not shared._inside_bounds(start, bounds):
+                row["reason"] = f"start-outside-qualified-{scope}-scope"
+            elif not shared._inside_bounds(goal, bounds):
+                row["reason"] = f"goal-outside-qualified-{scope}-scope"
             if "reason" in row:
                 rows.append(row)
                 continue
@@ -328,7 +325,8 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
             row.update(candidate={"path": str(candidate_path), "sha256": digest},
                        plannerStatus=candidate.get("status"))
             metric = (_saved_mesh_candidate(candidate, start, goal, patch_doc,
-                                            build_doc["buildId"], max_horizontal_snap, max_vertical_snap)
+                                            build_doc["buildId"], max_horizontal_snap, max_vertical_snap,
+                                            scope, bounds)
                       if obstacles is None else
                       _obstacle_candidate(candidate, start, goal, inputs["obstacles"], area,
                                           max_horizontal_snap, max_vertical_snap))
