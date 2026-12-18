@@ -74,6 +74,83 @@ class LocalPlanTests(unittest.TestCase):
         self.assertEqual(2, self.calls)
         self.assertEqual(result, json.loads((self.output/"plan.json").read_text()))
 
+    def watch_patch(self, bounds=(0, 0, 2, 3, 2, 5)):
+        coordinates = sample()["coordinates"]
+        coordinates["transformToRr2Native"].update(scope="watch-pillar-corridor", boundsXYZ=bounds)
+        document = {"patchId": "a"*64, "coordinates": coordinates,
+                    "source": {"provider": "riftworld-watch-pillar"},
+                    "requestedBounds": [-100, -100, -100, 100, 100, 100]}
+        self.patch.write_text(json.dumps(document), encoding="utf-8")
+        self.change = lambda _, value: value.update(coordinates=deepcopy(coordinates))
+        return document
+
+    def test_watch_outside_start_skips_all_queries(self):
+        self.watch_patch()
+        result = self.plan(start=[-.01, 1, 2])
+        self.assertEqual(0, self.calls)
+        self.assertEqual("unavailable", result["status"])
+        self.assertIsNone(result["selected"])
+        self.assertEqual(["start-outside-qualified-watch-scope"]*2,
+                         [row["reason"] for row in result["alternatives"]])
+        self.assertFalse(any(result[k] for k in ("movementEligible", "inputSent", "currentRouteChanged")))
+
+    def test_watch_mixed_goals_keep_original_index_and_accept_boundary_points(self):
+        self.watch_patch()
+        result = self.plan(goals=[[2, 2.01, 2], self.goals[0]])
+        self.assertEqual(1, self.calls)
+        self.assertEqual("goal-outside-qualified-watch-scope", result["alternatives"][0]["reason"])
+        self.assertFalse((self.output/"goal-00").exists())
+        self.assertEqual(1, result["selected"]["index"])
+        self.assertEqual(self.goals[0], result["selected"]["goalXYZ"])
+
+    def test_watch_intermediate_point_outside_box_cannot_win(self):
+        self.watch_patch(bounds=[0, 0, 2, 3, 2, 4])
+        result = self.plan()
+        self.assertEqual(2, self.calls)
+        self.assertEqual("path-outside-qualified-watch-scope", result["alternatives"][0]["reason"])
+        self.assertEqual(1, result["selected"]["index"])
+
+    def test_watch_snapped_endpoints_must_stay_inside_even_within_snap_tolerance(self):
+        document = self.watch_patch()
+        def change(index, value):
+            value["coordinates"] = document["coordinates"]
+            field, point = (("snappedStartXYZ", [-.001, 1, 2]), ("snappedGoalXYZ", [3.001, 1, 2]))[index]
+            value["query"][field] = value["plannerResult"][field] = point
+        self.change = change
+        result = self.plan()
+        self.assertIsNone(result["selected"])
+        self.assertEqual(["path-outside-qualified-watch-scope"]*2,
+                         [row["reason"] for row in result["alternatives"]])
+
+    def test_watch_candidate_cannot_drop_patch_frame(self):
+        self.watch_patch()
+        self.change = None
+        result = self.plan()
+        self.assertIsNone(result["selected"])
+        self.assertEqual("local-query-source-mismatch", result["alternatives"][0]["reason"])
+
+    def test_watch_missing_scope_or_invalid_bounds_refused_before_query(self):
+        for bounds in (None, [1, 2], [0, 0, 0, True, 2, 5], [0, 0, 2, 3, 2, 2]):
+            self.watch_patch(bounds)
+            with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, "invalid-watch-corridor-bounds"):
+                self.plan()
+        document = self.watch_patch()
+        del document["coordinates"]["transformToRr2Native"]["scope"]
+        self.patch.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "missing-watch-corridor-scope"):
+            self.plan()
+        self.assertEqual(0, self.calls)
+        self.assertFalse(self.output.exists())
+
+    def test_other_explicit_map_does_not_inherit_watch_limits(self):
+        document = self.watch_patch(bounds=[10, 10, 10, 20, 20, 20])
+        document["source"]["provider"] = "riftworld-scene"
+        document["coordinates"]["transformToRr2Native"]["scope"] = "other"
+        self.patch.write_text(json.dumps(document), encoding="utf-8")
+        result = self.plan()
+        self.assertEqual(2, self.calls)
+        self.assertEqual(1, result["selected"]["index"])
+
     def test_partial_path_cannot_win(self):
         def change(index, value):
             if index == 1:
