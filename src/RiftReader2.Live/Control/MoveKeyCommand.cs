@@ -412,6 +412,24 @@ internal static class MoveKeyCommand
         }
     }
 
+    // Build 1182 has an independently verified self-position reader. Admit only
+    // pinned, foreground, single-key translation samples here. This does not
+    // opt the build into actor feedback, route execution or automatic focus.
+    internal static void ValidateMeasurementBuild(Options options, string sha)
+    {
+        if (!options.MeasureXyz && !options.MeasureActorPose) return;
+        if (CurrentBuildPlayerLookup.IsCoreBuild(sha)) return;
+        if (CurrentBuildPlayerLookup.Is1182(sha)
+            && options.MeasureXyz && !options.MeasureActorPose && !options.Focus
+            && options.ExpectedStartTicks is > 0 && options.ExpectedHwnd is > 0
+            && CurrentBuildPlayerLookup.Is1182(options.ExpectedSha256)
+            && options.Keys is ["w" or "s" or "q" or "e"]
+            && options.HoldMilliseconds is >= 20 and <= 300)
+            return;
+        throw new InvalidOperationException(
+            "Native XYZ/actor-pose measurement is unavailable for this RIFT build or request; no game input sent.");
+    }
+
     private static async Task<int> ExecuteAsync(Options options, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -430,10 +448,7 @@ internal static class MoveKeyCommand
         if (options.ExpectedSha256 is not null
             && !string.Equals(options.ExpectedSha256, sha, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("RIFT executable hash changed.");
-        if ((options.MeasureXyz && !CurrentBuildPlayerLookup.IsCoreBuild(sha)) ||
-            (options.MeasureActorPose && !CurrentBuildPlayerLookup.IsCoreBuild(sha)))
-            throw new InvalidOperationException(
-                "Native XYZ/actor-pose measurement is unavailable for this RIFT build; no game input sent.");
+        ValidateMeasurementBuild(options, sha);
 
         DesktopTarget Inspect()
         {
@@ -536,8 +551,13 @@ internal static class MoveKeyCommand
             ? await CaptureXyzAsync(options.Pid, startTicks, sha, token) : null;
         var beforePose = options.MeasureActorPose
             ? await CaptureActorPoseAsync(options.Pid, startTicks, sha, token) : null;
-        if ((before is not null || beforePose is not null) && !Inspect().IsForeground)
-            throw new InvalidOperationException("RIFT lost foreground during native pre-capture.");
+        if (before is not null || beforePose is not null)
+        {
+            if (Inspect() != ready)
+                throw new InvalidOperationException("RIFT window or foreground changed during native pre-capture.");
+            if (WindowsControlDesktop.ReadPressedInputs().Any())
+                throw new InvalidOperationException("Desktop inputs held after native pre-capture.");
+        }
         var keySendTimeline = new KeySendTimeline();
         using var input = new KeyInput(WindowsControlDesktop.PinInputTarget(ready), keySendTimeline);
         var action = new ControlAction(options.Keys, options.HoldMilliseconds);
@@ -683,7 +703,7 @@ internal static class MoveKeyCommand
     private static async Task<XyzSample> CaptureXyzAsync(
         int pid, long startTicks, string build, CancellationToken token)
     {
-        if (!CurrentBuildPlayerLookup.IsCoreBuild(build))
+        if (!CurrentBuildPlayerLookup.IsCoreBuild(build) && !CurrentBuildPlayerLookup.Is1182(build))
             throw new InvalidDataException("Unqualified native XYZ build.");
         await using var lease = await NativeReadFileLease.AcquireAsync(
             pid, startTicks, build, TimeSpan.FromSeconds(1), token);

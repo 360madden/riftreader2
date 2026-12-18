@@ -11,6 +11,47 @@ public sealed class MoveKeyCommandTests
         "--expect-start-ticks", "123456", "--expect-sha256", new string('A', 64),
         "--expect-hwnd", "0x123", "--json"];
 
+    private static MoveKeyCommand.Options CalibrationSample(string key) =>
+        MoveKeyCommand.Parse(["--pid", "123", "--expect-start-ticks", "123456",
+            "--expect-sha256", CurrentBuildPlayerLookup.Build1182Sha256.ToLowerInvariant(),
+            "--expect-hwnd", "0x123", "--key", key, "--hold-ms", "200", "--no-focus",
+            "--measure-xyz", "--execute", "--json"]);
+
+    [Theory]
+    [InlineData("w")]
+    [InlineData("s")]
+    [InlineData("q")]
+    [InlineData("e")]
+    public void Build1182OnlyAdmitsPinnedTranslationMeasurements(string key)
+    {
+        var sample = CalibrationSample(key);
+        var build = CurrentBuildPlayerLookup.Build1182Sha256;
+        MoveKeyCommand.ValidateMeasurementBuild(sample, build);
+        Assert.False(CurrentBuildPlayerLookup.IsCoreBuild(build));
+        Assert.Throws<InvalidOperationException>(() =>
+            MoveKeyCommand.ValidateMeasurementBuild(sample, new string('F', 64)));
+    }
+
+    [Fact]
+    public void Build1182RejectsUnpinnedOrCombinedCalibrationBeforeInput()
+    {
+        var sample = CalibrationSample("w");
+        MoveKeyCommand.Options[] invalid =
+        [
+            sample with { ExpectedStartTicks = null }, sample with { ExpectedSha256 = null },
+            sample with { ExpectedSha256 = new string('A', 64) }, sample with { ExpectedHwnd = null },
+            sample with { Keys = ["w", "q"] }, sample with { Keys = ["a"] },
+            sample with { HoldMilliseconds = 301 }, sample with { HoldMilliseconds = 19 },
+            sample with { Focus = true }, sample with { MeasureActorPose = true },
+            sample with { MeasureActorPose = true, MeasureXyz = false }
+        ];
+        foreach (var options in invalid)
+            Assert.Throws<InvalidOperationException>(() => MoveKeyCommand.ValidateMeasurementBuild(
+                options, CurrentBuildPlayerLookup.Build1182Sha256));
+        MoveKeyCommand.ValidateMeasurementBuild(sample with { MeasureActorPose = true },
+            CurrentBuildPlayerLookup.GameSha256);
+    }
+
     [Fact]
     public void FocusOnlyIsExplicitAndHasNoKeysOrExecution()
     {
