@@ -17,6 +17,10 @@ LANES = {
     "planning": (
         "tests.test_waypoint_local_plan",
         "tests.test_waypoint_navigation_candidate",
+        "tests.test_export_continuous_route",
+        "tests.test_physical_calibration_segments",
+        "tests.test_waypoint_heading",
+        "tests.test_waypoint_long_routes.LongRouteTests.test_west_approaches_with_reloaded_build_speeds",
     ),
     "adoption": (
         "tests.test_waypoint_destination_plan",
@@ -24,6 +28,7 @@ LANES = {
         "tests.test_waypoint_cli_gui.StartupReadinessTests",
     ),
     "progress": (
+        "tests.test_movement_controller",
         "tests.test_waypoint_progress",
         "tests.test_waypoint_marker_progress",
         "tests.test_waypoint_route_library",
