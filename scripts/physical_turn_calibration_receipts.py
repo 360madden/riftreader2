@@ -75,7 +75,7 @@ def measure_turn(key, paths, basis_identity):
     return candidate, (before["start"], start, end, after["end"])
 
 
-def turn_calibration(basis_identity, sources, *, not_before=None):
+def turn_calibration(basis_identity, sources, *, not_before=None, translations=()):
     require(set(sources) == {"a", "d"}, "turn-basis-both-keys-required")
     rates = {}
     intervals = []
@@ -85,5 +85,11 @@ def turn_calibration(basis_identity, sources, *, not_before=None):
     first, second = sorted(intervals, key=lambda interval: interval[1])
     require(first[2] <= second[0] and first[3] <= second[1], "turn-basis-overlapping-trials")
     require(not_before is None or first[1] >= not_before, "turn-basis-measurement-predates-preflight")
+    # A shared settled A/D anchor is valid, but a turn must not bracket translation.
+    for sample in translations:
+        start = _utc_tick_order_key(sample["beforeSampleUtc"])
+        end = _utc_tick_order_key(sample["afterSampleUtc"])
+        require(all(after <= start or end <= before for before, _, _, after in intervals),
+                "turn-basis-overlapping-translation")
     return {"method": "independent-exact-build-facing-samples-and-bounded-A-D-input-receipts",
             "turnResponseQualified": False, "headingQualified": False, "rates": rates}

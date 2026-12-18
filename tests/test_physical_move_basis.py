@@ -59,7 +59,7 @@ class PhysicalMoveBasisTests(unittest.TestCase):
     def analyze(self, *, later_forward=None, turn_sources=None):
         return basis.analyze(self.paths, later_forward=later_forward, turn_sources=turn_sources)
 
-    def turn_trial(self, key, second, before_angle, after_angle, *, moving=False, wrong_host=False):
+    def turn_trial(self, key, second, before_angle, after_angle, *, minute=54, moving=False, wrong_host=False):
         pulse = receipt()
         pulse.update(keys=[key], observedMilliseconds=255, holdMilliseconds=250,
                      xyzFeedback=None)
@@ -67,7 +67,7 @@ class PhysicalMoveBasisTests(unittest.TestCase):
             pulse["machine"] = "DIFFERENT-PC"
         identity = {field: pulse[field] for field in ("processId", "processStartUtcTicks", "executableSha256")}
         identity["executablePath"] = r"C:\RIFT\rift_x64.exe"
-        t = datetime(2026, 11, 11, 14, 54, second, tzinfo=timezone.utc)
+        t = datetime(2026, 11, 11, 14, minute, second, tzinfo=timezone.utc)
 
         def stamp(milliseconds):
             return (t + timedelta(milliseconds=milliseconds)).isoformat()
@@ -169,6 +169,28 @@ class PhysicalMoveBasisTests(unittest.TestCase):
         d = self.turn_trial("d", 7, 35, 0)
         with self.assertRaisesRegex(ValueError, "turn-basis-facing-pulse-order-invalid"):
             self.analyze(turn_sources={"a": a, "d": (d[2], d[1], d[0])})
+
+    def test_bundle_rejects_turn_inside_forward_measurement(self):
+        folder = self.calibration_folder()
+        for source in self.turn_trial("a", 0, 175, -150, minute=50):
+            shutil.copyfile(source, folder / source.name)
+        with self.assertRaisesRegex(ValueError, "turn-basis-overlapping-translation"):
+            basis.calibration_bundle(folder)
+        self.assertFalse((folder / basis.BUNDLE_REPORT).exists())
+
+    def test_turn_brackets_cannot_overlap_later_forward(self):
+        later = self.save("w", 4, -2, 0)
+        a = self.turn_trial("a", 5, 0, 35)
+        d = self.turn_trial("d", 8, 35, 0, minute=50)
+        with self.assertRaisesRegex(ValueError, "turn-basis-overlapping-translation"):
+            self.analyze(later_forward=later, turn_sources={"a": a, "d": d})
+
+    def test_turns_can_share_a_settled_facing_anchor(self):
+        a = self.turn_trial("a", 5, 0, 35)
+        d = self.turn_trial("d", 7, 35, 0)
+        report = self.analyze(turn_sources={"a": a, "d": (a[2], d[1], d[2])})
+        rates = report["turnCalibrationCandidate"]["rates"]
+        self.assertEqual(rates["a"]["afterPoseSha256"], rates["d"]["beforePoseSha256"])
 
     def test_turn_rates_require_measured_hold_and_correct_direction(self):
         a = self.turn_trial("a", 5, 0, 35)

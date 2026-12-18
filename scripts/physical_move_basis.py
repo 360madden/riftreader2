@@ -188,7 +188,8 @@ def analyze(paths, *, later_forward=None, turn_sources=None, target_preflight=No
     if turn_sources is not None:
         from scripts.physical_turn_calibration_receipts import turn_calibration
         require(cardinal, "basis-cardinal-geometry-required-for-turns")
-        basis["turnCalibrationCandidate"] = turn_calibration(basis["identity"], turn_sources, not_before=calibration_start)
+        basis["turnCalibrationCandidate"] = turn_calibration(
+            basis["identity"], turn_sources, not_before=calibration_start, translations=basis["samples"].values())
     return basis
 
 
