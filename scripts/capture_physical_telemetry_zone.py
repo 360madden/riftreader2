@@ -27,7 +27,7 @@ from scripts import replay_physical_telemetry_zone as verify
 from scripts import replay_physical_telemetry_target as target_audit
 from scripts import telemetry_scope_locator as locator
 
-BUILD_SHA = verify.SHA_1179
+SUPPORTED_BUILDS = verify.SUPPORTED_BUILDS
 MARKER = verify.PREFIX + b"{"
 SUFFIX = verify.SUFFIX
 CHUNK = 64 * 1024
@@ -71,7 +71,7 @@ def admission(pid, start_address, scan_bytes, gap_ms, *, expected_host=None):
             and str(t.get("hostName", "")).casefold() == host.casefold()
             and t.get("processId") == pid
             and str(t.get("processStartUtcTicks", "")).isdecimal()
-            and str(t.get("executableSha256", "")).upper() == BUILD_SHA,
+            and str(t.get("executableSha256", "")).upper() in SUPPORTED_BUILDS,
             "physical-epoch-or-build-unavailable")
     return selection, start
 

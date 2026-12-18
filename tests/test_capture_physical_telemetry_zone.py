@@ -91,6 +91,8 @@ class CaptureTests(unittest.TestCase):
         with patch.object(cap.socket, "gethostname", return_value=HOST), \
              patch.object(cap.physical_rift,"select_physical",return_value=self.selection):
             self.assertEqual(cap.admission(PID,"0x13000000",cap.CHUNK,600)[1],START)
+            self.selection["target"]["executableSha256"] = verify.SHA_1182.lower()
+            self.assertEqual(cap.admission(PID,"0x13000000",cap.CHUNK,600)[1],START)
 
         other = deepcopy(self.selection)
         other["target"]["executableSha256"] = "F" * 64

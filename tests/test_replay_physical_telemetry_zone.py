@@ -115,6 +115,23 @@ class ZoneEvidenceTests(unittest.TestCase):
                        zoneId=obj["playerTelemetry"]["zone"]["id"])
         self.save()
 
+    def test_1182_requires_matching_build_on_both_native_bounds(self):
+        self.target["executableSha256"] = replay.SHA_1182.lower()
+        for which in ("before", "after"):
+            source = self.natives[which]
+            row = source["observation"]
+            row["identity"]["executableSha256"] = replay.SHA_1182
+            row["recordVtable"] = row["identity"]["moduleBaseAddress"] + 0x2B224A8
+            row["recordGetterRva"] = 0x1E705A0
+            row["qualification"] = row["qualification"].replace("1179", "1182")
+            self.save_native(which, source)
+            self.record["native" + which.title()] = self.native_entry(which)
+            self.save()
+            if which == "before":
+                with self.assertRaisesRegex(ValueError, "native-process-epoch-or-build"):
+                    replay.replay(self.summary)
+        self.assertEqual(replay.replay(self.summary)["executableSha256"], replay.SHA_1182)
+
     def install_source_hashed_excluded_generations(self):
         self.record["selectedPublisherGeneration"] = {
             "sessionId": SESSION, "epoch": 1}

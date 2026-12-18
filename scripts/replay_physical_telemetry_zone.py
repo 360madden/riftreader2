@@ -19,9 +19,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import physical_rift
-from scripts.compare_physical_player_context_pair import load
+from scripts.compare_physical_player_context_pair import (
+    BUILD_1182 as SHA_1182, UPDATED_BUILD_SHA as SHA_1179, load,
+)
 
-SHA_1179 = "DF954B798331E18359BE62A31CC74B49FC3F50B87385EBB080A5448256322C01"
+SUPPORTED_BUILDS = frozenset((SHA_1179, SHA_1182))
 PREFIX, SUFFIX = b"RIFTTLM1|", b"|ENDRIFTTLM1"
 SESSION = re.compile(r"[0-9a-f]{32}\Z")
 ZONE = re.compile(r"z[0-9A-F]{16}\Z")
@@ -63,7 +65,7 @@ def _native(path, meta, target):
     require(identity.get("processId") == target["processId"]
             and str(identity.get("processStartUtcTicks")) ==
                 str(target["processStartUtcTicks"])
-            and identity.get("executableSha256", "").upper() == SHA_1179
+            and identity.get("executableSha256", "").upper() == target["executableSha256"].upper()
             and identity.get("executablePath") == target["executablePath"],
             "native-process-epoch-or-build")
     values = physical_rift._native_values("zone-context", record)
@@ -135,7 +137,7 @@ def replay(summary_file, *, max_capture_seconds=15):
             isinstance(target, dict) and physical_rift.valid_host_name(target.get("hostName")) and
             type(target.get("processId")) is int and target["processId"] > 0 and
             str(target.get("processStartUtcTicks", "")).isdecimal() and
-            str(target.get("executableSha256", "")).upper() == SHA_1179,
+            str(target.get("executableSha256", "")).upper() in SUPPORTED_BUILDS,
             "summary-owner-or-schema")
     native = []
     for label in ("nativeBefore", "nativeAfter"):
@@ -279,7 +281,7 @@ def replay(summary_file, *, max_capture_seconds=15):
         "status": "matching-candidates",
         "hostName": target["hostName"], "processId": target["processId"],
         "processStartUtcTicks": str(target["processStartUtcTicks"]),
-        "executableSha256": SHA_1179,
+        "executableSha256": target["executableSha256"].upper(),
         "playerUnitId": player,
         "zoneIdCandidate": left[0]["zoneIdCandidate"],
         "luaZoneNameCandidate": ordered[0]["zoneName"],

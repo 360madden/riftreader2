@@ -845,7 +845,7 @@ def _native_values(kind, report, *, expect_position=False, expect_translation_so
         if postpatch_zone:
             if ((status == "type-0073-candidate" and outer_vtable is not True)
                     or (status != "type-0073-candidate" and child_status not in (None, "unverified-type"))):
-                raise ValueError("unsupported-native-zone-1179-claim")
+                raise ValueError(f"unsupported-native-zone-{label}-claim")
             if status == "type-0073-candidate":
                 def user_span(address, length):
                     return (type(address) is int and 0x10000 <= address <= 0x7FFFFFFFFFFF - length
@@ -864,7 +864,7 @@ def _native_values(kind, report, *, expect_position=False, expect_translation_so
                     if ((child_status == "null" and (type(child_ref) is not int or child_ref != 0))
                             or (child_status != "null" and
                                 (not user_span(child_ref, 0x1C) or child_ref == row["recordAddress"]))):
-                        raise ValueError("invalid-native-zone-1179-child-geometry")
+                        raise ValueError(f"invalid-native-zone-{label}-child-geometry")
         if supports_id:
             expected_id = _zone_id_candidate(zone_key, child_key)
             # Historical reports admitted lowercase hex; 1179 emits canonical uppercase hex.
