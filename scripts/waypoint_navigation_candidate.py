@@ -68,7 +68,8 @@ def _finite_number(value):
         return False
 
 
-def inspect_candidate(candidate, *, casts=None, patch=None, candidate_sha256=None, geometry_sha256=None):
+def inspect_candidate(candidate, *, casts=None, patch=None, candidate_sha256=None, geometry_sha256=None,
+                      source_review=None):
     """Return a provenance-preserving review document, or reject malformed input.
 
     Content identity detects accidental changes, not authenticity. No result grants
@@ -169,7 +170,89 @@ def inspect_candidate(candidate, *, casts=None, patch=None, candidate_sha256=Non
         review["clearanceEvidence"] = _review_casts(candidate, casts, patch, candidate_sha256, geometry_sha256)
     elif patch is not None or geometry_sha256 is not None:
         raise ValueError("patch and geometry require cast evidence")
+    if source_review is not None:
+        evidence = _review_source(candidate, source_review)
+        review["sourceReview"] = evidence
+        if evidence["firstAffectedSegment"] is not None:
+            blockers.append(f"source geometry affects segment {evidence['firstAffectedSegment']}")
     return review
+
+
+def _review_source(candidate, source):
+    """Bind an offline RiftWorld source review to the ordered planner geometry.
+
+    The first affected segment tells the planner where to investigate a shorter
+    approach. Even the preceding segments have no swept-volume clearance proof.
+    """
+    def check(ok, field):
+        if not ok:
+            raise ValueError(f"invalid source review: {field}")
+
+    def digest(value):
+        data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    check(isinstance(source, dict) and source.get("schema") == "riftworld.navigation-source-review/1",
+          "schema")
+    check(source.get("reviewId") == digest({k: v for k, v in source.items() if k != "reviewId"}),
+          "content identity")
+    check(source.get("subjectKind") == "navigation-candidate"
+          and source.get("subjectId") == candidate["candidateId"]
+          and source.get("patchId") == candidate["patchId"]
+          and source.get("sourceWorld") == candidate["world"]["sourceWorld"]
+          and source.get("coordinates") == candidate["coordinates"], "candidate or frame")
+    query = source.get("query")
+    check(isinstance(query, dict) and query.get("schema") == "riftworld.source-path-query/1"
+          and source.get("reason") is None, "completed query required")
+    for record in (source, query):
+        check(record.get("STOP") is True and record.get("navigationQualified") is False
+              and record.get("worldCollisionVerified") is False, "qualification")
+    index = query.get("indexId")
+    unknown = query.get("unrepresentedBodies")
+    unmatched = query.get("unmatchedPlacementCounts")
+    check(isinstance(index, str) and _HEX64.fullmatch(index) and index == source.get("indexId")
+          and isinstance(unknown, list) and type(source.get("unknownBodyCount")) is int
+          and len(unknown) == source["unknownBodyCount"]
+          and isinstance(unmatched, dict) and unmatched == source.get("unmatchedPlacementCounts")
+          and all(type(n) is int and n >= 0 for n in unmatched.values()), "source inventory")
+
+    # RiftWorld converts integral coordinates to binary64 and canonicalizes -0.
+    points = [[float(x) if x else 0.0 for x in row["xyz"]] for row in candidate["points"]]
+    path = {"schema": "riftworld.source-path/1", "frame": "rift-source-xyz", "pointsXYZ": points}
+    check(len(points) >= 2 and candidate["coordinates"].get("frameId") == path["frame"]
+          and query.get("pathId") == digest(path) and digest(query.get("pointsXYZ")) == digest(points)
+          and digest(source.get("pointsXYZ")) == digest(points), "path identity")
+    rows = query.get("segments")
+    check(isinstance(rows, list) and type(query.get("segmentCount")) is int
+          and len(rows) == query["segmentCount"] == len(points) - 1, "segment count")
+    hits, unresolved = [], []
+    for i, row in enumerate(rows):
+        check(isinstance(row, dict) and type(row.get("segment")) is int and row["segment"] == i
+              and row.get("startXYZ") == points[i] and row.get("endXYZ") == points[i+1]
+              and isinstance(row.get("bodyResults"), list), "segment binding")
+        _xyz(row["startXYZ"], "source segment start")
+        _xyz(row["endXYZ"], "source segment end")
+        for body in row["bodyResults"]:
+            check(isinstance(body, dict), "body")
+            faces = body.get("surfaceHits", [])
+            core = body.get("coreHit", {})
+            degenerate = body.get("degenerateUnresolvedFaces", [])
+            check(isinstance(faces, list) and isinstance(core, dict) and isinstance(degenerate, list)
+                  and (faces or core or degenerate), "empty or invalid body finding")
+            if (faces or core) and hits[-1:] != [i]:
+                hits.append(i)
+            if degenerate and unresolved[-1:] != [i]:
+                unresolved.append(i)
+    status = ("source-intersections" if hits else "unresolved-faces" if unresolved
+              else "no-represented-intersections")
+    check(source.get("status") == status and digest(source.get("intersectionSegments")) == digest(hits)
+          and digest(source.get("unresolvedSegments")) == digest(unresolved), "segment summary")
+    first = min(hits + unresolved, default=None)
+    return {"status": status, "reviewId": source["reviewId"], "indexId": index,
+            "intersectionSegments": hits, "unresolvedSegments": unresolved,
+            "firstAffectedSegment": first, "segmentCount": len(rows),
+            "unknownBodyCount": len(unknown), "unmatchedPlacementCounts": dict(unmatched),
+            "worldCollisionVerified": False, "navigationQualified": False, "STOP": True}
 
 
 def _review_casts(candidate, casts, patch, candidate_sha256, geometry_sha256):
@@ -307,19 +390,27 @@ def main(argv=None):
     inspect = sub.add_parser("inspect", help="Inspect a candidate without executing or adopting it")
     inspect.add_argument("candidate", type=Path)
     inspect.add_argument("--casts", type=Path, help="Explicit finite-route-casts/1 evidence file")
+    inspect.add_argument("--source-review", type=Path, help="RiftWorld navigation-source-review/1 for this path")
     inspect.add_argument("--patch", type=Path, help="Explicit patch descriptor to check against evidence")
     inspect.add_argument("--obj", type=Path, help="Explicit geometry file whose bytes are hashed")
     args = parser.parse_args(argv)
     try:
         value, candidate_hash = _read_document(args.candidate, MAX_CANDIDATE_BYTES)
         cast_doc, cast_hash = _read_document(args.casts, MAX_CASTS_BYTES) if args.casts else (None, None)
+        source, source_hash = (_read_document(args.source_review, MAX_CASTS_BYTES)
+                               if args.source_review else (None, None))
+        if args.source_review and source is None:
+            raise ValueError("empty source review")
         patch = _read_document(args.patch, MAX_CANDIDATE_BYTES)[0] if args.patch else None
         obj_hash = None
         if args.obj:
             with args.obj.open("rb") as stream:
                 obj_hash = hashlib.file_digest(stream, "sha256").hexdigest().upper()
         result = inspect_candidate(value, casts=cast_doc, patch=patch,
-                                   candidate_sha256=candidate_hash, geometry_sha256=obj_hash)
+                                   candidate_sha256=candidate_hash, geometry_sha256=obj_hash,
+                                   source_review=source)
+        if source_hash:
+            result["sourceReview"]["evidenceFileSha256"] = source_hash
         if cast_hash:
             result["clearanceEvidence"]["evidenceFileSha256"] = cast_hash
             if obj_hash:

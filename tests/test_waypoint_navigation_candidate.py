@@ -37,6 +37,77 @@ def cast_evidence(c):
             "casts": [{"startXYZ": [0, 2, 2], "endXYZ": [2, 2, 2], "hits": [], "clearAtSampledLines": True}]}
 
 
+def content_id(doc):
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def source_evidence(c):
+    points = [[0., 1., 2.], [2., 1., 2.]]
+    path_id = content_id({"schema": "riftworld.source-path/1", "frame": "rift-source-xyz",
+                          "pointsXYZ": points})
+    common = dict(indexId="b"*64, STOP=True, navigationQualified=False, worldCollisionVerified=False,
+                  pointsXYZ=points, unmatchedPlacementCounts={"placement-unresolved": 2})
+    segment = dict(segment=0, startXYZ=points[0], endXYZ=points[1], bodyResults=[])
+    query = dict(common, schema="riftworld.source-path-query/1", pathId=path_id,
+                 segmentCount=1, segments=[segment], unrepresentedBodies=[{"ordinal": 391}])
+    return dict(common, schema="riftworld.navigation-source-review/1", patchId=c["patchId"],
+                coordinates=c["coordinates"], sourceWorld="world", subjectId=c["candidateId"],
+                subjectKind="navigation-candidate", status="no-represented-intersections",
+                intersectionSegments=[], unresolvedSegments=[], unknownBodyCount=1, query=query)
+
+
+class SourceReviewTests(unittest.TestCase):
+    def test_no_represented_hit_is_still_review_only(self):
+        c = sample()
+        doc = source_evidence(c)
+        review = inspect_candidate(c, source_review=dict(doc, reviewId=content_id(doc)))
+        self.assertFalse(review["executionEligible"])
+        self.assertEqual(review["segmentClearance"], "unknown")
+        self.assertEqual(review["sourceReview"]["unknownBodyCount"], 1)
+        self.assertIsNone(review["sourceReview"]["firstAffectedSegment"])
+        self.assertTrue(review["sourceReview"]["STOP"])
+
+    def test_summary_must_match_mesh_cylinder_and_unresolved_findings(self):
+        c = sample()
+        for body, key, status in (
+            ({"surfaceHits": [{"face": 201}]}, "intersectionSegments", "source-intersections"),
+            ({"coreHit": {"status": "core-intersection"}}, "intersectionSegments", "source-intersections"),
+            ({"degenerateUnresolvedFaces": [3]}, "unresolvedSegments", "unresolved-faces"),
+        ):
+            with self.subTest(body=body):
+                doc = source_evidence(c)
+                doc["query"]["segments"][0]["bodyResults"] = [body, body]
+                with self.assertRaisesRegex(ValueError, "segment summary"):
+                    inspect_candidate(c, source_review=dict(doc, reviewId=content_id(doc)))
+                doc.update(status=status, **{key: [0]})
+                result = inspect_candidate(c, source_review=dict(doc, reviewId=content_id(doc)))
+                self.assertEqual(result["sourceReview"]["firstAffectedSegment"], 0)
+                self.assertIn("source geometry affects segment 0", result["executionBlockers"])
+
+    def test_resigned_unrelated_and_truncated_reviews_are_rejected(self):
+        c = sample()
+        for edit in (
+            lambda d: d.update(subjectId="c"*64),
+            lambda d: d.update(patchId="d"*64),
+            lambda d: d.update(coordinates={}),
+            lambda d: d.update(unknownBodyCount=0),
+            lambda d: d.update(STOP=False),
+            lambda d: d["query"].update(pathId="e"*64),
+            lambda d: d["query"].update(indexId="e"*64),
+            lambda d: d["query"].update(segments=[]),
+            lambda d: d["query"]["segments"][0].update(startXYZ=[1., 2., 3.]),
+            lambda d: d["query"]["segments"][0].update(bodyResults=[{}]),
+            lambda d: d["query"].update(navigationQualified=True),
+            lambda d: d.update(query=None, status="not-run"),
+        ):
+            doc = source_evidence(c)
+            edit(doc)
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "source review"):
+                inspect_candidate(c, source_review=dict(doc, reviewId=content_id(doc)))
+        with self.assertRaisesRegex(ValueError, "content identity"):
+            inspect_candidate(c, source_review=dict(source_evidence(c), reviewId="0"*64))
+
+
 class CandidateTests(unittest.TestCase):
     def test_preserves_context_and_never_authorizes(self):
         c = sample()
