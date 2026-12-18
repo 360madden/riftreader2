@@ -45,20 +45,36 @@ def _pairs(pairs):
     return result
 
 
-def _read(path):
+def _decode(text):
+    return json.loads(text, object_pairs_hook=_pairs,
+                      parse_constant=lambda _value: (_ for _ in ()).throw(
+                          ExportError("non-finite-json-number")))
+
+
+def _read(path, *, record=None):
     path = Path(path)
     _require(path.is_file() and not path.is_symlink(), "receipt-file-required")
     raw = path.read_bytes()
     _require(len(raw) <= MAX_INPUT_BYTES, "receipt-file-too-large")
     try:
         text = raw.decode("utf-8-sig")
-        if path.suffix.casefold() == ".jsonl":
-            lines = [line for line in text.splitlines() if line.strip()]
-            _require(lines, "invalid-json")
-            text = lines[-1]
-        return json.loads(text, object_pairs_hook=_pairs,
-                          parse_constant=lambda _value: (_ for _ in ()).throw(
-                              ExportError("non-finite-json-number")))
+        if path.suffix.casefold() != ".jsonl":
+            _require(record is None, "record-selection-requires-jsonl")
+            return _decode(text)
+        lines = [line for line in text.split("\n") if line.strip()]
+        _require(lines, "invalid-json")
+        if record is not None:
+            _require(type(record) is int and 1 <= record <= len(lines),
+                     "jsonl-record-out-of-range")
+            return _decode(lines[record - 1])
+        # Older streams prefix their final receipt with progress notifications.
+        # Never discard an earlier leg just because another receipt follows it.
+        for line in lines[:-1]:
+            event = _decode(line)
+            _require(isinstance(event, dict) and event.get("status") == "progress"
+                     and not {"path", "legs", "nativeReceipt", "result"}.intersection(event),
+                     "jsonl-record-selection-required")
+        return _decode(lines[-1])
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ExportError("invalid-json") from exc
 
@@ -198,8 +214,10 @@ def export_route(receipt_paths, zone_context_path, *, name="Observed continuous 
              "receipt-file-required")
 
     rows, identity = [], None
-    for path in receipt_paths:
-        for receipt in _native_receipts(_read(path)):
+    for source in receipt_paths:
+        # A (path, record) pair selects one nonblank JSONL record, numbered from 1.
+        path, record = source if isinstance(source, tuple) else (source, None)
+        for receipt in _native_receipts(_read(path, record=record)):
             current = _identity(receipt)
             _require(identity is None or all(current[key] == identity[key]
                      for key in ("machine", "gameBuildSha256", "unitKey",
@@ -207,6 +225,9 @@ def export_route(receipt_paths, zone_context_path, *, name="Observed continuous 
                      "native-receipt-identity-mismatch")
             identity = identity or current
             leg = _samples(receipt, path, float(spacing), endpoints_only)
+            if record is not None:
+                for row in leg:
+                    row["sourceRecord"] = record
             if rows and all(abs(rows[-1][axis] - leg[0][axis]) <= 1e-9 for axis in "xyz"):
                 leg = leg[1:]
             rows.extend(leg)
@@ -242,6 +263,8 @@ def export_route(receipt_paths, zone_context_path, *, name="Observed continuous 
         receipt.update(sourceTimeKind="native-follow-route-path-sample",
                        qualification=("Exact retained native follow-route path sample; "
                                       "terrain and collision clearance are not inferred."))
+        if "sourceRecord" in row:
+            receipt["sourceRecord"] = row["sourceRecord"]
         document["pointMeasurements"].append(receipt)
     validate_route_document(document)
     parse_projection_route(document)
@@ -250,8 +273,12 @@ def export_route(receipt_paths, zone_context_path, *, name="Observed continuous 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--receipt", action="append", required=True, type=Path,
+    parser.add_argument("--receipt", action="append", type=Path, default=[],
                         help="trusted native receipt or route-run JSON; repeat in traversal order")
+    parser.add_argument("--receipt-record", dest="receipt", action="append", nargs=2,
+                        metavar=("JSONL", "N"),
+                        help="select nonblank record N (1-based); repeat with --receipt "
+                             "or --receipt-record in traversal order")
     parser.add_argument("--zone-context", required=True, type=Path,
                         help="fresh `rr2-waypoints zone refresh --json` result")
     parser.add_argument("--output", required=True, type=Path)
@@ -266,7 +293,15 @@ def main(argv=None):
     try:
         if args.output.exists() and not args.overwrite:
             raise ExportError("output-exists")
-        document = export_route(args.receipt, args.zone_context, name=args.name,
+        sources = []
+        for entry in args.receipt:
+            if isinstance(entry, Path):
+                sources.append(entry)
+            else:
+                path, number = entry
+                _require(re.fullmatch(r"[1-9][0-9]*", number), "invalid-jsonl-record")
+                sources.append((Path(path), int(number)))
+        document = export_route(sources, args.zone_context, name=args.name,
                                 spacing=args.spacing,
                                 maximum_zone_gap_seconds=args.max_zone_gap_seconds,
                                 endpoints_only=args.endpoints_only)

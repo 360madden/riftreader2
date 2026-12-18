@@ -84,6 +84,63 @@ class ExportContinuousRouteTests(unittest.TestCase):
                           "2026-11-14T12:00:05Z"],
                          [row["observedAtUtc"] for row in document["pointMeasurements"]])
 
+    def test_jsonl_requires_selection_and_preserves_record_order_and_source(self):
+        stream = self.root / "eight.jsonl"
+        legs = [native([point(i, 0, 2 * i), point(i + 1, 0, 2 * i + 1)])
+                for i in range(8)]
+        stream.write_text("\n\n".join(map(json.dumps, legs)), encoding="utf-8-sig")
+        output = self.root / "route.json"
+        options = ["--zone-context", str(self.zone), "--output", str(output)]
+        with self.assertRaisesRegex(export.ExportError, "jsonl-record-selection-required"):
+            export.export_route([stream], self.zone)
+        self.assertEqual(2, export.main(["--receipt", str(stream), *options]))
+        self.assertFalse(output.exists())
+        args = []
+        for index in range(1, 9):
+            args.extend(["--receipt-record", str(stream), str(index)])
+        end = self.save("end.json", native([point(8, 0, 16), point(9, 0, 17)]))
+        self.assertEqual(0, export.main([*args, "--receipt", str(end), *options]))
+        route = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(list(range(10)), [row[1] for row in route["waypoints"]])
+        measurements = route["pointMeasurements"]
+        self.assertEqual([1, 1, 2, 3, 4, 5, 6, 7, 8, None],
+                         [row.get("sourceRecord") for row in measurements])
+        self.assertEqual(str(stream.resolve()), measurements[0]["source"])
+
+    def test_jsonl_selection_rejects_invalid_indices_and_non_jsonl(self):
+        move = native([point(0, 0, 0), point(1, 0, 1)])
+        stream = self.save("single.jsonl", move)
+        for index in (0, -1, 2, True, 1.0):
+            with self.subTest(index=index), self.assertRaisesRegex(
+                    export.ExportError, "jsonl-record-out-of-range"):
+                export.export_route([(stream, index)], self.zone)
+        with self.assertRaisesRegex(export.ExportError, "record-selection-requires-jsonl"):
+            export.export_route([(self.save("move.json", move), 1)], self.zone)
+        output = self.root / "route.json"
+        self.assertEqual(2, export.main(["--receipt-record", str(stream), "0",
+                                         "--zone-context", str(self.zone), "--output", str(output)]))
+        self.assertFalse(output.exists())
+
+    def test_jsonl_selection_keeps_leg_and_context_checks(self):
+        first = native([point(0, 0, 0), point(1, 0, 1)])
+        second = native([point(1, 0, 2), point(2, 0, 3)])
+        stream = self.root / "legs.jsonl"
+        for changes, reason in (({"releaseSucceeded": False}, "native-release-required"),
+                                ({"pathTruncated": True}, "native-path-truncated"),
+                                ({"status": "halted"}, "native-arrival"),
+                                ({"playerKey": "42"}, "native-receipt-identity-mismatch")):
+            stream.write_text(json.dumps(first) + "\n" + json.dumps(dict(second, **changes)),
+                              encoding="utf-8")
+            with self.subTest(changes=changes), self.assertRaisesRegex(export.ExportError, reason):
+                export.export_route([(stream, 1), (stream, 2)], self.zone)
+        with self.assertRaisesRegex(export.ExportError, "zone-context-identity-mismatch"):
+            export.export_route([(stream, 2)], self.zone)
+        stream.write_text(json.dumps(first) + "\n" + json.dumps(second), encoding="utf-8")
+        with self.assertRaisesRegex(export.ExportError, "receipt-order-or-time-regressed"):
+            export.export_route([(stream, 2), (stream, 1)], self.zone)
+        with self.assertRaisesRegex(export.ExportError, "zone-context-too-far"):
+            export.export_route([(stream, 2)], self.zone, maximum_zone_gap_seconds=1)
+
     def test_rejects_explicit_or_count_proven_loss_before_any_thinning(self):
         # The original walk went out around a loop and returned near admission.
         # A capped native receipt may retain only admission plus its final tail;
