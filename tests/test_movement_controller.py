@@ -100,6 +100,27 @@ class WaypointControllerTests(unittest.TestCase):
             observed.z + measured[following.key].dz_per_ms * following.hold_ms,
         )), .45 + 1e-9)
 
+    def test_prediction_shortens_a_diagonal_pulse_at_radius_boundary(self):
+        start, goal = Position(0, 0, 0), Position(1, 0, 0)
+        vector = calibrate_displacement("w", start, Position(.6, 0, -.6), 100)
+        ctl = WaypointController({"w": vector}, start, goal, max_radius=1)
+        # The closest point on this ray is (1.1, .1), outside the allowed disc.
+        current = Position(.8, 0, .4)
+        action = ctl.decide(current, 0)
+        self.assertEqual(29, action.hold_ms)
+        after = Position(current.x + vector.dx_per_ms * action.hold_ms, 0,
+                         current.z + vector.dz_per_ms * action.hold_ms)
+        self.assertGreater(ctl.record_feedback(after, .1).progress, 0)
+
+    def test_no_prediction_within_radius_consumes_no_action_budget(self):
+        ctl = WaypointController({"w": basis()["w"]}, Position(0, 0, 0),
+                                 Position(1, 0, 0), max_radius=1)
+        with self.assertRaisesRegex(MovementHalted, "no-corridor-safe-action"):
+            ctl.decide(Position(.9, 0, .4), 0)
+        self.assertIsNone(ctl.pending)
+        self.assertEqual((0, 0), (ctl.action_count, ctl.total_hold_ms))
+
+
     def test_does_not_assume_inverse_key(self):
         ctl = WaypointController({"w": basis()["w"]}, Position(0, 0, 0), Position(-1, 0, 0))
         with self.assertRaisesRegex(MovementHalted, "no-useful"):

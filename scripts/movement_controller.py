@@ -325,6 +325,11 @@ class WaypointController:
                     self.current.y,
                     self.current.z + vector.dz_per_ms * hold,
                 )
+                # A pulse can reduce the goal error while leaving the start
+                # radius, especially during a diagonal course correction.
+                # Discard that duration before ranking; shorter ones can fit.
+                if planar_distance(self.start, predicted_position) > self.max_radius:
+                    continue
                 # Keep 10% of the verified corridor for feedback quantization,
                 # animation settling and measured-vs-predicted displacement error.
                 # Observed positions still enforce the full hard limit.
