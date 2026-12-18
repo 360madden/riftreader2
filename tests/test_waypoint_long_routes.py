@@ -58,6 +58,98 @@ class LongRouteTests(unittest.TestCase):
                           runner=app.run_route, checkpoint=self.path,
                           face_waypoints=kwargs.pop("face_waypoints", False), **kwargs)
 
+    def test_west_approaches_with_reloaded_build_speeds(self):
+        # XZ projection of the two shortened Detour candidates 16f49c25 and
+        # 6507c038. Preserve repeated XZ vertices (height changes in the mesh).
+        # This exercises feedback only. Neither this plane nor its fixed rates
+        # establish the live coordinate frame or bridge/obstacle clearance.
+        paths = (
+            (
+                (7134.9560546875, 3066.64501953125),
+                (7136.9169921875, 3065.7314453125),
+                (7138.004728266044, 3065.2247753312085),
+                (7142.3212890625, 3063.214111328125),
+                (7142.3212890625, 3063.214111328125),
+                (7145.8486328125, 3061.571044921875),
+                (7145.8486328125, 3061.571044921875),
+                (7148.9560546875, 3060.12353515625),
+                (7148.9560546875, 3060.12353515625),
+                (7151.9423050042615, 3058.732451692646),
+                (7153.182063018457, 3058.1549358485327),
+                (7159.813762114291, 3055.065694837478),
+                (7162.604131883117, 3053.7658583097204),
+                (7169.014928030007, 3050.779520406826),
+                (7169.53686673383, 3050.536385966345),
+                (7171.538214008328, 3049.6040993851234),
+                (7178.071935767016, 3046.560499107114),
+                (7179.55712890625, 3045.86865234375),
+                (7181.200628569713, 3045.1030766405306),
+                (7181.729779039771, 3044.856587546418),
+                (7182.996047012282, 3044.2667340678495),
+                (7184, 3043.799072265625),
+                (7192.497520601316, 3039.8407365042567),
+                (7207.84977852829, 3032.689310291688),
+                (7212.49462890625, 3030.525634765625),
+            ),
+            (
+                (7134.9560546875, 3066.64501953125),
+                (7136.921875, 3065.73583984375),
+                (7138.010893489481, 3065.2322117347344),
+                (7142.33935546875, 3063.23046875),
+                (7142.33935546875, 3063.23046875),
+                (7145.87939453125, 3061.593505859375),
+                (7145.87939453125, 3061.593505859375),
+                (7149.00048828125, 3060.150146484375),
+                (7149.00048828125, 3060.150146484375),
+                (7151.95949558069, 3058.781728050555),
+                (7153.184223267671, 3058.215342173916),
+                (7159.8452527118125, 3055.134891685907),
+                (7162.151109622857, 3054.068528279699),
+                (7169.014952777055, 3050.894284843114),
+                (7169.583861159695, 3050.631188257274),
+                (7171.779714467934, 3049.615696965472),
+                (7178.105238189259, 3046.690403991215),
+                (7179.533203125, 3046.030029296875),
+                (7181.193350821471, 3045.2622019134287),
+                (7181.70301930504, 3045.026477454095),
+                (7182.9838939532665, 3044.4340659284453),
+                (7184, 3043.964111328125),
+                (7192.620992875629, 3039.977280495918),
+                (7207.851286228096, 3032.933938273373),
+                (7212.50830078125, 3030.7802734375),
+            ),
+        )
+
+        class WestModel(TurningRift):
+            def turn_rates(self):
+                return {"a": .16334675838325802, "d": -.18207883704437264}
+
+            def calibrations(self, _):
+                # Retained 1182 horizontal speeds. The simulated player uses
+                # independent left/right turns and no automatic heading reset.
+                from scripts.physical_move_basis_waypoint import candidate_calibrations
+                speeds = {"w": .00590207347162045, "s": .00304178802559385,
+                          "q": .0060531612250917, "e": .00584642159598892}
+                basis = {"samples": {k: {"vxCandidate": 0., "vzCandidate": v} for k, v in speeds.items()}}
+                return candidate_calibrations(basis, -self.bearing)[0]
+
+        for index, path in enumerate(paths):
+            with self.subTest(approach=index):
+                model = WestModel()
+                model.position = Position(7134.9560546875, 10, 3066.64501953125)
+                model.bearing = -73.7482936862696
+                points = [(str(i), x, z) for i, (x, z) in enumerate(path)]
+                legs = app.run_route(model, points, self.stop, face_waypoints=True)
+                self.assertEqual(len(legs), len(path))
+                self.assertTrue(all(leg["status"] == "arrived" for leg in legs))
+                self.assertLessEqual(legs[-1]["distance"], .30)
+                self.assertTrue(any(len(leg["segments"]) > 1 for leg in legs))
+                self.assertTrue(all(seg["movementPulses"] <= 6 for leg in legs for seg in leg["segments"]))
+                self.assertTrue(all(a.key in ("a", "d", "w") for a, _ in model.calls))
+                self.assertTrue(all(a.hold_ms <= 150 for a, _ in model.calls if a.key == "w"))
+                self.assertTrue(all(not focus for _, focus in model.calls[1:]))
+
+
     def test_long_face_then_walk_route_turns_corners_and_reverses(self):
         class BoundTurningRift(TurningRift):
             binding = BoundSim.binding
