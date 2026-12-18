@@ -49,6 +49,7 @@ class ReplayReadinessTests(unittest.TestCase):
             document = deepcopy(measured)
             document["pointMeasurements"][0]["identity"]["runtimeIdentity"][key] = "other"
             documents.append(document)
+            documents.append(dict(document, recording=recorded["recording"]))
         malformed = deepcopy(measured)
         malformed["pointMeasurements"][0]["position"]["x"] = 9
         documents.extend([malformed, {**ROUTE, "pointMeasurements": "invalid"}])
@@ -70,6 +71,47 @@ class ReplayReadinessTests(unittest.TestCase):
         recorded["recording"]["identity"] = dict(IDENTITY, processId=999)
         self.assertTrue(replay_readiness(recorded, IDENTITY, {"x": 0, "z": 0})["forward"]["ready"])
         self.assertTrue(replay_readiness(measured, IDENTITY, {"x": 0, "y": 10, "z": 0})["forward"]["ready"])
+        combined = dict(measured, recording=recorded["recording"])
+        self.assertTrue(replay_readiness(combined, IDENTITY, {"x": 0, "y": 10, "z": 0})["forward"]["ready"])
+
+    def test_tagged_route_requires_matching_build_and_zone_for_play_and_resume(self):
+        owner = dict(IDENTITY, gameBuildSha256="A" * 64)
+        target = dict(hostName=owner["machine"].lower(), executableSha256="a" * 64, processId=1)
+        saved = dict(version=1, source="zone.json", observedAtUtc="2026-12-19T01:00:00Z",
+                     zoneIdCandidate="z0000000CB7B53FD7", rawZoneKey=12, target=target)
+        route = dict(ROUTE, routeContext=saved)
+        current = dict(saved, target=dict(target, processId=2))
+        pose = {"x": 0, "z": 0}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "progress.json"
+            cursor = RouteProgress(route, "forward", owner)
+            cursor.begin(pose)
+            cursor.save(path)
+            before = path.read_bytes()
+            ready = replay_readiness(route, owner, pose, path, current_context=current)
+            self.assertTrue(ready["forward"]["ready"])
+            self.assertTrue(ready["resume"]["ready"])
+            for context in (None, dict(current, zoneIdCandidate="z0000000CB7B53FD8"),
+                            dict(current, target=dict(target, executableSha256="b" * 64))):
+                with self.subTest(context=context):
+                    blocked = replay_readiness(route, owner, pose, path, current_context=context, approach_start=True)
+                    for action in ("forward", "reverse", "resume"):
+                        self.assertFalse(blocked[action]["ready"])
+                    self.assertEqual("A", blocked["resume"]["nextName"])
+            self.assertEqual(before, path.read_bytes())
+
+            for stale in (dict(target, executableSha256="b" * 64), dict(target, hostName="OTHER")):
+                with self.subTest(stale=stale):
+                    old_context = dict(saved, target=stale)
+                    old_route = dict(route, routeContext=old_context)
+                    result = replay_readiness(old_route, owner, pose, current_context=old_context)
+                    self.assertFalse(result["forward"]["ready"])
+                    runner = Mock()
+                    with self.assertRaisesRegex(ProgressError, "another host or build"):
+                        play_route(SimpleNamespace(binding={"runtimeIdentity": owner}), old_route,
+                                   threading.Event(), lambda _: None, runner=runner, checkpoint=path)
+                    runner.assert_not_called()
+            self.assertEqual(before, path.read_bytes())
 
     def test_reverse_resume_and_completed_cursor_do_not_mutate_saved_progress(self):
         with tempfile.TemporaryDirectory() as directory:

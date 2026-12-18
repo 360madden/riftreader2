@@ -88,6 +88,13 @@ def replay_readiness(document, identity, position, checkpoint=None, unavailable_
     """
     try:
         validate_playback_document(document, identity)
+        if (document.get("routeContext") is not None and "candidateAdoption" not in document
+                and not unavailable_reason):
+            from scripts.waypoint_route_library import compare_context
+            comparison = compare_context(document["routeContext"], current_context)
+            if comparison != "matching":
+                unavailable_reason = ("Route zone candidate differs" if comparison == "mismatch"
+                                      else "Refresh zone context before playback")
     except (ProgressError, KeyError, TypeError, ValueError) as exc:
         return {action: _blocked(direction, str(exc)) for action, direction in
                 (("forward", "forward"), ("reverse", "reverse"), ("resume", None))}

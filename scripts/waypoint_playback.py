@@ -69,6 +69,16 @@ def validate_playback_document(document, identity):
     if not isinstance(identity, dict) or not all(isinstance(identity.get(key), str) and identity[key]
             for key in ("machine", "gameBuildSha256", "unitKey")):
         raise ProgressError("identity requires machine, build and player")
+    if document.get("routeContext") is not None:
+        from scripts.waypoint_route_library import normalize_context
+        try:
+            target = normalize_context(document["routeContext"]).get("target")
+        except ValueError as exc:
+            raise ProgressError(str(exc)) from exc
+        if target is not None and (
+                target["hostName"].casefold() != identity["machine"].casefold()
+                or target["executableSha256"].casefold() != identity["gameBuildSha256"].casefold()):
+            raise ProgressError("Route context belongs to another host or build")
     recording = document.get("recording")
     if recording is not None:
         if not isinstance(recording, dict) or recording.get("complete") is not True:
@@ -82,13 +92,16 @@ def validate_playback_document(document, identity):
         if any(str(recorded_identity.get(k, "")).casefold() != str(identity[k]).casefold()
                for k in ("machine", "gameBuildSha256", "unitKey")):
             raise ProgressError("Recording belongs to another host, build or player")
-    elif "pointMeasurements" in document:
+    if "pointMeasurements" in document:
         from scripts.waypoint_measurements import document_measurements
         raw = document["pointMeasurements"]
         points = document.get("waypoints")
         if not isinstance(raw, list) or not isinstance(points, list) or len(raw) != len(points):
             raise ProgressError("Invalid waypoint measurement list")
-        measured = document_measurements(document)
+        # A recording would cause document_measurements to synthesize receipts
+        # instead of validating the independent receipts supplied with the route.
+        measured = document_measurements({"waypoints": points, "heights": document.get("heights"),
+                                          "pointMeasurements": raw})
         if len(measured) != len(raw):
             raise ProgressError("Invalid waypoint measurement list")
         for original, receipt in zip(raw, measured):

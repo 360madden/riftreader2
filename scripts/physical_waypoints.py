@@ -3539,7 +3539,7 @@ def launch_window(args):
         except OSError:
             checkpoint_key = (str(checkpoint), None)
         position = pose.get("position")
-        current_context = zone_state()["context"] if "candidateAdoption" in route_metadata else None
+        current_context = zone_state()["context"] if route_metadata.get("routeContext") is not None else None
         candidate_engine = bool(continuous_travel.get() or survival_enabled.get())
         key = (route_revision, repr(identity), repr(position), reason, checkpoint_key, repr(current_context), candidate_engine)
         if key != replay_cache["key"]:
