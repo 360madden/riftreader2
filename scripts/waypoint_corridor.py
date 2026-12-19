@@ -15,12 +15,12 @@ import re
 import sys
 
 if __package__:
-    from .waypoint_terrain_clearance import review, support_roles, sweep_track
+    from .waypoint_terrain_clearance import distinct_sweep, review, support_roles, sweep_track
     from .waypoint_limits import MAX_ROUTE_DISTANCE, MAX_WAYPOINTS
     from .waypoint_navigation_candidate import _read_document, _xyz, MAX_CANDIDATE_BYTES
     from .waypoint_surface_profile import profile, read_mesh
 else:
-    from waypoint_terrain_clearance import review, support_roles, sweep_track
+    from waypoint_terrain_clearance import distinct_sweep, review, support_roles, sweep_track
     from waypoint_limits import MAX_ROUTE_DISTANCE, MAX_WAYPOINTS
     from waypoint_navigation_candidate import _read_document, _xyz, MAX_CANDIDATE_BYTES
     from waypoint_surface_profile import profile, read_mesh
@@ -71,7 +71,7 @@ def assemble(document):
                 continuousRecording=False, worldCollisionVerified=False)
 
 
-def compare_surfaces(points, floor, obstacles):
+def compare_surfaces(points, floor, obstacles, **errors):
     """Report support faces repeated in obstacle crops without hiding raw hits.
 
     Exclude only matching floor supports. Keep repeated walls, disconnected
@@ -79,17 +79,8 @@ def compare_surfaces(points, floor, obstacles):
     """
     support = profile(points, floor, offset=0)
     repeated, supports = support_roles(floor, obstacles, support)
-    excluded = set(supports)
-    other = [i for i in range(len(obstacles)) if i not in excluded]
-    raw = sweep_track(points, obstacles)
-    distinct = None
-    if other:
-        distinct = sweep_track(points, [obstacles[i] for i in other])
-        # Remap diagnostic indices to the original OBJ for comparison.
-        for key in ("firstUnresolved", "weakestBound"):
-            if distinct[key] is not None:
-                distinct[key]["face"] = other[distinct[key]["face"]]
-        distinct["unresolvedFaceIndices"] = [other[i] for i in distinct["unresolvedFaceIndices"]]
+    raw = sweep_track(points, obstacles, **errors)
+    distinct = distinct_sweep(points, obstacles, supports, **errors)
     return dict(raw=raw, repeatedFloorFaces=repeated, supportFaces=supports,
                 distinctOnlyDiagnostic=distinct)
 
@@ -150,8 +141,13 @@ def main(argv=None):
     parser.add_argument("--terrain-sha256")
     parser.add_argument("--select-strict", action="store_true",
                         help="compare both original and detour using supplied heights, no floor projection")
+    parser.add_argument("--horizontal-error", type=float, default=0, help="radial XZ error on every sweep")
+    parser.add_argument("--height-error", type=float, default=0, help="independent absolute Y error")
     args = parser.parse_args(argv)
     try:
+        errors = dict(horizontal_error=args.horizontal_error, height_error=args.height_error)
+        if any(errors.values()) and not args.obstacles:
+            raise ValueError("position errors require an obstacle and floor review")
         doc, digest = _read_document(args.corridor, MAX_CANDIDATE_BYTES)
         detour_hash = None
         if args.select_strict:
@@ -161,7 +157,7 @@ def main(argv=None):
             detour, detour_hash = _read_document(args.detour, MAX_CANDIDATE_BYTES)
             choice = select_strict(doc, detour, floor=args.floor, floor_sha256=args.mesh_sha256,
                                    obstacles=args.obstacles, obstacle_sha256=args.obstacle_sha256,
-                                   terrain=args.terrain, terrain_sha256=args.terrain_sha256)
+                                   terrain=args.terrain, terrain_sha256=args.terrain_sha256, **errors)
             print(json.dumps(dict(choice, corridorSha256=digest, detourSha256=detour_hash), indent=2))
             return 0 if choice["selected"] is not None else 1
         if args.detour:
@@ -188,15 +184,15 @@ def main(argv=None):
                 objects, pin = read_mesh(args.obstacles, args.obstacle_sha256)
                 result["obstacles"] = dict(
                     geometrySha256=pin,
-                    original=compare_surfaces(result["pointsXYZ"], faces, objects),
-                    projected=compare_surfaces(result["floor"]["pointsXYZ"], faces, objects))
+                    original=compare_surfaces(result["pointsXYZ"], faces, objects, **errors),
+                    projected=compare_surfaces(result["floor"]["pointsXYZ"], faces, objects, **errors))
                 if args.terrain:
                     # Classify the supplied heights only. Do not use the floor
                     # projection to repair an intersecting or uncertain route.
                     result["terrainReview"] = review(
                         result["pointsXYZ"], floor=args.floor, floor_sha256=mesh_hash,
                         obstacles=args.obstacles, obstacle_sha256=pin,
-                        terrain=args.terrain, terrain_sha256=args.terrain_sha256)
+                        terrain=args.terrain, terrain_sha256=args.terrain_sha256, **errors)
     except (OSError, ValueError, RecursionError, OverflowError) as error:
         print(f"Invalid corridor: {error}", file=sys.stderr)
         return 2

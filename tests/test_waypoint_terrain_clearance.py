@@ -24,7 +24,7 @@ def obj(path, triangles):
 
 
 class TerrainClearanceTests(unittest.TestCase):
-    def check(self, obstacles, floor=None, terrain=None, height=.055):
+    def check(self, obstacles, floor=None, terrain=None, height=.055, **errors):
         with TemporaryDirectory() as name:
             base = Path(name)
             files = {}
@@ -35,7 +35,7 @@ class TerrainClearanceTests(unittest.TestCase):
                 files[role] = path
                 key = "obstacle" if role == "obstacles" else role
                 files[key+"_sha256"] = obj(path, triangles)
-            return review([[0, height, 0], [0, height, 1]], **files)
+            return review([[0, height, 0], [0, height, 1]], **files, **errors)
 
     def test_fully_covered_lip_has_no_strict_or_live_approval(self):
         r = self.check([pad(0), pad(-.149439), pad(-3)])
@@ -93,11 +93,26 @@ class TerrainClearanceTests(unittest.TestCase):
 
     def test_later_mesh_batches_keep_original_indices(self):
         points = [[0, 0, 0]] * 251
-        r = sweep_track(points, [pad(-10)]*400 + [pad(-.15)])
+        r = sweep_track(points, [pad(-10)]*400 + [pad(-.32)], height_error=.021,
+                        horizontal_error=.01)
         self.assertEqual(r["weakestBound"], {"segment": 0, "face": 400})
         self.assertEqual(r["unresolvedFaceIndices"], [400])
         self.assertEqual(r["unresolvedPairs"], 250)
         self.assertTrue(r["positiveSeparationProved"])
+
+
+    def test_uncertainty_applies_to_support_and_covered_buffer(self):
+        covered = self.check([pad(-.11)], height_error=.067, height=.09)
+        self.assertTrue(covered["coveredBufferProved"])
+        # A large downward excursion independently fails both checks.
+        near = self.check([pad(-.11)], height_error=.07)
+        self.assertFalse(near["coveredBufferProved"])
+        self.assertFalse(near["terrainModelClear"])
+        lower = self.check([pad(-3)], height_error=.055)
+        self.assertTrue(lower["strictDistinctMarginProved"])
+        self.assertFalse(lower["floorSeparation"]["positiveSeparationProved"])
+        self.assertFalse(lower["terrainModelClear"])
+
 
 
 class ChoiceTests(unittest.TestCase):
@@ -118,6 +133,31 @@ class ChoiceTests(unittest.TestCase):
                 self.assertTrue(review["STOP"])
                 self.assertFalse(review["executionEligible"])
                 self.assertTrue(review["candidates"][0]["evidence"]["terrainModelClear"])
+
+
+    def test_joint_error_changes_choice_and_retains_source_face(self):
+        a, b = [0, .06, -1], [0, .06, 1]
+        part = dict(name="join", kind="modeled", source="fixture", sourceSha256="a"*64,
+                    pointsXYZ=[a, b])
+        doc = dict(route(), segments=[part])
+        around = dict(part, pointsXYZ=[a, [-1, .06, 0], b])
+        edge = [(.58, -.02, 0), (.8, -.02, .2), (.8, -.02, -.2)]
+        with TemporaryDirectory() as folder:
+            floor, bodies = Path(folder)/"floor.obj", Path(folder)/"obstacles.obj"
+            pin = obj(floor, [pad(0)])
+            meshes = dict(floor=floor, floor_sha256=pin, terrain=floor, terrain_sha256=pin,
+                          obstacles=bodies, obstacle_sha256=obj(bodies, [pad(0), edge]))
+            for xz, y, expected in ((0, .020326, "original"), (.01, 0, "original"),
+                                    (.01, .020326, "detour"), (.01, .06, None)):
+                result = select_strict(doc, around, horizontal_error=xz, height_error=y, **meshes)
+                self.assertEqual(result["selected"], expected)
+                self.assertTrue(result["STOP"])
+                self.assertFalse(result["executionEligible"])
+                proof = result["candidates"][0]["evidence"]["distinctOnlyDiagnostic"]
+                self.assertEqual(proof["weakestBound"]["face"], 1)
+                self.assertEqual(proof["horizontalError"], xz)
+                self.assertEqual(proof["heightError"], y)
+
 
 
 class EastTests(unittest.TestCase):
