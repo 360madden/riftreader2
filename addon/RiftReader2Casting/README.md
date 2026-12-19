@@ -119,6 +119,7 @@ over the eight retained frames does not reset the counters.
 | Fields | Meaning |
 | --- | --- |
 | `attackSequence`, `lastAttack` | Counts player-directed damage and avoidance callbacks including zero damage and unknown casters. Latest record has `kind`, `clock`, and optional `caster`. Several notifications may describe one attack. |
+| `precedingDamage` | Optional single-publication record of positive Damage immediately followed by Dodge, Miss or Block. It has the damage callback's fields and its original `sequence`, one less than `attackSequence`. |
 | `latestAttacker`, `previousAttacker` | Two most recent distinct known non-self casters, each with `caster` and `clock`. An unknown caster never inherits a prior ID. |
 | `deathSequence`, `lastDeathClock` | Death notifications whose target is the player. |
 | `engagementSequence`, `lastEngagementClock` | Sampled transitions into combat, including an initial observed true value. |
@@ -152,6 +153,15 @@ provide `casterRelation`, `casterLevel`, `casterType`, or `casterPlayer`.
 Absent fields remain unknown. An absent player flag never proves an NPC.
 An incoming notification still increments its counter if the caster or its
 detail is unavailable. No selection or targeting is performed.
+
+`precedingDamage` requires exactly two incoming notifications since the last
+publication, with the same observed caster and matching detail fields. Both
+callback clocks are retained. The latest callback and all counters keep
+their original meanings. An oversized frame drops this optional record first.
+It never carries over to the next publication. Consumers must observe both
+new notifications in one gap-free frame transition and age the original
+damage event. Neither an avoidance event alone nor a historical baseline
+identifies new damage. The two notifications need not describe a single hit.
 
 ### Observed outgoing damage
 

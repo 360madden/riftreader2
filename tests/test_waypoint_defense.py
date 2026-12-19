@@ -262,6 +262,49 @@ class DefenseTests(unittest.TestCase):
             self.onset(edit=no_template)
             self.assertEqual(self.release()["action"], "strike" if nonplayer else "halt")
 
+    def damage_before_avoidance(self, *, combat=True, kind="dodge", interval=.25, forge=None):
+        self.sparse_setup()
+        self.read(combat=False)
+        # The first event precedes the last callback and has its own age.
+        t = self.clock+.02
+        self.attacks.append((A, t))
+
+        def add_first(frame):
+            latch = frame["combatLatch"]
+            last = latch["lastAttack"]
+            latch["precedingDamage"] = dict(last, sequence=1, clock=t, damage=3)
+            del last["damage"]
+            last["kind"] = kind
+
+        self.assertEqual(self.read(incoming=True, combat=combat, delay=interval, edit=add_first, forge=forge),
+                         "halt" if forge else "release-motion")
+        return t
+
+    def test_avoidance_does_not_redate_earlier_damage(self):
+        for kind in ("miss", "block", "dodge"):
+            when = self.damage_before_avoidance(kind=kind)
+            self.assertTrue(self.p.directed_attack)
+            result = self.release()
+            self.assertEqual((result["action"], result["attackSequence"], result["attackClock"]),
+                             ("strike", 1, when))
+            self.assertAlmostEqual(result["attackAgeSeconds"], .31)
+        self.damage_before_avoidance(interval=.57)
+        # The latest callback would still be fresh (.60), the actual hit
+        # (.55+.5) is expired even though the native sample is recent.
+        result = self.p.released(self.native(), now=self.clock+.5, utc_now=self.utc(.5))
+        self.assertEqual(result["reason"], "spent-ready-incoming-expired")
+
+    def test_avoidance_pair_needs_immediate_positive_combat_and_native_agreement(self):
+        self.damage_before_avoidance(forge=lambda r: r.pop("precedingDamage"))
+        self.assertEqual(self.release()["reason"], "report-source-mismatch")
+        self.damage_before_avoidance(combat=False)
+        self.assertFalse(self.p.directed_attack)
+        self.assertEqual(self.release()["action"], "halt")
+        for native in (dict(combat=False), dict(selectedTargetKeyBefore="42")):
+            self.damage_before_avoidance()
+            self.assertEqual(self.release(**native)["action"], "halt")
+            self.assertEqual(self.p.attempts, 0)
+
     def test_sparse_requires_matching_native_and_caster_selection(self):
         for target_id, native_id, expected in ((A, A, "strike"), (B, B, "halt"), (A, B, "halt")):
             self.sparse_setup()

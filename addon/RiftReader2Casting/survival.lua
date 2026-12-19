@@ -40,12 +40,14 @@ end
 -- Passive, player-only history. Never depend on selection, an ability, a trial,
 -- or the short-lived, selected-attacker lastIncoming receipt.
 local latch, latchClock, hooksAttached, continueHits
+local publishedAttacks = 0
 local function unitId(value)
     if type(value)=="string" and #value==17 and value~="u0000000000000000"
             and value:match("^u%x+$") then return value end
 end
 local function bindSession(value)
     nonce, epoch = value, epoch+1
+    publishedAttacks = 0
     local p = unitId(invoke(api.Unit.Lookup,"player"))
     local at = invoke(api.Time.Frame)
     latchClock = finite(at) and at >= 0 and at or nil
@@ -164,6 +166,7 @@ local function playerEvent(kind, event)
         return
     end
     if kind=="death" then
+        latch.precedingDamage=nil
         latch.deathSequence = latch.deathSequence+1
         latch.lastDeathClock = now
         return
@@ -171,6 +174,8 @@ local function playerEvent(kind, event)
     -- Absorbed, avoided, environmental and unattributed hits are all hazards.
     -- This counts notifications, not distinct damage applications.
     local caster = unitId(event.caster)
+    local earlier = latch.lastAttack
+    latch.precedingDamage=nil
     latch.attackSequence = latch.attackSequence+1
     latch.lastAttack = {kind=kind,clock=now,caster=caster,casterStatus="unavailable"}
     if kind=="damage" and event.damage~=nil then
@@ -184,6 +189,18 @@ local function playerEvent(kind, event)
         latch.latestAttacker = {caster=caster,clock=now}
     end
     describeCaster(latch.lastAttack,event,p)
+    -- Preserve a single positive hit followed by avoidance in this publication
+    -- only. Do not replace the latest callback or infer that they were one hit.
+    if latch.attackSequence==publishedAttacks+2 and earlier and earlier.kind=="damage"
+            and earlier.damage and earlier.damage>0 and (kind=="miss" or kind=="dodge" or kind=="block")
+            and caster and caster:lower()~=p:lower() and earlier.caster==caster and earlier.casterStatus=="observed"
+            and latch.lastAttack.casterStatus=="observed" then
+        for _,field in ipairs({"casterRelation","casterLevel","casterPlayer","casterType"}) do
+            if earlier[field]~=latch.lastAttack[field] then return end
+        end
+        earlier.sequence=latch.attackSequence-1
+        latch.precedingDamage=earlier
+    end
 end
 local function attachPlayerEvents()
     hooksAttached = true
@@ -431,6 +448,10 @@ local function currentEvent(e, clock, selectedId, maxAge)
 end
 local function writeFrame(frame)
     local wire = PREFIX .. private.AbilityReference.EncodeJson(frame) .. SUFFIX
+    if #wire > MAX_BYTES and frame.combatLatch.precedingDamage then
+        frame.combatLatch.precedingDamage=nil
+        wire = PREFIX .. private.AbilityReference.EncodeJson(frame) .. SUFFIX
+    end
     if #wire > MAX_BYTES and frame.sweepingStrike then
         frame.sweepingStrike=nil
         wire = PREFIX .. private.AbilityReference.EncodeJson(frame) .. SUFFIX
@@ -525,6 +546,8 @@ function S.Publish(r)
     if frame.status~="observed" then uncertain() end
     frame.combatLatch = latch
     writeFrame(frame)
+    publishedAttacks = latch.attackSequence
+    latch.precedingDamage=nil
 end
 
 local function resetSetup()

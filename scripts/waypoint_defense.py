@@ -63,6 +63,24 @@ def _npc_damage(frame, last):
             and _number(last.get("damage"), 0, math.inf) and last["damage"] > 0)
 
 
+def incoming_damage(frame, report):
+    """Return (ordinal, event) for a verified CombatWatch observation, without granting readiness."""
+    if not report["incoming"]:
+        return None
+    attack, ordinal = report["lastAttack"], report["attackSequence"]
+    if attack["kind"] != "damage":
+        # CombatWatch checks both callbacks, their clocks, ordinal and
+        # identical observed caster details against the previous publication.
+        attack = report.get("precedingDamage")
+        if not attack or report["incomingCount"] != 2:
+            return None
+        ordinal = attack["sequence"]
+    if (attack.get("caster") and _unit(attack["caster"]) in report["attackers"]
+            and _npc_damage(frame, attack)):
+        return ordinal, attack
+    return None
+
+
 def _selection(frame, attack):
     target = frame["target"]
     if frame.get("targetId") is None:
@@ -256,19 +274,25 @@ class WaypointDefense:
         if report["incoming"]:
             first = self._can_defer
             self._can_defer = False
-            last = report["lastAttack"]
-            trigger = (sampled, last["clock"], report["attackSequence"], clock-last["clock"],
-                       deepcopy(last))
-            directed = (last["kind"] == "damage" and last.get("caster")
-                        and _unit(last["caster"]) in report["attackers"])
-            if directed and (self._sparse or "failureSequence" in report["counters"]):
-                npc = _npc_damage(frame, last)
-                directed = report["combat"] is True and npc
-                if (first and npc and report["combat"] is None
-                        and report["incomingCount"] == 1 and not pending and not self._released):
-                    # Only the first unambiguous damage event can wait for
-                    # combat. Further incoming events cannot extend that wait.
-                    self._deferred = (trigger, _selection(frame, last))
+            sequence, last = report["attackSequence"], report["lastAttack"]
+            defer = False
+            if self._sparse or "failureSequence" in report["counters"]:
+                evidence = incoming_damage(frame, report)
+                if evidence and evidence[0] != sequence and (not self._sparse or pending):
+                    # Never substitute a pair during an existing ready request.
+                    evidence = None
+                if evidence:
+                    sequence, last = evidence
+                directed = evidence is not None and report["combat"] is True
+                # A pair cannot wait for combat or extend a prior trigger.
+                defer = (first and evidence is not None and report["combat"] is None
+                         and report["incomingCount"] == 1 and not pending and not self._released)
+            else:
+                directed = (last["kind"] == "damage" and last.get("caster")
+                            and _unit(last["caster"]) in report["attackers"])
+            trigger = (sampled, last["clock"], sequence, clock-last["clock"], deepcopy(last))
+            if defer:
+                self._deferred = (trigger, _selection(frame, last))
             if not directed:
                 self._attack = None
             elif not pending:

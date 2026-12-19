@@ -104,6 +104,79 @@ class SurvivalAddonTests(unittest.TestCase):
         wire = self.g.RiftReader2SurvivalWire.encode()
         self.assertEqual(decode_frame(wire, NONCE, p)["frame"]["combatLatch"], latch)
 
+    def test_damage_then_avoidance_preserves_both_exact_callbacks_for_one_publication(self):
+        from scripts.physical_combat_watch import CombatWatch
+        from scripts.waypoint_defense import incoming_damage
+        from tests.test_waypoint_defense import TARGET
+
+        self.g.Event.Combat.Block = self.lua.table()
+        self.load_bundle(version="0.5.1")
+        p, a = self.st.playerId, self.st.targetId
+        self.st.units[a].type = "U7EB7DDD94B39589F"
+        self.st.targetId = None
+        self.command("bind " + NONCE)
+        watch = CombatWatch(TARGET, NONCE, p)
+
+        def publish(at):
+            frame = self.observe(at)
+            r = watch.observe(self.g.RiftReader2SurvivalWire.encode(), target=TARGET)
+            return frame, r
+
+        publish(22)
+        for i, kind in enumerate(("miss", "block", "dodge")):
+            start = 23+i
+            self.st.clock = start
+            self.hazard("damage", target=p, caster=a, damage=5)
+            self.st.clock += .05
+            self.hazard(kind, target=p, caster=a)
+            frame, r = publish(start+.1)
+            self.assertEqual((r["incomingCount"], r["attackSequence"]), (2, 2*i+2))
+            self.assertEqual((r["lastAttack"]["kind"], r["lastAttack"]["clock"]), (kind, start+.05))
+            sequence, damage = incoming_damage(frame, r)
+            self.assertEqual((sequence, damage["damage"], damage["clock"], damage["caster"]),
+                             (2*i+1, 5, start, a))
+            frame, r = publish(start+.4)
+            self.assertNotIn("precedingDamage", frame["combatLatch"])
+            self.assertIsNone(incoming_damage(frame, r))
+
+    def test_earlier_damage_cannot_cross_caster_publication_or_third_callback(self):
+        p, a, b = self.st.playerId, self.st.targetId, "u800000000000000B"
+        self.st.units[b] = self.lua.table(id=b, level=40, relation="hostile")
+        self.command("bind " + NONCE)
+        for i, events in enumerate((("damage",), ("miss",), ("damage", "other"),
+                                    ("damage", "dodge", "miss"), ("zero", "dodge"))):
+            for kind in events:
+                self.hazard({"other":"miss", "zero":"damage"}.get(kind, kind),
+                            target=p, caster=b if kind=="other" else a, damage=0 if kind=="zero" else 5)
+            self.assertNotIn("precedingDamage", self.observe(22+i)["combatLatch"])
+
+    def test_optional_damage_shed_first_cannot_reappear_after_overflow(self):
+        p, a = self.st.playerId, self.st.targetId
+        self.sweep_fixture()
+        # Only the first encoding overflows. The rest must retain the
+        # existing ability, counter and latest callback, including on retry.
+        self.lua.execute("""
+            local ref=(...).AbilityReference
+            local original=ref.EncodeJson
+            padded=0
+            ref.EncodeJson=function(f)
+                if f.combatLatch and f.combatLatch.precedingDamage then
+                    padded=padded+1
+                    return string.rep(" ",8192)..original(f)
+                end
+                return original(f)
+            end
+        """, self.private)
+        self.hazard("damage", target=p, caster=a, damage=3)
+        self.hazard("miss", target=p, caster=a)
+        for at in (22, 23):
+            frame = self.observe(at)
+            latch = frame["combatLatch"]
+            self.assertNotIn("precedingDamage", latch)
+            self.assertEqual((latch["attackSequence"], latch["lastAttack"]["kind"]), (2, "miss"))
+            self.assertEqual(frame["sweepingStrike"]["status"], "learned")
+        self.assertEqual(self.g.padded, 1)
+
     def test_mitigated_attempts_latch_but_unrelated_events_do_not(self):
         p, t = self.st.playerId, self.st.targetId
         self.command("bind " + NONCE)

@@ -141,6 +141,19 @@ def _validate(frame, player):
         _check(len(history) <= latch["attackSequence"], "invalid-attacker-count")
     else:
         _check(attack is None and not history, "unexpected-incoming")
+    if "precedingDamage" in latch:
+        earlier = latch["precedingDamage"]
+        _check(isinstance(earlier, dict) and latch["attackSequence"] >= 2
+               and type(earlier["sequence"]) is int and earlier["sequence"] == latch["attackSequence"]-1
+               and earlier["kind"] == "damage" and attack["kind"] in ("dodge", "miss", "block")
+               and "damage" not in attack and _number(earlier["damage"], 0, math.inf) and earlier["damage"] > 0
+               and _number(earlier["clock"], latch["boundAt"], attack["clock"])
+               and _unit(earlier["caster"]) != player and earlier["caster"] == attack["caster"]
+               and earlier["casterStatus"] == attack["casterStatus"] == "observed"
+               and all((k in earlier) == (k in attack) and earlier.get(k) == attack.get(k)
+                       and type(earlier.get(k)) is type(attack.get(k))
+                       for k in ("casterRelation", "casterLevel", "casterPlayer", "casterType")),
+               "invalid-preceding-damage")
     if "outgoingSequence" in latch:
         _outgoing(latch, player, now)
     else:
@@ -180,6 +193,15 @@ def _advance(previous, frame, counters):
            and ("failureSequence" in a) == ("failureSequence" in b), "generation-discontinuity")
     delta = {k: v-a[k] for k, v in counters.items()}
     _check(min(delta.values()) >= 0, "regressed-counter")
+    if "precedingDamage" in b:
+        _check(frame["sequence"] == previous["sequence"]+1 and delta["attackSequence"] == 2
+               and b["precedingDamage"]["clock"] >= prev, "stale-preceding-damage")
+        # Both callbacks came from the same caster, so at most one
+        # distinct attacker could have changed in the two-entry history.
+        latest, older = a.get("latestAttacker"), a.get("previousAttacker")
+        if latest and _unit(latest["caster"]) != _unit(b["lastAttack"]["caster"]):
+            older = latest
+        _check(b.get("previousAttacker") == older, "conflicting-preceding-damage")
     for k, field in CLOCKS.items():
         _check(b[field] >= prev if delta[k] else b.get(field) == a.get(field), "event-clock-changed")
     for k, flag in (("engagementSequence", "playerCombat"), ("deadSequence", "playerDead")):
@@ -314,7 +336,7 @@ class CombatWatch:
         combat, dead = latch.get("playerCombat"), latch.get("playerDead")
         uncertain = bool(counters["uncertainSequence"] or not latch["eventHooksAttached"]
                          or None in (combat, dead, hp, maximum))
-        return dict(baseline=not old, epoch=frame["epoch"], sequence=frame["sequence"],
+        report = dict(baseline=not old, epoch=frame["epoch"], sequence=frame["sequence"],
                     frameTime=frame["frameTime"], skippedFrames=gap, alert=bool(alerts),
                     newEvents=alerts, incoming=bool(incoming), incomingCount=incoming,
                     attackSequence=latch["attackSequence"], lastAttack=deepcopy(latch.get("lastAttack")),
@@ -323,6 +345,9 @@ class CombatWatch:
                     combat=combat, dead=dead, health=hp,
                     healthMax=maximum, uncertain=uncertain, counters=counters, changes=delta,
                     eventHooksAttached=latch["eventHooksAttached"], outgoingAvailable="outgoingSequence" in latch)
+        if "precedingDamage" in latch:
+            report["precedingDamage"] = deepcopy(latch["precedingDamage"])
+        return report
 
     def mark(self):
         """Record the last source generation at an externally verified release."""

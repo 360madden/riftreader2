@@ -155,6 +155,44 @@ class WatchTests(unittest.TestCase):
         self.assertFalse(row["alert"] or row["incoming"])
         self.assertEqual(row["attackers"], [])
 
+    @staticmethod
+    def pair(sequence=2):
+        frame = sample(sequence, 10.25, attacks=((A,10.1), (A,10.2)))
+        latch = frame["combatLatch"]
+        last = latch["lastAttack"]
+        last.update(kind="miss", casterStatus="observed", casterType="U7EB7DDD94B39589F",
+                    casterLevel=12, casterRelation="hostile")
+        latch.update(precedingDamage=dict(last, kind="damage", damage=5, sequence=1, clock=10.1))
+        return frame
+
+    def test_preceding_damage_requires_same_actor_strict_order_and_positive_amount(self):
+        for change in (dict(sequence=True), dict(sequence=2), dict(clock=9.99), dict(clock=10.21),
+                       dict(caster=B), dict(casterStatus="unavailable"), dict(kind="miss"),
+                       dict(casterLevel=11), dict(casterPlayer=True), dict(damage=0), dict(damage=True)):
+            self.setUp()
+            self.observe(sample())
+            f = self.pair()
+            f["combatLatch"]["precedingDamage"].update(change)
+            with self.assertRaisesRegex(ValueError, "preceding-damage"):
+                self.observe(f)
+
+    def test_preceding_damage_needs_exactly_two_new_callbacks_in_one_generation(self):
+        inconsistent = self.pair()
+        inconsistent["combatLatch"]["previousAttacker"] = dict(caster=B, clock=10.1)
+        self.observe(sample())
+        with self.assertRaisesRegex(ValueError, "conflicting-preceding-damage"):
+            self.observe(inconsistent)
+        for prior, pair in ((sample(), self.pair(3)), (sample(attacks=((A,10.),)), self.pair())):
+            self.setUp()
+            self.observe(prior)
+            with self.assertRaisesRegex(ValueError, "stale-preceding-damage"):
+                self.observe(pair)
+        self.setUp()
+        self.observe(sample())
+        self.assertEqual(self.observe(self.pair())["incomingCount"], 2)
+        with self.assertRaisesRegex(ValueError, "stale-preceding-damage"):
+            self.observe(dict(self.pair(3), frameTime=10.5))
+
     def test_unknown_caster_never_inherits_a_retained_id(self):
         self.observe(sample(attacks=[(A, 10)]))
         row = self.observe(sample(2, 10.3, attacks=[(A, 10), (None, 10.1)]))
