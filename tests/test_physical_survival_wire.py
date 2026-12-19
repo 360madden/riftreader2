@@ -208,6 +208,40 @@ class WireTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid-coverage-hint"):
                 scanner.SurvivalWire(TARGET, NONCE, PLAYER, address, coverage_sha256=hint)
 
+    def test_four_noncontiguous_marker_slots_need_all_positive_frames_and_never_chase_a_gap(self):
+        def fake_map():
+            region = self.open.return_value = Bands()
+            region.slots[START+3*scanner.BAND] = bytearray(len(region.data))
+            return region
+        region = fake_map()
+        for band in (-1, 2, 3):
+            region.publish(band, sample())
+        with self.consumer() as reader:
+            self.assertEqual(reader.scope["readableBands"], 4)
+            reader.snapshot()
+            for i, band in enumerate((-1, 3, 0, 2), 1):
+                region.publish(band, sample(10+i, 40+.2*i))
+                self.advance(.2)
+                reader.snapshot()
+                if i < 4:
+                    self.assertIsNone(reader.coverage_sha256)
+            hint = reader.coverage_sha256
+            self.assertRegex(hint, r"^[0-9A-F]{64}$")
+        region = fake_map()
+        with scanner.SurvivalWire(TARGET, NONCE, PLAYER, coverage_sha256=hint) as reader:
+            self.assertEqual(reader.scope["discoveredBands"], 1)
+            self.assertEqual(reader.scope["readableBands"], 4)
+            reader.snapshot()
+            region.publish(1, sample(11, 40.2))
+            region.publish(3, sample(12, 40.4))
+            with self.assertRaisesRegex(ValueError, "sequence-gap"):
+                reader.snapshot()
+        region = fake_map()
+        region.publish(1, sample(11, 40.2))
+        with self.assertRaisesRegex(ValueError, "changed-scope"):
+            with scanner.SurvivalWire(TARGET, NONCE, PLAYER, coverage_sha256=hint):
+                self.fail("omitted current seed")
+
     def test_identical_generation_copies_count_all_matching_bands(self):
         region = self.open.return_value = Bands()
         with self.consumer() as reader:
@@ -428,6 +462,26 @@ class WireTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(scanner.main(args[:-1]+["33"]), 2)
             self.assertEqual(json.loads(output.getvalue())["status"], "blocked")
+
+    def test_long_read_only_survey_uses_private_session_file_and_rejects_oversize(self):
+        with TemporaryDirectory() as temp:
+            path, session = Path(temp)/"target.json", Path(temp)/"nonce"
+            path.write_text(json.dumps(TARGET), encoding="ascii")
+            session.write_text(NONCE, encoding="ascii")
+            def publish(_):
+                self.advance(.2)
+                self.region.place(sample(10+round(self.seconds*5), 40+self.seconds))
+            self.sleep.side_effect = publish
+            args = ["--target", str(path), "--session-file", str(session), "--player-id", PLAYER,
+                    "--samples", "33", "--survey-coverage"]
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(scanner.main(args), 0)
+            self.assertEqual(len(json.loads(output.getvalue())["samples"]), 33)
+            self.assertNotIn(NONCE, output.getvalue())
+            session.write_text(NONCE+" "*100, encoding="ascii")
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(scanner.main(args), 2)
+            self.assertEqual(json.loads(output.getvalue())["reason"], "survival-wire-invalid-session-file")
 
     def test_cli_captures_discovered_hint_before_close_and_prints_after_check(self):
         with TemporaryDirectory() as temp:

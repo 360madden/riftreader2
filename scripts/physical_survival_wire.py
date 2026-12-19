@@ -62,6 +62,17 @@ def _fingerprint(target, nonce, player, first):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest().upper()
 
 
+def _matching_envelopes(seeds, target, nonce, player, hint):
+    # Four complete 16 MiB bands, either contiguous or with exactly one
+    # interior hole. Rediscover all seeds before considering a saved layout.
+    for base in range(max(0, max(seeds)-4), min(seeds)+1):
+        for gap in (4, 1, 2, 3):
+            slots = [base+i for i in range(5) if i != gap]
+            if (seeds.issubset(slots)
+                    and _fingerprint(target, nonce, player, base if gap == 4 else slots) == hint):
+                yield slots
+
+
 def _locations(reader, nonce, player, start_address, *, metrics=None, target=None, hint=None):
     if metrics is None:
         metrics = {}
@@ -86,15 +97,18 @@ def _locations(reader, nonce, player, start_address, *, metrics=None, target=Non
 
     # Lua may place the next generation across a band boundary even when
     # discovery found no retained frame there. Never grow the window again.
-    if hint is None:
+    if hint is None and count == 4 and max(seeds)-min(seeds) == 4:
+        # All four slots were positively observed at discovery. Spare budget
+        # is zero. A generation in the fifth slot must still stop this stream.
+        bands = sorted(seeds)
+    elif hint is None:
         bands = sorted({seed+step for seed in seeds for step in (-1, 0, 1)})
     else:
         # A sparse publication can leave both outer allocations empty during
         # a new discovery. Never discard a current seed to fit a prior hint.
-        fits = [i for i in range(max(0, max(seeds)-3), min(seeds)+1)
-                if _fingerprint(target, nonce, player, i) == hint]
+        fits = list(_matching_envelopes(seeds, target, nonce, player, hint))
         _require(len(fits) == 1, "changed-scope")
-        bands = list(range(fits[0], fits[0]+4))
+        bands = fits[0]
         metrics.update(mode="rediscovered", coverageSha256=hint)
     regions = reader.readable_private_regions()
     _require(isinstance(regions, (list, tuple)) and len(regions) <= 100000, "invalid-regions")
@@ -225,10 +239,17 @@ class SurvivalWire:
     def coverage_sha256(self):
         """Identify a four-band range visited by advancing generations in this binding."""
         seen = self._observed_bands
-        if (not self._active or self._start_address is not None or self._count < 3
-                or not seen or max(seen)-min(seen) != 3):
+        if not self._active or self._start_address is not None or self._count < 3 or not seen:
             return None
-        return _fingerprint(self._target, self._session, self._player, min(seen))
+        width = max(seen)-min(seen)
+        if len(seen) == 4 and width == 4:
+            layout = sorted(seen)
+        elif width == 3:
+            layout = min(seen)
+        else:
+            return None
+        digest = _fingerprint(self._target, self._session, self._player, layout)
+        return digest if self._hint in (None, digest) else None
 
     def _pin(self):
         target = self._target
@@ -328,22 +349,32 @@ class SurvivalWire:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True, type=Path)
-    parser.add_argument("--session-id", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--session-id")
+    source.add_argument("--session-file", type=Path, help="Current binding on this host")
     parser.add_argument("--player-id", required=True)
     parser.add_argument("--start-address", help="Explicit 64 MiB window. Otherwise use bounded discovery.")
     parser.add_argument("--coverage-sha256", help="A four-band hint from advancing frames on this binding")
     parser.add_argument("--samples", type=int, default=3)
+    parser.add_argument("--survey-coverage", action="store_true",
+                        help="Read up to 256 consecutive frames to observe a stable four-band layout")
     args = parser.parse_args(argv)
     consumer = None
     try:
-        _require(2 <= args.samples <= 32, "sample-count")
+        _require(2 <= args.samples <= (256 if args.survey_coverage else 32), "sample-count")
         with args.target.open("rb") as stream:
             data = stream.read(MIB + 1)
         _require(len(data) <= MIB, "oversized-target")
         config = json.loads(data, object_pairs_hook=live._strict_object)
         target = config.get("target", config)
         samples = []
-        consumer = SurvivalWire(target, args.session_id, args.player_id, args.start_address,
+        session = args.session_id
+        if args.session_file is not None:
+            with args.session_file.open("rb") as stream:
+                raw = stream.read(129)
+            _require(len(raw) <= 128, "invalid-session-file")
+            session = raw.decode("ascii").strip()
+        consumer = SurvivalWire(target, session, args.player_id, args.start_address,
                                 coverage_sha256=args.coverage_sha256)
         with consumer:
             for _ in range(args.samples):
