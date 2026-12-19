@@ -1,6 +1,8 @@
 """Bounded heading decisions for the physical waypoint prototype; no input."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import math
+
+from scripts.movement_controller import Position, planar_distance
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,32 @@ def choose_turn(current, target, rates, *, trim=False):
     if abs(error) <= 4 and abs(error - rate * hold) >= abs(error) - .5:
         return None  # The minimum pulse would not usefully improve this alignment.
     return TurnAction(key, hold, error)
+
+
+def approach_plan(position, current, station, rates):
+    """Choose one turn-only or walking stage for a checked lane endpoint.
+
+    Reserve the full motion budget for alignment when the initial turn
+    would saturate a 150 ms pulse. Even a reversal authorizes only one
+    bounded turn. Every subsequent decision needs a new observation.
+    """
+    if (not all(isinstance(p, Position) for p in (position, station))
+            or not all(type(v) in (float, int) and math.isfinite(v)
+                       for v in (current, *asdict(position).values(), *asdict(station).values()))
+            or not -180 <= current <= 180
+            or not .30 < planar_distance(position, station) <= 3.25
+            or abs(station.y-position.y) > 1.5):
+        raise ValueError("invalid local approach")
+    if (not isinstance(rates, dict) or any(type(rates.get(k)) not in (float, int) for k in ("a", "d"))
+            or not (.05 <= rates["a"] <= .5 and -.5 <= rates["d"] <= -.05)):
+        raise ValueError("invalid approach turning calibration")
+    aim = math.degrees(math.atan2(station.x-position.x, station.z-position.z))
+    error = heading_error(aim, current)
+    turn = choose_turn(current, aim, rates)
+    separate = abs(error) > 35 or (turn is not None and turn.hold_ms == 150)
+    heading = heading_error(current + math.copysign(90., error), 0) if abs(error) > 90 else aim
+    return dict(action="face" if separate else "walk", heading=heading,
+                aimDegrees=aim, station=asdict(station))
 
 
 def damp_lane_turn(action, current, target, lane):

@@ -25,6 +25,7 @@ from scripts import physical_rift, physical_waypoints as wp
 from scripts.capture_physical_telemetry_zone import native_zone
 from scripts.physical_defense_window import DefenseWindow, DefenseError, _check, _load, last_input, verified_review
 from scripts.survival_live import _strict_object
+from scripts.waypoint_heading import approach_plan
 from scripts.waypoint_motion_interlock import validate_release
 from scripts.waypoint_terrain_feedback import TerrainFeedback
 
@@ -257,9 +258,10 @@ def _goal(adapter, start, goal, angle):
     adapter.desired = angle
 
 
-def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lane=False):
+def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lane=False, approach=False):
     """Run one stage under a current authorization. Arrival never starts another."""
-    _check(type(damp_lane) is bool and (not damp_lane or goal is not None), "lane-requires-station")
+    _check(type(approach) is bool and (not approach or (goal is None and angle is None)), "mixed-approach")
+    _check(type(damp_lane) is bool and (not damp_lane or goal is not None or approach), "lane-requires-station")
     with ThreadPoolExecutor(max_workers=1) as pool:
         gate = MotionGate(window, pool)
         adapter.attach(gate, terrain)
@@ -274,15 +276,24 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         start = wp.read_stationary(adapter, gate)
         _verify_player(start, window.last.frame, window.key)
         _check(wp.planar_distance(start.position, terrain.origin) <= .30, "unexpected-start")
+        details = {}
+        if approach:
+            station = terrain.goal(terrain.length)
+            plan = approach_plan(start.position, start.bearing, station, adapter.turn_rates())
+            details["approach"] = plan
+            if plan["action"] == "face":
+                angle, damp_lane = plan["heading"], False
+            else:
+                goal = station
         _goal(adapter, start, goal, angle)
         _save(window.root / "start.json",
               dict(start=asdict(start), goal=asdict(goal) if goal is not None else None,
                    heading=adapter.desired, zone=zone_read, binding=adapter.binding, laneTurnDamping=damp_lane,
-                   review=window.review["imageSha256"], terrain=terrain.model))
+                   review=window.review["imageSha256"], terrain=terrain.model, **details))
         gate.idle()
         if not window.defend:
             return dict(status="observed-only", start=asdict(start.position), bearing=start.bearing,
-                        heading=adapter.desired, inputSent=False)
+                        heading=adapter.desired, inputSent=False, **details)
         budget = wp.TripBudget(time.monotonic())
         if goal is None:
             final, turns = wp.align_heading(adapter, angle, start, gate, gate, budget, log, focus=False)
@@ -303,8 +314,8 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         gate.check()
         _verify_player(adapter.latest, window.last.frame, window.key)
         gate.idle()
-        return {k: result[k] for k in ("status", "position", "bearing", "pulses", "distance",
-                                       "headingError", "allPulsesReleased") if k in result}
+        return dict(details, **{k: result[k] for k in ("status", "position", "bearing", "pulses", "distance",
+                                                 "headingError", "allPulsesReleased") if k in result})
 
 
 def main(argv=None):
@@ -336,6 +347,8 @@ def main(argv=None):
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--turn-to", type=float)
     action.add_argument("--station", type=float)
+    action.add_argument("--approach", action="store_true",
+                        help="Choose one turn-only or walking stage toward the lane end from the fresh pose")
     parser.add_argument("--damp-lane-turn", action="store_true",
                         help="Shorten a small first correction across the surveyed lane by up to 8 ms")
     parser.add_argument("--execute", action="store_true", help="Execute this single reviewed movement stage")
@@ -343,8 +356,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.execute != args.defend:
         parser.error("Supply both --execute and --defend or neither for a read-only preflight")
-    if args.damp_lane_turn and args.station is None:
-        parser.error("--damp-lane-turn applies only to --station")
+    if args.damp_lane_turn and args.station is None and not args.approach:
+        parser.error("--damp-lane-turn requires --station or --approach")
     try:
         _check(0 < args.lane_length <= 4 and math.isfinite(args.lane_bearing), "invalid-lane")
         refs = [(Path(path), pin) for path, pin in args.reference]
@@ -363,7 +376,7 @@ def main(argv=None):
                            physical_rift._native_reader_path().absolute(), review, defend=args.defend,
                            coverage_sha256=args.coverage_sha256, local_1182=args.local_identity_1182) as window:
             result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to,
-                               damp_lane=args.damp_lane_turn)
+                               damp_lane=args.damp_lane_turn, approach=args.approach)
         _check(not window.stream.hazardous, "post-action-hazard")
         print(json.dumps(dict(result, STOP=True, automaticResume=False, navigationQualified=False)))
         return 0

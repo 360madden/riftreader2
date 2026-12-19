@@ -15,7 +15,7 @@ from scripts import replay_physical_defense as defense, replay_physical_telemetr
 from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import MovementAction, Position, planar_distance
 from scripts.replay_physical_defense import check, ticks
-from scripts.waypoint_heading import choose_turn, damp_lane_turn
+from scripts.waypoint_heading import approach_plan, choose_turn, damp_lane_turn
 from scripts import waypoint_seam_reference as seam, waypoint_watch_reference as watch
 from scripts.waypoint_terrain_feedback import TerrainFeedback
 from scripts.waypoint_west_reference import DIRECT, PROJECTION
@@ -154,6 +154,15 @@ def _lane_reader(patch):
     return lane
 
 
+def _approach(start, pose, guard, rates):
+    station = guard.goal(guard.length)
+    plan = approach_plan(pose.position, pose.bearing, station, rates)
+    _same(start["approach"], plan, "changed approach")
+    _same(start["goal"], asdict(station) if plan["action"] == "walk" else None, "approach station")
+    check(start["heading"] == plan["heading"] and (plan["action"] == "walk"
+          or start["laneTurnDamping"] is False), "approach heading")
+
+
 def _steering(start, poses, actions, rates):
     """Replay a fresh stage's untrimmed alignment and its first-turn option."""
     enabled = start.get("laneTurnDamping", False)
@@ -220,8 +229,10 @@ def _stage(folder, basis, lane):
     poses, windows, poses_sha = _poses(folder, identity, key, guard, ticks(info["sampledAtUtc"]))
     turn = start["goal"] is None
     actions = result["actions"]
+    approach = "approach" in start
+    kind = "approach" if approach else "turn" if turn else "leg"
     check(len(poses) == len(actions)+(4 if turn else 6) and 1 <= len(actions) <= 5
-          and turn == folder.name.startswith("stage-turn"), "unexpected stage or pose count")
+          and folder.name.startswith("stage-"+kind), "unexpected stage or pose count")
     idle = [ticks(x["receipt"]["sampledAtUtc"]) for x in doc["inputs"]]
     check(len(idle) == len(actions)+3 and idle[0] < ticks(info["startedAtUtc"])
           and windows[1][1] < idle[1] and windows[-1][1] < idle[-1], "stage time bracket")
@@ -241,6 +252,9 @@ def _stage(folder, basis, lane):
               and result["calibrationBinding"] == binding, "wrong goal")
     rates = {k: basis["turnCalibrationCandidate"]["rates"][k]["degreesPerMillisecondCandidate"]
              for k in ("a", "d")}
+    if approach:
+        check("laneTurnDamping" in start and movement["handoffsRecorded"], "incomplete approach")
+        _approach(start, poses[1], guard, rates)
     requests = _steering(start, poses, actions, rates)
     traces, yaw, files = [], [], set()
     for i, entry in enumerate(actions, 1):
@@ -307,6 +321,8 @@ def _stage(folder, basis, lane):
                    minimumObstacleXZ=model["minimumObstacleXZ"], floorLower=model["modeledFloorLowerBound"],
                    receiptsSha256=receipt_sha, observationsSha256=review["observationsSha256"],
                    posesSha256=poses_sha, startSha256=start_sha, resultSha256=result_sha, settledSha256=settle_sha)
+    if approach:
+        metrics["approach"] = start["approach"]
     if "directWestSha256" in model:
         metrics["directWestSha256"] = PROJECTION
     if "directSeamSha256" in model:
@@ -325,7 +341,7 @@ def replay(directory, stages):
 
     rows, previous = [], None
     for name in stages:
-        check(re.fullmatch(r"stage-(?:leg|turn)[0-9]{2,}[a-z0-9-]*", name)
+        check(re.fullmatch(r"stage-(?:leg|turn|approach)[0-9]{2,}[a-z0-9-]*", name)
               and not (directory/name).is_symlink(), "invalid stage name")
         row, owner, poses, begin, end = _stage(directory/name, basis, lane)
         if previous:

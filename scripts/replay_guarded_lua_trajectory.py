@@ -100,6 +100,7 @@ def _pulse(rows, action, guard, anchor, goal, before, after, maximum):
 def _leg(folder, basis, lane):
     # Reuse the full pose, native receipt, survival, identity and floor audit.
     stage, _, poses, _, _ = course._stage(folder, basis, lane)
+    check(stage["traces"], "expected completed walking stage")
     start, _ = course.load(folder/"start.json", stage["startSha256"])
     result, _ = course.load(folder/"result.json", stage["resultSha256"])
     raw = (folder/"observations.jsonl").read_bytes()
@@ -137,7 +138,7 @@ def replay(directory, stages):
 
     legs = []
     for name in stages:
-        check(re.fullmatch(r"stage-leg[0-9]{2,}[a-z0-9-]*", name)
+        check(re.fullmatch(r"stage-(?:leg|approach)[0-9]{2,}[a-z0-9-]*", name)
               and not (directory/name).is_symlink(), "invalid leg")
         legs.append(_leg(directory/name, basis, lane))
     check(len({leg["observationsSha256"] for leg in legs}) == len(legs), "duplicate observation log")
