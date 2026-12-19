@@ -102,6 +102,61 @@ class CheckpointTests(unittest.TestCase):
         with patch.object(cp, "TIP", (.305, 10., 1.)), self.assertRaisesRegex(ValueError, "bridge"):
             cp.locate([ROW], p, interior=True)
 
+    def test_reacquire_keeps_the_whole_disk_on_one_side_of_the_boundary(self):
+        for z, interior in ((0., False), (.289482, False), (.29, False), (.310001, True), (1., True)):
+            row, selected = cp.reacquire([ROW], Position(0., 10., z))
+            self.assertIs(row, ROW)
+            self.assertIs(selected, interior)
+        # Ordinary anchor matching tests the center only. A rejected disk
+        # must never fall through to an interior match.
+        self.assertIs(cp.locate([ROW], Position(0., 10., .291778)), ROW)
+        with patch.object(cp, "locate", side_effect=AssertionError):
+            for z in (.290001, .291778, .30, .305, .31):
+                with self.subTest(z=z), self.assertRaisesRegex(ValueError, "anchor disk"):
+                    cp.reacquire([ROW], Position(0., 10., z))
+        for x, z in ((.291778, 1.), (0., 1.69), (0., 2.), (1., 1.)):
+            with self.assertRaises(ValueError):
+                cp.reacquire([ROW], Position(x, 10., z))
+
+    def test_reacquire_rejects_overlaps_bad_guides_and_bridge_proximity(self):
+        origin = Position(*ROW["origin"])
+        crossing = dict(ROW, origin=[-1., 10., 0.], goalXYZ=[1., 10., 0.], bearing=90.)
+        nearby = dict(ROW, origin=[.305, 10., 0.], goalXYZ=[.305, 10., 2.])
+        for rows in ([], [ROW, ROW], [ROW, crossing], [ROW, nearby], [{}], [dict(ROW, mode="unknown")],
+                     [dict(ROW, bearing=90.)], [dict(ROW, index=True)], [dict(ROW, distanceXZ=math.nan)]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                cp.reacquire(rows, origin)
+        for displaced in (None, Position(math.nan, 0., 0.), Position(True, 10., 0.)):
+            with self.assertRaises(ValueError):
+                cp.reacquire([ROW], displaced)
+        with patch.object(cp, "TIP", (.305, 10., 0.)), self.assertRaisesRegex(ValueError, "bridge stopped"):
+            cp.reacquire([ROW], origin)
+
+    def test_reacquire_cli_rechecks_the_selected_model_and_never_resumes(self):
+        terrain = guard()
+        terrain.check.return_value = dict(heightBound=.01)
+        base = [str(ROOT), "--reacquire", "--at", "0", "10"]
+        with patch.object(cp, "checkpoints", return_value=[ROW]), \
+                patch.object(cp, "TerrainFeedback", return_value=terrain) as build:
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                cp.main([*base, "1", "--interior"])
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(cp.main([*base, ".291778"]), 1)
+            self.assertNotIn("checkpoint", json.loads(out.getvalue()))
+            build.assert_not_called()
+            for z, interior in ((".289482", False), ("1", True)):
+                with redirect_stdout(StringIO()) as out:
+                    self.assertEqual(cp.main([*base, z]), 0)
+                report = json.loads(out.getvalue())
+                self.assertIs(report["interior"], interior)
+                self.assertEqual("projection" in report, interior)
+                self.assertEqual(report["checkpoint"], cp.confirm(ROW, terrain))
+                self.assertTrue(report["STOP"] and report["reacquire"])
+                self.assertFalse(report["automaticResume"] or report["executionEligible"] or report["inputSent"])
+            with patch.object(cp, "select", return_value=(terrain, {})), redirect_stdout(StringIO()) as out:
+                self.assertEqual(cp.main([*base, "1"]), 1)
+            self.assertIn("changed Watch checkpoint", json.loads(out.getvalue())["reason"])
+
     def test_interior_cli_keeps_full_envelope_goal_and_stopped_status(self):
         terrain = guard()
         terrain.check.return_value = dict(along=1., lateral=.1)
@@ -239,6 +294,7 @@ class ArchiveTests(unittest.TestCase):
         for row in rows:
             # Position matching uses only XZ. The caller still has to check Y.
             x, y, z = row["origin"]
+            self.assertEqual(cp.reacquire(rows, Position(x, y, z)), (row, False))
             angle = math.radians(row["bearing"])
             s, c = math.sin(angle), math.cos(angle)
             length = row["distanceXZ"]
@@ -246,6 +302,9 @@ class ArchiveTests(unittest.TestCase):
                 for side in (-.289, 0., .289):
                     point = Position(x+along*s+side*c, y, z+along*c-side*s)
                     self.assertIs(cp.locate(rows, point, interior=True), row)
+                    self.assertEqual(cp.reacquire(rows, point), (row, True))
+        with self.assertRaisesRegex(ValueError, "bridge stopped"):
+            cp.reacquire(rows, Position(*cp.TIP))
 
     @unittest.skipUnless((ROOT/wide.FLOOR).is_file(), "LEGION wide terrain unavailable")
     def test_bypass_interior_cli_and_geometry_veto(self):

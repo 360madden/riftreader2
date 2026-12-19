@@ -1,11 +1,13 @@
 """Find one surveyed lane from an observed LEGION position, stopping before the bridge.
 
-python -B -m scripts.waypoint_watch_checkpoint PATCH_DIR --at X Y Z [--interior] [--seam-detour | --west-bypass]
+python -B -m scripts.waypoint_watch_checkpoint PATCH_DIR --at X Y Z
+    [--interior | --reacquire] [--seam-detour | --west-bypass]
 
 The first West connector starts at the last surveyed leg 22 station. The
 western bypass turns directly from its end. Matching a lane is spatial
 evidence only. Never infer prior progress or resume a run.
 Use --interior only for a new review from strictly inside a single lane.
+Use --reacquire to distinguish a full anchor disk from a strict interior.
 """
 import argparse
 import json
@@ -239,6 +241,38 @@ def locate(rows, position, *, interior=False):
     return matches[0]
 
 
+def reacquire(rows, position):
+    """Classify a fresh position only. Never retry a rejected anchor as a lane."""
+    _check_position(position)
+    radius = ARRIVAL+RADIAL
+    if planar_distance(Position(*TIP), position) <= radius:
+        raise ValueError("end of Watch approach, bridge stopped")
+    if not isinstance(rows, (list, tuple)) or not rows:
+        raise ValueError("invalid Watch guides")
+    anchor, touching = None, []
+    for i, row in enumerate(rows):
+        if (not isinstance(row, dict) or not row.keys() >= set(FIELDS)
+                or row["mode"] not in ("west", "seam", "watch")
+                or type(row["index"]) is not int or row["index"] < 1):
+            raise ValueError("invalid Watch guide")
+        p = _project(row, position)
+        distance = planar_distance(Position(*row["origin"]), position)
+        if distance <= radius:
+            if anchor is not None or distance+RADIAL > ARRIVAL:
+                raise ValueError("ambiguous Watch anchor disk")
+            anchor = i
+        if (planar_distance(Position(*row["goalXYZ"]), position) <= radius
+                or (min(p["along"], p["remaining"]) >= 0 and abs(p["lateral"]) <= radius)):
+            touching.append(i)
+    if anchor is None:
+        return locate(rows, position, interior=True), True
+    row = locate(rows, position)
+    # Only the incoming and outgoing guides may meet at this station.
+    if any(i != anchor and (i != anchor-1 or rows[i]["goalXYZ"] != row["origin"]) for i in touching):
+        raise ValueError("ambiguous Watch anchor crossing")
+    return row, False
+
+
 def confirm(row, terrain, *, seam_detour=False, west_bypass=False):
     """Cross-check the fresh terrain reconstruction against the selected lane."""
     _variant(seam_detour, west_bypass)
@@ -308,7 +342,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--at", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"))
-    parser.add_argument("--interior", action="store_true", help="review a new start strictly inside one guide")
+    entry = parser.add_mutually_exclusive_group()
+    entry.add_argument("--interior", action="store_true", help="review a new start strictly inside one guide")
+    entry.add_argument("--reacquire", action="store_true",
+                       help="classify a full anchor disk or unique interior for a new review only")
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--seam-detour", action="store_true", help="use the pinned alternate seam before the bridge")
     variant.add_argument("--west-bypass", action="store_true", help="use the 16-guide western seam before the bridge")
@@ -316,16 +353,24 @@ def main(argv=None):
     result = dict(schema="rr2.stopped-watch-checkpoint/1", host="LEGION", automaticResume=False, **LIMITS)
     if args.interior:
         result["interior"] = True
+    if args.reacquire:
+        result["reacquire"] = True
     if args.seam_detour:
         result["seamDetour"] = True
     if args.west_bypass:
         result["westBypass"] = True
     try:
         position = Position(*args.at)
-        terrain, checkpoint = select(args.root, position, interior=args.interior, seam_detour=args.seam_detour,
-                                     west_bypass=args.west_bypass)
+        options = dict(seam_detour=args.seam_detour, west_bypass=args.west_bypass)
+        interior = args.interior
+        if args.reacquire:
+            matched, interior = reacquire(checkpoints(args.root, **options), position)
+            result["interior"] = interior
+        terrain, checkpoint = select(args.root, position, interior=interior, **options)
+        if args.reacquire and confirm(matched, terrain, **options) != checkpoint:
+            raise ValueError("changed Watch checkpoint")
         row = terrain.model
-        if args.interior:
+        if interior:
             result["projection"] = interior_projection(row, position)
         result.update(status="matched", checkpoint=checkpoint, observation=terrain.check(position),
                       **{k: row[k] for k in ("origin", "goalXYZ", "bearing", "distanceXZ",
