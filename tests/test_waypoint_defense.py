@@ -1,0 +1,274 @@
+"""Synthetic, decision-only tests. No reader, desktop, action or subprocess."""
+from datetime import datetime, timedelta, timezone
+import unittest
+
+from scripts import waypoint_defense as policy
+from tests.test_physical_combat_watch import A, B, sample
+from tests.test_survival_live import NONCE, PLAYER, wire
+
+TARGET = dict(hostName="LEGION", executablePath=r"C:\Game\rift_x64.exe", hwnd=7,
+              processId=42, processStartUtcTicks="639332836167806083", executableSha256=policy.BUILD_1182)
+UTC = datetime(2026, 12, 20, tzinfo=timezone.utc)
+ABILITY = "A1234567890ABCDE0"
+
+
+class DefenseTests(unittest.TestCase):
+    def setUp(self):
+        self.p = policy.WaypointDefense(TARGET, NONCE, PLAYER, 100)
+        self.w = policy.CombatWatch(TARGET, NONCE, PLAYER)
+        self.clock = 9.75
+        self.sequence = 0
+        self.attacks = []
+        self.events = []
+        self.marker = None
+        self.transition = None
+
+    def native(self, sent=False, **changes):
+        target = dict(machineName="LEGION", isForeground=True, windowHandle="0x7",
+                      executablePath=TARGET["executablePath"], processId=42,
+                      processStartUtcTicks=int(TARGET["processStartUtcTicks"]),
+                      executableSha256=policy.BUILD_1182.lower())
+        data = dict(status="completed" if sent else "ready", operation="defend-4", target=target,
+                    playerKey=str(int(PLAYER[1:],16)), selectedTargetKeyBefore="0", health=100,
+                    maximumHealth=100, combat=True, sampledAtUtc=self.utc(.1 if sent else .05).isoformat(),
+                    inputSent=sent, keyDownInserted=sent, releaseSucceeded=True, desktopInputsDown=[],
+                    holdMilliseconds=40, responseVerified=False)
+        return dict(data, **changes)
+
+    def utc(self, delay):
+        return UTC + timedelta(seconds=self.clock + delay)
+
+    def read(self, *, combat=True, incoming=False, hit=False, hp=100, delay=.25, edit=None,
+             forge=None, age=0., change_hit=None, host_lag=0.):
+        self.clock += delay
+        self.sequence += 1
+        if incoming:
+            self.attacks.append((A, self.clock-.1))
+        if hit:
+            self.events.append(self.clock-.03)
+        frame = sample(self.sequence, self.clock, attacks=self.attacks)
+        frame["player"].update(combat=combat, health=hp, power=40)
+        frame["sweepingStrike"] = dict(status="learned", abilityId=ABILITY, abilityName="Sweeping Strike",
+            readiness="candidate", sampledAt=self.clock, catalogAt=self.clock,
+            currentCooldownRemaining=0, currentCooldownExpired=True, currentCooldownPaused=False,
+            outOfRange=False, passive=False, unusable=False, costPower=20)
+        latch = frame["combatLatch"]
+        if combat and self.transition is None:
+            self.transition = self.clock
+        if self.transition is not None:
+            latch.update(playerCombat=combat, engagementSequence=1, lastEngagementClock=self.transition)
+        if self.events:
+            seq = len(self.events)
+            latch.update(outgoingSequence=seq, lastOutgoing=dict(caster=PLAYER, target=B, relation="hostile",
+                damage=1, abilityId=ABILITY, abilityName="Sweeping Strike", targets={B:True},
+                distinctTargets=1, targetOverflow=False, firstSequence=seq, sequence=seq,
+                firstClock=self.events[-1], clock=self.events[-1]))
+        if edit:
+            edit(frame)
+        report = self.w.observe(wire(frame), target=TARGET)
+        evidence = self.w.hits(self.marker, ability_id=ABILITY) if self.marker else None
+        if change_hit:
+            change_hit(evidence)
+        if forge:
+            forge(report)
+        answer = self.p.update(report, frame, sampled_at=self.clock+host_lag,
+                               now=self.clock+host_lag+age, hit=evidence)
+        if answer["action"] != "wait-hit":
+            self.marker = None
+        self.assertFalse(answer["inputSent"] or answer["executionEligible"] or answer["automaticResume"])
+        return answer["action"]
+
+    def release(self, **changes):
+        return self.p.released(self.native(**changes), now=self.clock+.08, utc_now=self.utc(.08))
+
+    def onset(self, **changes):
+        self.assertEqual(self.read(combat=False), "watch")
+        self.assertEqual(self.read(incoming=True, **changes), "release-motion")
+
+    def strike(self):
+        request = self.release()
+        self.assertEqual(request["action"], "strike", request)
+        self.assertEqual((request["key"], request["abilityId"], request["holdMilliseconds"]),
+                         ("4", ABILITY, 40))
+        result = self.p.receipt(self.native(True), now=self.clock+.15, utc_now=self.utc(.15))
+        self.assertEqual(result["action"], "wait-hit", result)
+        self.marker = self.w.mark()
+
+    def test_historical_attack_or_only_hp_or_combat_never_initiates(self):
+        self.assertEqual(self.read(incoming=True), "release-motion")
+        self.assertEqual(self.release()["action"], "wait")
+        self.assertEqual(self.read(hp=80), "wait")
+        self.assertEqual(self.read(incoming=True), "preflight")
+        self.strike()
+
+    def test_only_known_direct_damage_can_trigger(self):
+        for unknown in (True, False):
+            self.setUp()
+            def edit(f):
+                latch = f["combatLatch"]
+                if unknown:
+                    del latch["lastAttack"]["caster"]
+                    del latch["latestAttacker"]
+                else:
+                    latch["lastAttack"]["kind"] = "miss"
+            self.onset(edit=edit)
+            self.assertEqual(self.release()["action"], "wait")
+            self.assertEqual(self.p.attempts, 0)
+
+    def test_manual_stop_death_unknown_and_gap_latch_permanently(self):
+        self.onset()
+        self.assertTrue(self.p.stop()["releaseAll"])
+        self.assertEqual(self.release()["action"], "halt")
+        self.setUp()
+        self.assertEqual(self.read(hp=0), "halt")
+        self.assertEqual(self.read(hp=100), "halt")
+        self.setUp()
+        self.assertEqual(self.read(combat=False), "watch")
+        self.assertEqual(self.read(incoming=True, delay=.61), "halt")
+        self.setUp()
+        self.assertEqual(self.read(combat=False, age=.61), "halt")
+        self.setUp()
+        def hide(f):
+            f["player"].pop("combat")
+            latch = f["combatLatch"]
+            latch.pop("playerCombat")
+            latch.update(playerCombatObserved=False, uncertainSequence=1)
+        self.assertEqual(self.read(edit=hide), "halt")
+
+    def test_missing_motion_release_blocks_and_rejected_native_receipts_latch(self):
+        self.onset()
+        self.assertEqual(self.read(incoming=True), "halt")
+        for change in (dict(combat=False), dict(combat=1), dict(health=0), dict(releaseSucceeded=False),
+                       dict(desktopInputsDown=["w"]), dict(operation="other"), dict(inputSent=True),
+                       dict(keyDownInserted=True), dict(holdMilliseconds=80), dict(playerKey="1"),
+                       dict(target=dict(self.native()["target"], isForeground=False)),
+                       dict(target=dict(self.native()["target"], processStartUtcTicks=2)),
+                       dict(sampledAtUtc=UTC.isoformat())):
+            with self.subTest(change=change):
+                self.setUp()
+                self.onset()
+                self.assertEqual(self.release(**change)["action"], "halt")
+                self.assertEqual(self.release()["action"], "halt")
+
+    def test_ability_evidence_is_current_and_explicit(self):
+        for change in (dict(abilityName="Strike"), dict(status="absent"), dict(readiness="unknown"),
+                       dict(outOfRange=None), dict(currentCooldownRemaining=True),
+                       dict(passive=True), dict(costPower=100), dict(sampledAt=0)):
+            self.setUp()
+            self.onset(edit=lambda f: f["sweepingStrike"].update(change))
+            self.assertEqual(self.release()["action"], "halt")
+        self.setUp()
+        edit = lambda f: f["sweepingStrike"].update(readiness="blocked")
+        self.onset(edit=edit)
+        self.assertEqual(self.release()["action"], "wait")
+        for _ in range(4):
+            self.assertEqual(self.read(edit=edit), "wait")
+        self.assertEqual(self.read(), "wait")  # attack expired
+
+    def test_unverified_release_or_hit_cannot_unlock_repetition(self):
+        self.onset()
+        self.release()
+        result = self.p.receipt(self.native(True, keyDownInserted=False),
+                                now=self.clock+.15, utc_now=self.utc(.15))
+        self.assertEqual(result["action"], "halt")
+        self.setUp()
+        self.onset()
+        self.strike()
+        self.assertEqual(self.read(change_hit=lambda h: h.update(candidate=True)), "halt")
+        self.setUp()
+        self.onset()
+        self.strike()
+        for _ in range(8):
+            self.assertEqual(self.read(incoming=True), "wait-hit")
+        self.assertEqual(self.read(incoming=True), "halt")
+
+    def test_receipts_must_follow_their_boundary_and_keep_the_same_selection(self):
+        self.onset()
+        # Still inside 600 ms but from before the attack observation.
+        self.assertEqual(self.release(sampledAtUtc=self.utc(-.02).isoformat())["action"], "halt")
+        for changes in (dict(selectedTargetKeyBefore="7"),
+                        dict(sampledAtUtc=self.utc(.06).isoformat())):
+            self.setUp()
+            self.onset()
+            self.assertEqual(self.release()["action"], "strike")
+            result = self.p.receipt(self.native(True, **changes), now=self.clock+.15, utc_now=self.utc(.15))
+            self.assertEqual(result["action"], "halt")
+
+    def test_pre_release_frame_cannot_confirm_a_hit(self):
+        self.onset()
+        self.strike()
+        self.assertEqual(self.read(hit=True, delay=.10, age=.10), "halt")
+
+    def test_source_age_and_host_preflight_delay_accumulate(self):
+        self.assertEqual(self.read(combat=False), "watch")
+        def early_attack(f):
+            for key in ("lastAttack", "latestAttacker"):
+                f["combatLatch"][key]["clock"] = f["frameTime"]-.50
+        self.assertEqual(self.read(incoming=True, delay=.55, edit=early_attack), "release-motion")
+        result = self.p.released(self.native(sampledAtUtc=self.utc(.53).isoformat()),
+                                 now=self.clock+.55, utc_now=self.utc(.55))
+        self.assertEqual(result["reason"], "incoming-expired")
+        self.assertEqual(self.p.attempts, 0)
+
+    def test_attack_ticks_backdate_the_event_and_round_older(self):
+        self.onset()
+        result = self.release()
+        self.assertAlmostEqual(result["attackAgeSeconds"], .18)
+        actual = self.utc(-.10) - datetime(1, 1, 1, tzinfo=timezone.utc)
+        ticks = ((actual.days*86400+actual.seconds)*1_000_000+actual.microseconds)*10
+        self.assertIn(result["attackTicksCandidate"], (ticks-1, ticks))
+
+    def test_slow_source_clock_does_not_refresh_the_initial_attack(self):
+        self.onset(edit=lambda f: f["sweepingStrike"].update(readiness="blocked"))
+        self.assertEqual(self.release()["action"], "wait")
+        self.assertEqual(self.read(host_lag=.3), "preflight")
+        # First observation age .10 + .55 host delay + .38 preflight > 1s.
+        # The latest Lua frame alone would give only .35 + .38.
+        result = self.p.released(self.native(sampledAtUtc=self.utc(.64).isoformat()),
+                                 now=self.clock+.68, utc_now=self.utc(.68))
+        self.assertEqual(result["reason"], "incoming-expired")
+
+    def test_receipt_missing_or_report_from_different_process_halts(self):
+        self.onset()
+        self.release()
+        self.assertEqual(self.read(), "halt")
+        self.setUp()
+        def wrong_process(result):
+            result["sourceIdentitySha256"] = "A"*64
+        self.assertEqual(self.read(forge=wrong_process), "halt")
+
+    def test_verified_attack_then_stable_recovery_only_replans(self):
+        self.onset()
+        self.strike()
+        self.assertEqual(self.read(hit=True), "wait")
+        self.assertEqual(self.read(combat=False, hp=90), "wait")
+        for _ in range(4):
+            self.assertEqual(self.read(combat=False), "wait")
+        self.assertEqual(self.read(combat=False), "replan")
+        self.assertEqual(self.read(combat=False), "replan")
+
+    def test_fixed_attempt_cap_requires_separate_fresh_attacks(self):
+        self.onset()
+        for n in range(3):
+            self.strike()
+            self.assertEqual(self.read(hit=True), "wait")
+            for _ in range(6):
+                self.assertEqual(self.read(), "wait")
+            self.assertEqual(self.read(incoming=True), "preflight" if n < 2 else "halt")
+        self.assertEqual(self.p.attempts, 3)
+
+    def test_fabricated_alert_cannot_override_frame(self):
+        self.assertEqual(self.read(combat=False), "watch")
+        self.assertEqual(self.read(forge=lambda r: r.update(incoming=True)), "halt")
+
+    def test_combat_duration_is_bounded(self):
+        self.onset()
+        self.strike()
+        self.assertEqual(self.read(hit=True), "wait")
+        for _ in range(31):
+            self.assertEqual(self.read(), "wait")
+        self.assertEqual(self.read(), "halt")
+
+
+if __name__ == "__main__":
+    unittest.main()

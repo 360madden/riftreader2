@@ -1,0 +1,259 @@
+"""Pure decisions for a single supervised defensive interruption on build 1182.
+
+The caller owns STOP, the actual motion release, fresh observations and native
+receipts. A decision sends no input. There is no retreat or route resume path.
+Supply host monotonic seconds for sampled_at and now, and UTC for native receipt
+age. A replan is terminal and requires separate review.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import math
+import ntpath
+import re
+
+from scripts.physical_combat_watch import CombatWatch, SWEEP_NAME, _identity, _unit, _ability, _number
+from scripts.player_action_coordinator import PlayerActionCoordinator
+from scripts.summarize_native_vitals_burst import BUILD_1182
+from scripts.survival_live import MARKER, SUFFIX, physical_rift
+
+MAX_ATTEMPTS = 3
+MAX_SECONDS = 8.
+MAX_AGE = .60
+ATTACK_WINDOW = 1.
+MIN_INTERVAL = 1.5
+HIT_WINDOW = 2.
+RECOVERY_SECONDS = 1.
+
+
+def _require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
+
+
+def _ready(frame):
+    learned = frame.get("sweepingStrike")
+    _require(isinstance(learned, dict) and learned.get("status") == "learned"
+             and learned.get("abilityName") == SWEEP_NAME
+             and _ability(learned.get("abilityId"), SWEEP_NAME)
+             and _number(learned["sampledAt"], 0, float("inf"))
+             and learned["sampledAt"] == frame["frameTime"]
+             and _number(learned["catalogAt"], 0, learned["sampledAt"])
+             and learned["sampledAt"]-learned["catalogAt"] < 2
+             and frame["catalog"].get("status") == "observed"
+             and frame["catalog"].get("sampledAt") == learned["catalogAt"],
+             "unconfirmed-learned-ability")
+    key = learned["abilityId"]
+    for ident, name in frame["catalog"]["entries"].items():
+        _require((ident == key) == (name == SWEEP_NAME), "contradictory-catalog")
+    if learned.get("readiness") == "blocked":
+        return None
+    _require(learned.get("readiness") == "candidate"
+             and _number(learned["currentCooldownRemaining"], 0, 0)
+             and learned["currentCooldownExpired"] is True
+             and all(learned[k] is False for k in
+                     ("currentCooldownPaused", "unusable", "outOfRange", "passive"))
+             and _number(learned["costPower"], 0, float("inf"))
+             and _number(frame["player"].get("power"), learned["costPower"], float("inf")),
+             "ability-readiness-unknown")
+    return key
+
+
+class WaypointDefense:
+    """Use exactly one onset and one outcome per strike, with terminal failures."""
+
+    def __init__(self, target, session_id, player_id, expected_max_health):
+        self.identity = _identity(target)
+        _require(self.identity[2] == BUILD_1182 and type(expected_max_health) is int
+                 and 0 < expected_max_health < 2**31
+                 and type(target["hwnd"]) is int and target["hwnd"] > 0
+                 and physical_rift.valid_host_name(target["hostName"])
+                 and isinstance(target["executablePath"], str) and target["executablePath"],
+                 "invalid-defense-target")
+        self.target = dict(target)
+        self._watch = CombatWatch(target, session_id, player_id)
+        self.key = str(int(_unit(player_id)[1:], 16))
+        self.maximum = expected_max_health
+        self.action, self.attempts = "baseline", 0
+        self._now = self._sample = self._frame = self._report = None
+        self._start = self._attack = self._strike = self._recovery = None
+        self._native_time = self._hit_marker = self._ability = None
+        self._released = False
+
+    def _decision(self, action, reason, **details):
+        self.action, self.reason = action, reason
+        return dict(action=action, reason=reason, attempts=self.attempts,
+                    releaseAll=action in ("halt", "release-motion"), inputSent=False,
+                    executionEligible=False, automaticResume=False, **details)
+
+    def stop(self):
+        return self._decision("halt", "operator-stop")
+
+    def _step(self, now, stop, fn, *args):
+        if stop is not False:
+            return self.stop()
+        if self.action in ("halt", "replan"):
+            return self._decision(self.action, self.reason)
+        try:
+            _require(_number(now, 0, float("inf")) and (self._now is None or now >= self._now),
+                     "clock-regressed")
+            self._now = now
+            if self._start is not None:
+                _require(now-self._start <= MAX_SECONDS, "defense-time-limit")
+            return fn(*args)
+        except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError) as exc:
+            return self._decision("halt", str(exc)[:160])
+
+    def update(self, report, frame, *, sampled_at, now, stop=False, native=None, hit=None, utc_now=None):
+        """Feed every frame and its CombatWatch result, starting at the same baseline."""
+        return self._step(now, stop, self._update, report, frame, sampled_at, native, hit, utc_now)
+
+    def _update(self, report, frame, sampled, native, hit, utc):
+        _require(self.action not in ("strike", "release-motion"), "missing-receipt")
+        _require(_number(sampled, 0, self._now) and self._now-sampled <= MAX_AGE, "expired-frame")
+        # Recompute from the decoded source, never trust standalone alert/hit flags.
+        verified = self._watch.observe(MARKER+_json(frame).encode()+SUFFIX, target=self.target)
+        _require(_json(verified) == _json(report), "report-source-mismatch")
+        clock = report["frameTime"]
+        if self._sample is None:
+            self._offset = sampled-clock
+        else:
+            _require(report["skippedFrames"] == 0 and 0 < sampled-self._sample <= MAX_AGE
+                     and 0 < clock-self._report["frameTime"] <= MAX_AGE
+                     and abs(sampled-clock-self._offset) <= .35, "frame-gap")
+        _require(report["dead"] is False and report["health"] and not report["counters"]["deathSequence"]
+                 and not report["counters"]["deadSequence"], "dead-or-unavailable")
+        _require(not report["uncertain"] and report["outgoingAvailable"]
+                 and report["healthMax"] == self.maximum, "critical-unavailable")
+        self._sample, self._frame, self._report = sampled, deepcopy(frame), verified
+        if self._hit_marker is not None:
+            _require(sampled > self._released_at and self._now-self._strike <= HIT_WINDOW,
+                     "stale-hit-frame-or-timeout")
+            observed = self._watch.hits(self._hit_marker, ability_id=self._ability)
+            if hit is not None:
+                _require(_json(observed) == _json(hit), "hit-source-mismatch")
+            if hit is None or not observed["candidate"]:
+                return self._decision("wait-hit", "no-new-matching-hit")
+            self._hit_marker = None
+        else:
+            _require(hit is None, "unexpected-hit")
+        if report["incoming"]:
+            last = report["lastAttack"]
+            self._attack = None
+            if (last["kind"] == "damage" and last.get("caster")
+                    and _unit(last["caster"]) in report["attackers"]):
+                self._attack = (sampled, last["clock"], report["attackSequence"], clock-last["clock"])
+        if self._start is None:
+            if not report["alert"] and not report["combat"] and report["health"] == self.maximum:
+                return self._decision("watch", "no-new-threat")
+            self._start = sampled
+            return self._decision("release-motion", "hazard-observed")
+        if not report["combat"]:
+            self._attack = None
+            if report["alert"] or report["health"] != self.maximum:
+                self._recovery = None
+            elif self._recovery is None:
+                self._recovery = (sampled, clock)
+            elif min(sampled-self._recovery[0], clock-self._recovery[1]) >= RECOVERY_SECONDS:
+                return self._decision("replan", "stable-full-health-out-of-combat")
+            return self._decision("wait", "recovery-incomplete")
+        self._recovery = None
+        if native is not None:
+            return self._preflight(native, utc)
+        return self._consider(preflight=False)
+
+    def released(self, receipt, *, now, stop=False, utc_now=None):
+        """Consume a ready defend-4 observation after the external motion release."""
+        return self._step(now, stop, self._preflight, receipt, utc_now)
+
+    def _preflight(self, receipt, utc):
+        _require(self.action in ("release-motion", "preflight", "wait"), "unexpected-preflight")
+        self._native(receipt, False, utc)
+        self._released = True
+        return self._consider(preflight=True)
+
+    def _consider(self, *, preflight):
+        _require(self._released, "motion-release-required")
+        if not self._report["combat"] or self._attack is None:
+            return self._decision("wait", "no-directed-incoming-damage")
+        sampled, clock, sequence, initial_age = self._attack
+        # The event can be old when first polled. Include time waiting on the
+        # host, and never reduce the age if the two clocks drift apart.
+        age = max(initial_age + (self._now-sampled),
+                  (self._report["frameTime"]-clock) + (self._now-self._sample))
+        if age > ATTACK_WINDOW:
+            self._attack = None
+            return self._decision("wait", "incoming-expired")
+        _require(self.attempts < MAX_ATTEMPTS, "attempt-limit")
+        if self._strike is not None and self._now-self._strike < MIN_INTERVAL:
+            return self._decision("wait", "strike-interval")
+        ability = _ready(self._frame)
+        if not ability:
+            return self._decision("wait", "ability-blocked")
+        _require(self._ability in (None, ability), "learned-ability-changed")
+        if not preflight:
+            return self._decision("preflight", "fresh-native-combat-required")
+        self._attack = None
+        self._strike, self._ability = self._now, ability
+        self.attempts += 1
+        # Approximate UTC for the independent native age gate. Round toward
+        # older, never substitute the later preflight or submission timestamp.
+        delta = self._utc - datetime(1, 1, 1, tzinfo=timezone.utc)
+        ticks = ((delta.days*86400 + delta.seconds)*1_000_000 + delta.microseconds)*10
+        return self._decision("strike", "directed-incoming-damage", key="4",
+                              holdMilliseconds=40, abilityId=ability, abilityName=SWEEP_NAME,
+                              attackSampledAt=sampled, attackClock=clock, attackSequence=sequence,
+                              attackAgeSeconds=age, attackTicksCandidate=ticks-math.ceil(age*10_000_000))
+
+    def receipt(self, receipt, *, now, stop=False, utc_now=None):
+        return self._step(now, stop, self._receipt, receipt, utc_now)
+
+    def _receipt(self, receipt, utc):
+        _require(self.action == "strike" and self._now-self._strike <= MAX_AGE, "unexpected-strike-receipt")
+        self._native(receipt, True, utc)
+        self._hit_marker = self._watch.mark()
+        self._released_at = self._now
+        return self._decision("wait-hit", "strike-released")
+
+    def _native(self, row, sent, utc):
+        target = row["target"]
+        _require(_identity(target) == self.identity and target["isForeground"] is True
+                 and target["machineName"].casefold() == self.target["hostName"].casefold()
+                 and ntpath.normcase(target["executablePath"]) == ntpath.normcase(self.target["executablePath"])
+                 and re.fullmatch("0[xX][a-fA-F0-9]+", target["windowHandle"])
+                 and int(target["windowHandle"], 16) == self.target["hwnd"]
+                 and row["playerKey"] == self.key, "wrong-native-owner")
+        selected = row["selectedTargetKeyBefore"]
+        _require(isinstance(selected, str) and re.fullmatch("0|[1-9][0-9]{0,19}", selected)
+                 and int(selected) < 2**64, "selection-unavailable")
+        if sent:
+            _require(selected == self._selected, "selection-changed")
+        else:
+            self._selected = selected
+        _require(row["status"] == ("completed" if sent else "ready")
+                 and row["operation"] == "defend-4" and row["responseVerified"] is False
+                 and row["inputSent"] is sent and row["keyDownInserted"] is sent
+                 and type(row["holdMilliseconds"]) is int and row["holdMilliseconds"] == 40
+                 and row["releaseSucceeded"] is True and row["desktopInputsDown"] == []
+                 and PlayerActionCoordinator._confirmed(row), "uncertain-action-or-release")
+        _require(row["combat"] is True and type(row["health"]) is int
+                 and type(row["maximumHealth"]) is int and row["maximumHealth"] == self.maximum
+                 and 0 < row["health"] <= self.maximum, "native-combat-or-health-unavailable")
+        if utc is None:
+            utc = datetime.now(timezone.utc)
+        tick = physical_rift._utc_tick_order_key
+        at = tick(row["sampledAtUtc"])
+        boundary = self._strike if sent else self._sample
+        # A nominally fresh receipt might still precede the triggering observation.
+        _require(at <= tick(utc.isoformat()) and (utc-at[0]).total_seconds() <= MAX_AGE
+                 and (utc-at[0]).total_seconds() <= self._now-boundary
+                 and (self._native_time is None or at > self._native_time)
+                 and (sent or self._now-self._sample <= MAX_AGE), "expired-native-sample")
+        self._native_time = at
+        self._utc = utc
