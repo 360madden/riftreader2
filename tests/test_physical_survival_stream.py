@@ -1,0 +1,248 @@
+"""Offline RR2SURV1 source with a deterministic in-flight read. No process access."""
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+from queue import Empty, Queue
+import threading
+import time
+import unittest
+from unittest.mock import patch
+import uuid
+
+from scripts import physical_survival_stream as stream
+from scripts.physical_combat_watch import SWEEP_ID
+from scripts.survival_live import decode_frame
+from tests.test_physical_combat_watch import A, B, sample
+from tests.test_physical_survival_wire import TARGET, PLAYER, wire
+
+
+class Feed:
+    def __init__(self, nonce):
+        self.nonce = nonce
+        self.requests, self.frames = Queue(), Queue()
+        self.closed = False
+        self.last = None
+        self.final_error = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.closed = True
+        if self.final_error:
+            raise self.final_error
+
+    def push(self, frame):
+        self.requests.get(timeout=1)
+        self.frames.put(frame)
+
+    def snapshot(self):
+        self.requests.put(True)
+        begin = datetime.now(timezone.utc)
+        while True:
+            try:
+                frame = self.frames.get(timeout=.005)
+                break
+            except Empty:
+                if self.closing.is_set():
+                    # The last in-flight acquisition can still succeed during close.
+                    frame = deepcopy(self.last or sample())
+                    if self.last:
+                        frame["sequence"] += 1
+                        frame["frameTime"] += .01
+                    break
+        if isinstance(frame, Exception):
+            raise frame
+        first = self.last is None
+        self.last = frame
+        frame["sessionId"] = self.nonce
+        raw = wire(frame).split(b"\0")[0]
+        decoded = decode_frame(raw, self.nonce, PLAYER)
+        return dict(target=TARGET, sessionId=self.nonce, playerId=PLAYER, epoch=frame["epoch"],
+                    sequence=frame["sequence"], frameTime=frame["frameTime"], snapshot=frame,
+                    wire=raw, frameSha256=decoded["frameSha256"],
+                    wireSha256=hashlib.sha256(raw).hexdigest().upper(),
+                    baseline=first, telemetryReady=not first, STOP=True, inputSent=False, executionEligible=False,
+                    acquisition=dict(hostReadStartedUtc=begin.isoformat(), selectedSequence=frame["sequence"],
+                                     elapsedMilliseconds=.2, hostReadCompletedUtc=datetime.now(timezone.utc).isoformat()))
+
+
+class StreamTests(unittest.TestCase):
+    def setUp(self):
+        self.nonce = uuid.uuid4().hex
+        self.feed = Feed(self.nonce)
+        self.reader = self.enterContext(patch.object(stream, "SurvivalWire", return_value=self.feed))
+        self.alerts, self.failures = [], []
+        self.fatal = threading.Event()
+        self.s = self.make(self.nonce)
+        self.feed.closing = self.s._closing
+
+    def make(self, nonce):
+        def fail(reason):
+            self.failures.append(reason)
+            self.fatal.set()
+        return stream.SurvivalStream(TARGET, nonce, PLAYER, on_hazard=self.alerts.append, on_failure=fail)
+
+    def read(self, frame):
+        self.feed.push(frame)
+        return self.s.next()
+
+    def fresh(self):
+        self.read(sample())
+        return self.read(sample(2, 10.02))
+
+    def test_worker_samples_while_foreground_busy_and_preserves_order(self):
+        with self.s:
+            self.fresh()
+            self.feed.push(sample(3, 10.04, attacks=[(A, 10.03)]))
+            self.feed.push(sample(4, 10.06, attacks=[(A, 10.03), (B, 10.05)]))
+            self.feed.requests.get(timeout=1)
+            self.assertTrue(self.s.hazardous)
+            self.assertEqual([a.report["sequence"] for a in self.alerts], [3])
+            self.assertEqual(self.s.pending(), 2)
+            first = self.s.next()
+            second = self.s.next()
+            self.assertEqual([first.report["sequence"], second.report["sequence"]], [3, 4])
+            self.s.require_current(second)
+            self.assertEqual(self.s.pending(), 0)
+            first.frame.clear()
+            self.s.records()[0].report.clear()
+        self.assertTrue(self.feed.closed)
+        rows = self.s.records()
+        self.assertEqual([r.report["sequence"] for r in rows], [1, 2, 3, 4, 5])
+        self.assertEqual(rows[2].frame["sequence"], 3)
+        self.assertTrue(all(a.started_at < a.sampled_at <= b.started_at for a, b in zip(rows, rows[1:])))
+        self.assertFalse(self.failures)
+
+    def test_receipt_barrier_ignores_buffered_inflight_and_same_generation_hits(self):
+        with self.s:
+            self.fresh()
+            self.feed.push(sample(3, 10.04))
+            self.feed.requests.get(timeout=1)  # frame 4 is in flight
+            released = time.monotonic()
+            self.feed.frames.put(sample(4, 10.06))
+            self.feed.push(sample(5, 10.11, hits=[A]))
+            self.feed.requests.get(timeout=1)
+            self.s.mark_release(released, SWEEP_ID)
+            for seq in (3, 4, 5):
+                row = self.s.next()
+                self.assertEqual(row.report["sequence"], seq)
+                self.assertEqual(row.started_at > released, seq == 5)
+                self.assertIsNone(self.s.hits(row))
+            self.feed.frames.put(sample(6, 10.13, hits=[A]))
+            self.assertIsNone(self.s.hits(self.s.next()))
+            later = sample(7, 10.18, hits=[B])
+            later["combatLatch"]["outgoingSequence"] = 2
+            later["combatLatch"]["lastOutgoing"].update(firstSequence=2, sequence=2,
+                                                         firstClock=10.17, clock=10.17)
+            current = self.read(later)
+            candidate = self.s.hits(current)
+            self.assertEqual(candidate["baselineSequence"], 5)
+            self.assertEqual(candidate["recipients"], [B])
+            self.assertFalse(candidate["keyCausalityVerified"])
+            self.assertIsNone(self.s.hits(current))
+
+    def test_death_stops_without_transition_to_motion_release(self):
+        with self.assertRaisesRegex(stream.StreamError, "dead"), self.s:
+            self.fresh()
+            dead = sample(3, 10.04)
+            dead["player"].update(dead=True, health=0)
+            dead["combatLatch"].update(playerDead=True, deadSequence=1, lastDeadClock=10.03)
+            self.feed.push(dead)
+            self.assertTrue(self.fatal.wait(1))
+            self.assertFalse(self.alerts)
+            self.assertTrue(self.s.records()[-1].report["dead"])
+            self.s.next()
+        self.assertEqual(len(self.failures), 1)
+
+    def test_existing_combat_releases_motion_but_does_not_stop_observation(self):
+        with self.s:
+            combat = sample()
+            combat["player"]["combat"] = True
+            combat["combatLatch"].update(playerCombat=True, engagementSequence=1, lastEngagementClock=9.9)
+            row = self.read(combat)
+            self.assertFalse(row.report["alert"])
+            self.assertTrue(self.s.hazardous)
+            self.assertEqual(self.alerts, [row])
+            self.assertIsNone(self.s.failure)
+
+    def test_source_failure_wakes_waiter_even_when_queue_had_data(self):
+        with self.assertRaisesRegex(stream.StreamError, "bad-pin"), self.s:
+            self.feed.push(sample())
+            self.feed.push(ValueError("bad-pin"))
+            self.assertTrue(self.fatal.wait(1))
+            self.s.next()
+        self.assertEqual(len(self.s.records()), 1)
+        self.assertEqual(self.failures, ["bad-pin"])
+
+    def test_source_gap_is_never_bridged(self):
+        with self.assertRaisesRegex(stream.StreamError, "gap"), self.s:
+            self.read(sample())
+            self.read(sample(3, 10.04))
+        self.assertEqual(len(self.failures), 1)
+
+    def test_clock_drift_is_terminal(self):
+        with self.assertRaisesRegex(stream.StreamError, "clock-drift"), self.s:
+            self.read(sample())
+            self.read(sample(2, 10.55))
+
+    def test_stale_backlog_cannot_be_refreshed_by_delivery(self):
+        with self.assertRaisesRegex(stream.StreamError, "stale"), self.s:
+            self.feed.push(sample())
+            self.feed.requests.get(timeout=1)
+            with patch.object(stream, "time") as clock:
+                clock.monotonic.return_value = time.monotonic()+1
+                self.s.next()
+        self.assertEqual(len(self.failures), 1)
+
+    def test_duplicate_reader_cannot_open_or_reuse_a_binding(self):
+        with self.s:
+            self.fresh()
+            with self.assertRaisesRegex(stream.StreamError, "already-active"):
+                with self.make(uuid.uuid4().hex):
+                    self.fail("duplicate")
+        with self.assertRaisesRegex(stream.StreamError, "binding-reused"):
+            with self.make(self.nonce):
+                self.fail("reuse")
+        with self.assertRaisesRegex(stream.StreamError, "single-use"):
+            with self.s:
+                self.fail("restart")
+
+    def test_queued_or_altered_rows_are_not_current(self):
+        with self.assertRaisesRegex(stream.StreamError, "not-current"), self.s:
+            row = self.fresh()
+            self.feed.push(sample(3, 10.04))
+            self.feed.requests.get(timeout=1)
+            self.s.require_current(row)
+        self.assertEqual(len(self.failures), 1)
+
+    def test_altered_observation_is_not_accepted(self):
+        with self.assertRaisesRegex(stream.StreamError, "wrong-observation"), self.s:
+            row = self.fresh()
+            row.report["health"] = 99
+            self.s.require_current(row)
+
+    def test_no_release_on_baseline(self):
+        with self.assertRaisesRegex(stream.StreamError, "invalid-release"), self.s:
+            self.read(sample())
+            self.s.mark_release(time.monotonic(), SWEEP_ID)
+
+    def test_bad_release_time_fails_closed(self):
+        with self.assertRaisesRegex(stream.StreamError, "invalid-release"), self.s:
+            row = self.fresh()
+            self.s.mark_release(row.sampled_at, SWEEP_ID)
+
+    def test_close_pin_failure_signals_stop(self):
+        self.feed.final_error = ValueError("final-pin")
+        with self.assertRaisesRegex(ValueError, "final-pin"), self.s:
+            self.fresh()
+        self.assertEqual(self.failures, ["final-pin"])
+
+    def test_broken_hazard_callback_forces_terminal_stop(self):
+        def broken(_):
+            raise ValueError("release-failed")
+        self.s._hazard = broken
+        with self.assertRaisesRegex(stream.StreamError, "release-failed"), self.s:
+            self.read(sample())
+            self.read(sample(2, 10.02, attacks=[(A, 10.01)]))
+        self.assertEqual(self.failures, ["release-failed"])
