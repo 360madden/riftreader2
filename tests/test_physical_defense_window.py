@@ -1,8 +1,9 @@
 """Synthetic native and foreground receipts. No desktop or game access."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from itertools import combinations
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 from scripts import physical_defense_window as window
 from scripts import physical_survival_stream as stream
+from tests import test_physical_defense_encounter as encounter
 from tests.test_physical_survival_wire import NONCE, PLAYER, TARGET as WIRE_TARGET
 
 NOW = datetime(2026, 12, 19, 6, 30, tzinfo=timezone.utc)
@@ -62,12 +64,14 @@ class DefenseWindowTests(unittest.TestCase):
                     patch.object(stream, "SurvivalWire", wraps=stream.SurvivalWire) as reader, \
                     patch.object(window.DefenseWindow, "__enter__") as enter, \
                     patch.object(window.DefenseWindow, "__exit__", return_value=False), redirect_stdout(StringIO()):
+                enter.return_value.closed_monitor_result.side_effect = lambda r: r
                 enter.return_value.monitor.return_value = dict(action="watch", hazardous=False)
                 for flags, options in (([], {}), (["--packed-coverage"], {"packed": True}),
-                                       (["--publisher-ring"], {"ring": True})):
+                                       (["--publisher-ring"], {"ring": True}),
+                                       (["--publisher-ring", "--local-identity-1182"], {"ring": True})):
                     self.assertEqual(window.main(args+flags), 0)
                     reader.assert_called_with(WIRE_TARGET, NONCE, PLAYER, None, coverage_sha256=None,
-                                              local_1182=False, compact=False, **options)
+                                              local_1182="--local-identity-1182" in flags, compact=False, **options)
 
     def test_coverage_modes_are_exclusive(self):
         args = ["--target", "unused", "--review-dir", "unused", "--capture"]
@@ -145,6 +149,130 @@ class DefenseWindowTests(unittest.TestCase):
             self.assertNotIn("--attack-ticks", child(True).args)
             self.assertNotIn("--nonce", child(True).args)
             self.assertIn("--standby", child(True).args)
+
+
+class MonitorBoundaryTests(unittest.TestCase):
+    """Use the ordered stream, sparse observations, policy and simulated native receipts."""
+    def setUp(self):
+        self.feed = encounter.EncounterTests()
+        self.addCleanup(self.feed.doCleanups)
+        self.feed.setUp()
+        self.w, self.src = self.feed.w, self.feed.src
+
+    def single_read(self, incoming):
+        # One read crosses the requested 100 ms deadline at +200 ms.
+        receive = self.w.stream.next
+
+        def next_packet():
+            self.feed.push(combat=incoming, incoming=incoming)
+            return receive()
+
+        def idle(message):
+            self.assertEqual(message, "idle 37")
+            self.feed.commands.append(message)
+            return self.src.native(operation="idle-check", combat=False)
+
+        self.enterContext(patch.object(self.w.stream, "next", side_effect=next_packet))
+        self.enterContext(patch.object(self.w.native, "call", side_effect=idle))
+
+    def test_attack_on_final_consumed_frame_does_not_start_late_preflight(self):
+        self.single_read(True)
+        summary = self.w.monitor(.1)
+        self.assertTrue(summary["hazardous"] and self.w.policy.directed_attack)
+        self.assertEqual(summary["action"], "release-motion")
+        self.assertFalse(summary["release"])
+        self.assertEqual(self.feed.commands, ["idle 37"])
+
+    def test_preflight_overrunning_deadline_cannot_strike(self):
+        self.feed.push(incoming=True)
+        with self.assertRaisesRegex(window.DefenseError, "monitor-expired-during-preflight"):
+            self.w.monitor(.05)  # ready receipt takes 80 ms
+        self.assertEqual(self.feed.commands, ["ready 37 0"])
+        self.assertIsNone(self.w.release)
+
+    def test_draining_attack_across_deadline_cannot_start_ready(self):
+        self.feed.push(incoming=True)
+        receive = self.w.stream.next
+
+        def delayed():
+            self.src.clock += .08
+            return receive()
+
+        with patch.object(self.w.stream, "next", side_effect=delayed):
+            report = self.w.monitor(.05)
+        self.assertTrue(self.w.policy.directed_attack and report["hazardous"])
+        self.assertFalse(self.feed.commands)
+
+    def test_ready_must_not_consume_the_review_reserve(self):
+        self.feed.push(incoming=True)
+        initial = self.src.clock
+        with patch.object(self.w, "remaining", side_effect=lambda: 1.55-(self.src.clock-initial)), \
+                self.assertRaisesRegex(window.DefenseError, "monitor-expired-during-preflight"):
+            self.w.monitor(24.)
+        self.assertEqual(self.feed.commands, ["ready 37 0"])
+        self.assertIsNone(self.w.release)
+
+    def test_expiring_review_cannot_report_an_empty_watch(self):
+        with patch.object(self.w, "remaining", return_value=1.5), \
+                self.assertRaisesRegex(window.DefenseError, "no-monitor-idle-check"):
+            self.w.monitor(24.)
+        self.assertFalse(self.feed.commands)
+
+    def run_cli(self, *, late_attack=False, stale=False, expired=False, failed=False):
+        self.single_read(False)
+        binding = self.w.root/"binding"
+        binding.write_text(NONCE, encoding="ascii")
+        args = ["--target", "unused", "--review-dir", "unused", "--session-file", str(binding),
+                "--unit-key", str(self.w.key), "--max-health", "100", "--native-reader", __file__,
+                "--output-dir", str(self.w.root), "--reviewed-image-sha256", "B"*64,
+                "--defend", "--seconds", ".1"]
+
+        @contextmanager
+        def owner(*args, **kwargs):
+            yield self.w
+            # After monitor() returns, a final in-flight row can still be accepted.
+            if late_attack:
+                self.feed.push(incoming=True)
+            if failed:
+                self.feed.feed.final_error = stream.StreamError("close-failed")
+            self.src.clock += .01
+            self.feed.stream_context.close()
+            if stale:
+                self.src.clock += .61
+            if expired:
+                self.w.remaining = lambda: 0.
+
+        output = StringIO()
+        with patch.object(window, "_load", return_value=TARGET), \
+                patch.object(window, "verified_review", return_value=REVIEW), \
+                patch.object(window, "DefenseWindow", owner), redirect_stdout(output):
+            code = window.main(args)
+        self.assertEqual(self.feed.commands, ["idle 37"])
+        return code, json.loads(output.getvalue())
+
+    def test_clean_join_includes_the_last_sample(self):
+        code, report = self.run_cli()
+        self.assertEqual((code, report["action"], report["samples"]), (0, "watch", 4))
+        self.assertFalse(report["hazardous"])
+
+    def test_close_time_damage_revokes_success_without_another_command(self):
+        code, report = self.run_cli(late_attack=True)
+        self.assertEqual((code, report["action"], report["reason"]), (3, "halt", "hazard-at-monitor-close"))
+        self.assertEqual(report["samples"], len(self.w.stream.records()))
+        self.assertTrue(report["hazardous"] and report["STOP"])
+        self.assertFalse(report["release"] or report["automaticResume"])
+
+    def test_stale_join_is_not_clean(self):
+        code, report = self.run_cli(stale=True)
+        self.assertEqual((code, report["reason"]), (2, "stale-monitor-close"))
+
+    def test_expired_review_at_close_is_not_clean(self):
+        code, report = self.run_cli(expired=True)
+        self.assertEqual((code, report["reason"]), (2, "expired-or-stopped-at-close"))
+
+    def test_failed_join_is_not_clean(self):
+        code, report = self.run_cli(failed=True)
+        self.assertEqual((code, report["reason"]), (2, "close-failed"))
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ from scripts.observe_gpu import capture_gpu
 from scripts.observe_physical import _plain_path
 from scripts.physical_reservation_preflight import selected_identity
 from scripts.physical_survival_stream import SurvivalStream
+from scripts.physical_survival_wire import MAX_SECONDS
 from scripts.physical_turn_visual_pair import read_frame
 from scripts.survival_live import _strict_object
 from scripts.waypoint_defense import WaypointDefense, _ready
@@ -379,7 +380,10 @@ class DefenseWindow:
         self.lease.check()
         self._guard()
 
-    def observe(self):
+    def _monitor_open(self, deadline):
+        return deadline is None or (time.monotonic() < deadline and self.remaining() > 1.5)
+
+    def observe(self, *, deadline=None):
         """Handle any observed interruption. Never send a travel key here."""
         self._guard()
         self._drain()
@@ -391,6 +395,8 @@ class DefenseWindow:
             return self.decision
         ident = self.last.frame.get("targetId")
         key = 0 if ident is None else int(ident[1:], 16)
+        if not self._monitor_open(deadline):
+            return self.decision
         ready = self.native.call(f"ready {self.native.tick} {key}")
         completed = time.monotonic()
         self._drain(preflight=True)
@@ -400,20 +406,23 @@ class DefenseWindow:
             return candidate
         self.stream.require_current(self.last)
         self._guard()
+        _check(self._monitor_open(deadline), "monitor-expired-during-preflight")
         result = self.native.call("strike " + str(candidate["attackTicksCandidate"]))
         self.release = time.monotonic()
         self._record(self.policy.receipt(result, now=self.release, stop=self.stop.is_set()))
         self.stream.mark_release(self.release, candidate["abilityId"])
         return self.decision
 
-    def idle_check(self, *, monitoring=False):
+    def idle_check(self, *, monitoring=False, deadline=None):
         """Also require an independent current idle bracket before each movement."""
         _check(self.motion_finish is None, "motion-window-finished")
-        if (self.observe()["action"] != "watch" or self.stream.hazardous
+        if (self.observe(deadline=deadline)["action"] != "watch" or self.stream.hazardous
                 or self.stop.movement_file.exists()):
             if monitoring:
                 return None
             raise DefenseError("active-hazard")
+        if monitoring and not self._monitor_open(deadline):
+            return None
         native = self.native.call("idle "+str(self.native.tick))
         completed = time.monotonic()
         self._drain()
@@ -448,23 +457,45 @@ class DefenseWindow:
     def monitor(self, seconds):
         _check(0 < seconds <= 24, "invalid-duration")
         start = time.monotonic()
+        deadline = start+seconds
         checks = 0
-        while time.monotonic()-start < seconds and self.remaining() > 1.5:
-            decision = self.observe()
+        while self._monitor_open(deadline):
+            decision = self.observe(deadline=deadline)
             if (decision["action"] == "watch" and not self.stop.movement_file.exists()
                     and time.monotonic()-start >= checks*.75):
-                if self.idle_check(monitoring=True) is not None:
+                if self.idle_check(monitoring=True, deadline=deadline) is not None:
                     checks += 1
                 if self.stream.hazardous:
                     continue
             elif self.hit or decision["action"] == "replan" or (
                     not self.defend and decision["action"] != "watch"):
                 break
-            self._next()
+            if self._monitor_open(deadline):
+                self._next()
+        # The final read can cross either deadline. Never start another
+        # preflight here, even for a just-delivered attack.
+        self._guard()
+        hazard = self.stream.hazardous or self.stop.movement_file.exists()
+        _check(checks or hazard or self.decision["action"] != "watch", "no-monitor-idle-check")
         return dict(samples=len(self.stream.records()), nativeChecks=checks, action=self.decision["action"],
                     reason=self.decision["reason"], release=self.release is not None, hitCandidate=bool(self.hit),
-                    hazardous=self.stream.hazardous or self.stop.movement_file.exists(),
+                    hazardous=hazard,
                     seconds=time.monotonic()-start)
+
+    def closed_monitor_result(self, result):
+        """Reconcile a standalone summary after the sampler has joined. No more calls to the owner."""
+        _check(not self.stream.failure and not self.stop.is_set() and not self.stop.stop_file.exists()
+               and 0 < self.remaining() <= MAX_REVIEW, "expired-or-stopped-at-close")
+        rows = self.stream.records()
+        alert = result["hazardous"] or self.stream.hazardous or self.stop.movement_file.exists()
+        summary = dict(result, samples=len(rows), hazardous=alert)
+        if result["action"] == "watch":
+            if alert:
+                summary.update(action="halt", reason="hazard-at-monitor-close")
+            else:
+                _check(rows and 0 <= time.monotonic()-rows[-1].sampled_at <= MAX_SECONDS,
+                       "stale-monitor-close")
+        return summary
 
 
 def main(argv=None):
@@ -476,6 +507,8 @@ def main(argv=None):
     coverage.add_argument("--compact-coverage", action="store_true", help="Use up to eight fixed 8 MiB bands")
     coverage.add_argument("--packed-coverage", action="store_true", help="Use fixed 1 MiB chunks within 64 MiB")
     coverage.add_argument("--publisher-ring", action="store_true", help="Require the RR2Casting publisher ring")
+    parser.add_argument("--local-identity-1182", action="store_true",
+                        help="Require two fresh local Win32 identity checks per process selection on build 1182")
     parser.add_argument("--unit-key", type=int)
     parser.add_argument("--max-health", type=int)
     parser.add_argument("--native-reader", type=Path)
@@ -490,6 +523,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.capture and args.defend:
         parser.error("--capture cannot request defense")
+    if args.capture and args.local_identity_1182:
+        parser.error("--local-identity-1182 applies only to monitoring")
     if not args.capture and None in (args.session_file, args.unit_key, args.max_health,
                                      args.native_reader, args.output_dir):
         parser.error("Monitoring requires session file, unit key, max health, native reader and output directory")
@@ -504,9 +539,11 @@ def main(argv=None):
         review = verified_review(args.review_dir.absolute(), target, args.reviewed_image_sha256)
         with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
                            args.native_reader.absolute(), review, defend=args.defend,
-                           coverage_sha256=args.coverage_sha256, compact=args.compact_coverage,
+                           coverage_sha256=args.coverage_sha256, local_1182=args.local_identity_1182,
+                           compact=args.compact_coverage,
                            packed=args.packed_coverage, **({"ring": True} if args.publisher_ring else {})) as controller:
             result = controller.monitor(args.seconds)
+        result = controller.closed_monitor_result(result)
         print(json.dumps(dict(status="ended", **result, STOP=True, automaticResume=False)))
         return 0 if result["action"] == "watch" and not result["hazardous"] else 3
     except (ValueError, OSError, RuntimeError, KeyError, AttributeError, TypeError, OverflowError) as exc:
