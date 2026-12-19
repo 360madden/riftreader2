@@ -42,7 +42,7 @@ from scripts.nav_physical_reservation import PhysicalClientIdentity, PhysicalCli
 from scripts.observe_physical import _plain_path
 from scripts.physical_move_basis_waypoint import read_basis, candidate_calibrations
 from scripts.waypoint_map import LocalMap, ZOOM_RADII, draw_route, fit_route_radius, route_length
-from scripts.waypoint_heading import choose_turn, damp_lane_turn, heading_error
+from scripts.waypoint_heading import choose_turn, damp_lane_turn, entry_target, heading_error
 from scripts.waypoint_seed_feedback import verify_translation, verify_turn
 from scripts.waypoint_limits import (
     MAX_ROUTE_DISTANCE, MAX_WAYPOINTS, MAX_TRIP_SECONDS,
@@ -849,7 +849,8 @@ class ArrivalBounds:
 
 def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=True,
             reservation=None, budget=None, face_waypoints=False, goal_y=None, height_guide=None,
-            arrival_bounds=ArrivalBounds(), lane_bearing=None, maximum_pulse_ms=150, entry_trim=False):
+            arrival_bounds=ArrivalBounds(), lane_bearing=None, maximum_pulse_ms=150, entry_trim=False,
+            reviewed_heading=None):
     """One existing bounded controller, with a fresh feedback read per pulse."""
     def check_stop():
         if stop.is_set():
@@ -861,6 +862,8 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
     if type(entry_trim) is not bool or (entry_trim and (
             not face_waypoints or lane_bearing is None or maximum_pulse_ms <= 100)):
         raise WaypointError("Entry trim requires a damped lane with room for an inline turn")
+    if reviewed_heading is not None and not entry_trim:
+        raise WaypointError("A reviewed entry heading requires a trimmed approach")
     if not isinstance(arrival_bounds, ArrivalBounds):
         raise WaypointError("Expected arrival bounds")
     if arrival_bounds.height_error and goal_y is None and height_guide is None:
@@ -882,7 +885,8 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
         target = None
         if face_waypoints and planar_distance(current.position, goal) > controller.approach_tolerance:
             target = math.degrees(math.atan2(goal.x-current.position.x, goal.z-current.position.z))
-            current, turns = align_heading(adapter, target, current, stop, lease, budget, emit, focus=focus,
+            correction = entry_target(current.bearing, target, reviewed_heading)
+            current, turns = align_heading(adapter, correction, current, stop, lease, budget, emit, focus=focus,
                                            lane_bearing=lane_bearing, entry_trim=entry_trim)
 
         def check_leg_pose(pose, *, released=False):
@@ -946,6 +950,10 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
             check_stop()
             if time.monotonic() - current.acquired > 2:
                 raise WaypointError("Pose expired before input")
+            if reviewed_heading is not None and (target is None
+                    or abs(heading_error(target, current.bearing)) > 4
+                    or abs(heading_error(reviewed_heading, current.bearing)) > 4):
+                raise WaypointError("Facing outside reviewed or refreshed heading before walking")
             if budget is not None:
                 budget.check(action)
             receipt = adapter.pulse(action, focus=focus and not turns and not actions)

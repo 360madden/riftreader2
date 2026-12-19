@@ -419,10 +419,12 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
                           headingError=wp.heading_error(angle, final.bearing), pulses=len(turns),
                           actions=turns, allPulsesReleased=True)
         else:
+            entry_trim = details.get("entryHeadingTrim", False)
             result = wp.run_leg(adapter, goal.x, goal.z, gate, log, focus=False, reservation=gate,
                                 budget=budget, face_waypoints=True, goal_y=goal.y,
                                 maximum_pulse_ms=adapter.forward_limit,
-                                entry_trim=details.get("entryHeadingTrim", False),
+                                entry_trim=entry_trim,
+                                reviewed_heading=adapter.desired if watch_reacquire and entry_trim else None,
                                 lane_bearing=terrain.model["bearing"] if damp_lane else None,
                                 arrival_bounds=wp.ArrivalBounds.independent_reads(
                                     horizontal_error=.01, height_error=.020327))

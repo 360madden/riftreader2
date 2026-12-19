@@ -6,8 +6,10 @@ from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
 from scripts.movement_controller import Calibration, Position
-from scripts.physical_waypoints import PhysicalAdapter, Snapshot, Stopped, WaypointError, pose_drift, run_facing, run_route
-from scripts.waypoint_heading import choose_turn, heading_error
+from scripts.physical_waypoints import (
+    PhysicalAdapter, Snapshot, Stopped, WaypointError, pose_drift, run_facing, run_leg, run_route,
+)
+from scripts.waypoint_heading import choose_turn, entry_target, heading_error
 from tests.test_physical_waypoints import SimulatedRift
 
 
@@ -52,6 +54,39 @@ class TurningRift(SimulatedRift):
 
 
 class HeadingTests(unittest.TestCase):
+    def test_reentry_corrects_the_vetoed_bearing_across_the_wrap(self):
+        for sign in (-1, 1):
+            now, fresh, reviewed = sign*176.536185, sign*179.194331, -sign*179.194331
+            self.assertEqual(entry_target(now, fresh, reviewed), reviewed)
+            self.assertEqual(entry_target(now, fresh, None), fresh)
+            self.assertEqual(entry_target(now, reviewed, fresh), reviewed)
+            self.assertEqual(entry_target(sign*179., fresh, reviewed), fresh)
+            angle = math.radians(fresh)
+            adapter = TurningRift()
+            adapter.bearing = now
+            result = run_leg(adapter, .32*math.sin(angle), .32*math.cos(angle), ImmediateStop(), focus=False,
+                             face_waypoints=True, lane_bearing=180., entry_trim=True, reviewed_heading=reviewed)
+            self.assertEqual(result["status"], "arrived")
+            self.assertEqual([a.key for a, _ in adapter.calls], ["a" if sign == 1 else "d", "w"])
+            for aim in (fresh, reviewed):
+                self.assertLessEqual(abs(heading_error(aim, result["bearing"])), 4.)
+
+    def test_neither_entry_bearing_can_be_ignored_before_forward_input(self):
+        angle = math.radians(179.2)
+        for yaw in (176.5, -176.5):
+            adapter = TurningRift()
+            adapter.bearing = yaw
+            with patch("scripts.physical_waypoints.align_heading", return_value=(adapter.read(), [])), \
+                    self.assertRaisesRegex(WaypointError, "reviewed or refreshed"):
+                run_leg(adapter, .6*math.sin(angle), .6*math.cos(angle), ImmediateStop(), focus=False,
+                        face_waypoints=True, lane_bearing=180., entry_trim=True, reviewed_heading=-179.2)
+            self.assertEqual(adapter.calls, [])
+        for bad in (True, math.inf, math.nan, 181., 4.00001):
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                entry_target(0., 0., bad)
+        with self.assertRaisesRegex(WaypointError, "trimmed"):
+            run_leg(TurningRift(), .4, 0., ImmediateStop(), reviewed_heading=90.)
+
     def test_shortest_angle_wrap_and_key_direction(self):
         self.assertEqual(heading_error(-170, 170), 20)
         self.assertEqual(heading_error(170, -170), -20)

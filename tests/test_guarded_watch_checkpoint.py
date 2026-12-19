@@ -107,6 +107,26 @@ class CheckpointStageTests(unittest.TestCase):
         self.assertIs(result["inputSent"], False)
         self.adapter.pulse.assert_not_called()
 
+    def test_reacquire_passes_the_reviewed_heading_to_the_trimmed_walk(self):
+        self.midlane()
+        self.window.defend = True
+        with patch.object(stage.wp, "run_leg", side_effect=ValueError("simulated walk")) as run, \
+                self.assertRaisesRegex(ValueError, "simulated walk"):
+            self.run_one(watch_reacquire=True)
+        self.assertIs(run.call_args.kwargs["entry_trim"], True)
+        self.assertEqual(run.call_args.kwargs["reviewed_heading"], 0.)
+        self.adapter.pulse.assert_not_called()
+
+    def test_explicit_interior_preserves_the_original_steering(self):
+        self.midlane()
+        self.window.defend = True
+        with patch.object(stage.wp, "run_leg", side_effect=ValueError("simulated walk")) as run, \
+                self.assertRaisesRegex(ValueError, "simulated walk"):
+            self.run_one(watch_interior=True)
+        self.assertIs(run.call_args.kwargs["entry_trim"], True)
+        self.assertIsNone(run.call_args.kwargs["reviewed_heading"])
+        self.adapter.pulse.assert_not_called()
+
     def test_reacquire_requires_a_unique_current_pose_and_two_consistent_native_reads(self):
         for z in (.291778, .305, .31, 1.7, 1.999, 2.4):
             self.midlane(z)

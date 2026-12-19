@@ -73,6 +73,23 @@ class CourseReplayTests(unittest.TestCase):
         result = replay.approach_trial(self.legs[:1], -3.5, replay.Stress("entry"))
         self.assertEqual(result["keys"][0], "w")
 
+    def test_fresh_short_reversal_rechecks_both_aims_without_changing_normal_steering(self):
+        from dataclasses import replace
+        goal, _, guard = self.legs[0]
+        guard.forward_limit = 150
+        guard.split_long_turns = True
+        args = [(guard.goal(.32), goal, guard)], 0., replace(replay.CASES[4], phase=.45)
+        original = replay.approach_trial(*args)
+        self.assertEqual(original["stopReason"], "translation heading")
+        self.assertNotIn("w", original["keys"])
+        checked = replay.approach_trial(*args, reacquire=True)
+        self.assertEqual(checked["turns"], original["turns"])
+        self.assertEqual(checked["completed"], 1)
+        self.assertEqual(checked["keys"], original["keys"]+"aw")
+        self.assertLessEqual(checked["maximumPulses"], 5)
+        with self.assertRaisesRegex(ValueError, "reentry choice"):
+            replay.approach_trial(*args, reacquire=1)
+
     def test_approach_keeps_inline_turn_and_damping_on_shallow_bend(self):
         for _, _, guard in self.legs:
             guard.forward_limit = 150

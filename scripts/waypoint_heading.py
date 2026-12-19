@@ -18,6 +18,20 @@ def heading_error(target, current):
     return (target - current + 180) % 360 - 180
 
 
+def entry_target(current, refreshed, reviewed):
+    """Pick a correction for two nearby bearings without relaxing either W gate."""
+    if reviewed is None:
+        return refreshed
+    if (not all(type(v) in (float, int) and -180 <= v <= 180 for v in (current, refreshed, reviewed))
+            or abs(heading_error(reviewed, refreshed)) > 4):
+        raise ValueError("inconsistent reviewed and refreshed headings")
+    # Near a waypoint a few millimeters can change the aim noticeably.
+    # If only the earlier aim vetoes W, correct that residual before walking.
+    if abs(heading_error(refreshed, current)) <= 4 < abs(heading_error(reviewed, current)):
+        return reviewed
+    return refreshed
+
+
 def choose_turn(current, target, rates, *, trim=False):
     """A increases +Z-to-+X bearing; D decreases it. Leave 1 degree for timing."""
     error = heading_error(target, current)

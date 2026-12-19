@@ -210,17 +210,18 @@ class CourseModel(sim.LaneModel):
         current = wp.read_stationary(self, self.clock)
         return self.walk(current, goal)
 
-    def walk(self, current, goal, *, forward_limit=150, lane_bearing=None):
+    def walk(self, current, goal, *, forward_limit=150, lane_bearing=None, reacquire=False):
         self.anchor, self.goal = current.position, goal
         distance = planar_distance(self.anchor, goal)
         self.peak("startDistance", distance)
         _require(.30 < distance <= 3.25, "local distance limit")
         target = _heading(goal.x-self.anchor.x, goal.z-self.anchor.z)
         _require(abs(heading_error(target, current.bearing)) <= 35, "heading scope")
+        trim = lane_bearing is not None and forward_limit > 100
         row = wp.run_leg(self, goal.x, goal.z, self.clock, focus=False, reservation=self.clock,
                          budget=self.begin("leg", target), face_waypoints=True, goal_y=goal.y,
                          arrival_bounds=sim.BOUNDS, maximum_pulse_ms=forward_limit, lane_bearing=lane_bearing,
-                         entry_trim=lane_bearing is not None and forward_limit > 100)
+                         entry_trim=trim, reviewed_heading=target if reacquire and trim else None)
         self.peak("legSeconds", row["elapsedSeconds"])
         self.settle()
         error = math.hypot(goal.x-self.x, goal.z-self.z)
@@ -231,11 +232,12 @@ class CourseModel(sim.LaneModel):
 
 
 class _ApproachModel(CourseModel):
-    def __init__(self, origin, heading, stress, *, foot_height=None, responses=None, on_release=None):
+    def __init__(self, origin, heading, stress, *, foot_height=None, responses=None, on_release=None, reacquire=False):
         super().__init__(origin, heading, stress)
         self.foot_height = foot_height
         self.responses = responses
         self.on_release = on_release
+        self.reacquire = reacquire
         self.maximum_pulses = 0
 
     def response(self, key, hold):
@@ -292,7 +294,8 @@ class _ApproachModel(CourseModel):
                                  forward_limit=self.forward_limit,
                                  split_long_turns=getattr(self.guard, "split_long_turns", False))
             if plan["action"] == "walk":
-                return self.walk(current, goal, forward_limit=self.forward_limit, lane_bearing=lane)
+                return self.walk(current, goal, forward_limit=self.forward_limit, lane_bearing=lane,
+                                 reacquire=self.reacquire)
             _require(plan["action"] == "face" and attempt < 2, "standalone turn budget")
             target = plan["heading"]
             _require(abs(heading_error(target, current.bearing)) <= 100, "standalone heading limit")
@@ -305,7 +308,7 @@ class _ApproachModel(CourseModel):
             turns.append(dict(leg=index, target=target, pulses=budget.pulses))
 
 
-def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, on_release=None):
+def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, on_release=None, reacquire=False):
     """Simulate supplied guarded legs once, with no return or automatic recovery.
 
     The caller supplies a checked guard and explicit grade-derived forward_limit
@@ -315,6 +318,8 @@ def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, o
     seed or bypassing its feedback checks. Do not mix it with the separate D cycle.
     on_release(guard, true_position, observation) sees the first feedback after
     each simulated W release. Its return value never directs the controller.
+    reacquire uses the two entry headings from a fresh review. The caller
+    must verify the starting checkpoint or interior before simulating.
     The original goal and guard still evaluate all observed positions and traces.
     """
     _require(bool(legs) and all(a[1] == b[0] for a, b in zip(legs, legs[1:])), "broken course")
@@ -322,11 +327,12 @@ def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, o
     _require(foot_height is None or callable(foot_height), "invalid foot height function")
     _require(responses is None or (callable(responses) and not stress.cycle_d), "invalid pulse responses")
     _require(on_release is None or callable(on_release), "invalid release observer")
+    _require(type(reacquire) is bool, "invalid reentry choice")
     stops, turns = [], []
     reason = None
     with patch.object(wp, "time", sim.Clock()):
         model = _ApproachModel(legs[0][0], heading, stress, foot_height=foot_height, responses=responses,
-                               on_release=on_release)
+                               on_release=on_release, reacquire=reacquire)
         for index, (origin, goal, guard) in enumerate(legs, 1):
             model.guard = guard
             try:
