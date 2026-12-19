@@ -230,10 +230,20 @@ class CourseModel(sim.LaneModel):
 
 
 class _ApproachModel(CourseModel):
-    def __init__(self, origin, heading, stress, *, foot_height=None):
+    def __init__(self, origin, heading, stress, *, foot_height=None, responses=None):
         super().__init__(origin, heading, stress)
         self.foot_height = foot_height
+        self.responses = responses
         self.maximum_pulses = 0
+
+    def response(self, key, hold):
+        if self.responses is None:
+            return super().response(key, hold)
+        rate, delay, lateral = self.responses(key, hold)
+        _require(all(type(v) in (int, float) and math.isfinite(v) for v in (rate, delay, lateral))
+                 and 0 <= delay <= 50 and (rate < 0 if key == "d" else rate > 0)
+                 and (key == "w" or lateral == 0), "invalid simulated response")
+        return rate, delay, lateral
 
     def point(self, x, z):
         if self.foot_height is None:
@@ -289,21 +299,24 @@ class _ApproachModel(CourseModel):
             turns.append(dict(leg=index, target=target, pulses=budget.pulses))
 
 
-def approach_trial(legs, heading, stress, *, foot_height=None):
+def approach_trial(legs, heading, stress, *, foot_height=None, responses=None):
     """Simulate supplied guarded legs once, with no return or automatic recovery.
 
     The caller supplies a checked guard and explicit grade-derived forward_limit
     for each leg. No course or physical timing qualification is inferred here.
     Optional foot_height(guard, x, z) supplies simulated Y before read errors.
+    Optional responses(key, hold) varies each pulse without changing the controller's
+    seed or bypassing its feedback checks. Do not mix it with the separate D cycle.
     The original goal and guard still evaluate all observed positions and traces.
     """
     _require(bool(legs) and all(a[1] == b[0] for a, b in zip(legs, legs[1:])), "broken course")
     _require(type(heading) in (float, int) and -180 <= heading <= 180, "invalid heading")
     _require(foot_height is None or callable(foot_height), "invalid foot height function")
+    _require(responses is None or (callable(responses) and not stress.cycle_d), "invalid pulse responses")
     stops, turns = [], []
     reason = None
     with patch.object(wp, "time", sim.Clock()):
-        model = _ApproachModel(legs[0][0], heading, stress, foot_height=foot_height)
+        model = _ApproachModel(legs[0][0], heading, stress, foot_height=foot_height, responses=responses)
         for index, (origin, goal, guard) in enumerate(legs, 1):
             model.guard = guard
             try:

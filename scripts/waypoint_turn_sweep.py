@@ -93,22 +93,27 @@ class LaneModel:
         return {"w": Calibration("w", W_SEED*math.sin(angle), W_SEED*math.cos(angle),
                                  100, W_SEED*100, 0.)}
 
+    def response(self, key, hold):
+        """Speed (units/s or signed degrees/ms), added ms and lateral travel."""
+        if key == "w":
+            return self.profile
+        return TURN_RATES[key], TURN_DELAYS[key] if self.delay is None else self.delay, 0.
+
     def pulse(self, action, *, focus):
         key, hold = action.key, action.hold_ms
         if focus or key not in ("a", "d", "w") or not 20 <= hold <= 150:
             raise AssertionError("Unexpected simulation action")
+        rate, delay, lateral = self.response(key, hold)
         self.keys.append(key)
         if key == "w":
-            speed, delay, lateral = self.profile
-            along = speed*(hold+delay)/1000
+            along = rate*(hold+delay)/1000
             angle = math.radians(self.bearing)
             self.x += along*math.sin(angle) + lateral*math.cos(angle)
             self.z += along*math.cos(angle) - lateral*math.sin(angle)
             self.peak_lateral = max(self.peak_lateral, abs(self.x))
             change, seconds = self.yaw, WALK_SECONDS - .15
         else:
-            delay = TURN_DELAYS[key] if self.delay is None else self.delay
-            change, seconds = TURN_RATES[key]*(hold+delay), TURN_SECONDS - .5
+            change, seconds = rate*(hold+delay), TURN_SECONDS - .5
         self.bearing = wp.heading_error(self.bearing+change, 0)
         self.clock.sleep(seconds - self.read_seconds + self.extra_seconds)
         # Supply the modeled midpoint as the synthetic executor observation.

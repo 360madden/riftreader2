@@ -83,6 +83,46 @@ class CourseReplayTests(unittest.TestCase):
         self.assertEqual(result["legs"][1]["turnPulses"], 1)
         self.assertEqual(damp.call_args.args[3], self.legs[1][2].model["bearing"])
 
+    def test_response_cycle_changes_each_pulse_but_preserves_feedback_and_limits(self):
+        for _, _, guard in self.legs:
+            guard.forward_limit = 125
+        calls = []
+
+        def varied(key, hold):
+            calls.append((key, hold))
+            if key == "w":
+                return (6.1, 5., .0003) if len(calls) % 2 else (5.8, 12., -.0005)
+            return (.166 if key == "a" else -.173, 9., 0.)
+
+        args = self.legs, -65., replay.Stress("responses")
+        result = replay.approach_trial(*args, responses=varied)
+        self.assertEqual(result["completed"], 2)
+        self.assertEqual(result["keys"], "".join(k for k, _ in calls))
+        self.assertTrue(all(k in result["keys"] for k in "awd"))
+        self.assertLessEqual(max(t for k, t in calls if k == "w"), 125)
+        self.assertLessEqual(result["maximumPulses"], 5)
+        self.assertNotEqual(result["finalXYZ"], replay.approach_trial(*args)["finalXYZ"])
+        self.assertFalse(result["inputSent"] or result["navigationQualified"])
+        # The response is external to prediction. An implausibly large step
+        # must not justify itself with a recalibrated speed or wider guard.
+        stopped = replay.approach_trial(self.legs, 0., args[2], responses=lambda *_: (19., 5., 0.))
+        self.assertEqual(stopped["completed"], 0)
+        self.assertEqual(stopped["keys"], "w")
+        self.assertTrue(stopped["stopReason"])
+
+    def test_rejects_invalid_or_conflicting_motion_responses(self):
+        self.legs[0][2].forward_limit = 150
+        with self.assertRaisesRegex(ValueError, "invalid pulse responses"):
+            replay.approach_trial(self.legs, 0., replay.Stress("clash", cycle_d=True),
+                                  responses=lambda *_: (6., 1., 0.))
+        for angle, sample in ((0., (-6., 1., 0.)), (0., (6., 51., 0.)), (0., (6., 1., float("nan"))),
+                              (45., (.163, 7., 0.)), (-45., (.173, 8., .1))):
+            with self.subTest(angle=angle, sample=sample):
+                trial = replay.approach_trial(self.legs, angle, replay.Stress("invalid"),
+                                               responses=lambda *_: sample)
+                self.assertEqual((trial["completed"], trial["keys"]), (0, ""))
+                self.assertEqual(trial["stopReason"], "invalid simulated response")
+
     def test_foot_height_applies_to_every_true_pose_and_keeps_original_goals(self):
         for _, _, guard in self.legs:
             guard.forward_limit = 150
