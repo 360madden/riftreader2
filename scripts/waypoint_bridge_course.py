@@ -461,11 +461,70 @@ def _results(legs, heading, cases, *, foot_height=None):
                        case.phase, len(legs)) for case in cases]
 
 
-def _west_responses(root, legs, heading, height, *, groups=None):
+def _interruption_check(root, legs):
+    """Retest each simulated West release independently of the next planned leg."""
+    rows = checkpoints.checkpoints(root, west_bypass=True)
+    _require(len(rows) == 36 and len(legs) == len(rows)+48, "incomplete West bypass for reentry")
+    indices = {}
+    for index, row in enumerate(rows):
+        _, goal, guard = legs[index]
+        selected = checkpoints.confirm(row, guard, west_bypass=True)
+        _require(guard not in indices and goal == Position(*row["goalXYZ"])
+                 and selected["maximumForwardMs"] == guard.forward_limit, "changed West reentry guide")
+        indices[guard] = index
+
+    @lru_cache(maxsize=32768)
+    def locate(point):
+        return checkpoints.reacquire(rows, point)
+
+    result = dict(approachReleases=0, anchor=0, interior=0, face=0, walk=0, withheld=0, bridgeStops=0,
+                  **LIMITS, automaticResume=False,
+                  scope="Hypothetical new reviews after W on the approach only. Check the simulated root, "
+                        "observed point and opposite read error. No combat, session or live recovery inferred.")
+
+    def observe(guard, actual, pose):
+        if guard not in indices:
+            return  # Bridge simulation has no scoped checkpoint or reentry.
+        i = indices[guard]
+        result["approachReleases"] += 1
+        obs = pose.position
+        opposite = Position(2*actual.x-obs.x, 2*actual.y-obs.y, 2*actual.z-obs.z)
+        at_end = planar_distance(obs, Position(*TIP)) <= checkpoints.ARRIVAL+RADIAL
+        try:
+            row, inside = locate(obs)
+        except ValueError:
+            result["bridgeStops" if at_end else "withheld"] += 1
+            return
+        # An intervention may leave us partway through this guide or at
+        # the next anchor. Any other successful selection is a replay fault.
+        j = i if inside else i+1
+        _require(not at_end and j < len(rows) and row == rows[j], "reentry would skip or repeat a guide")
+        _, target, selected = legs[j]
+        try:
+            for point in (obs, actual, opposite):
+                if replay.wp.spatial_distance(obs, point) > .02 or locate(point) != (row, inside):
+                    result["withheld"] += 1
+                    return
+                selected.check(point)
+            plan = replay.approach_plan(obs, pose.bearing, target, replay.sim.TURN_SEEDS,
+                                        forward_limit=selected.forward_limit, split_long_turns=True)
+        except ValueError:
+            result["withheld"] += 1
+            return
+        result["interior" if inside else "anchor"] += 1
+        result[plan["action"]] += 1
+
+    return result, observe
+
+
+def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=False):
     """Keep the timing and displacement of each archived pulse paired."""
     from scripts.waypoint_west_responses import AUDIT, group_key, response_groups
     if groups is None:
         groups = response_groups(root)
+    extra, options = {}, {}
+    if west_bypass:
+        extra["interruptions"], options["on_release"] = _interruption_check(root, legs)
     ranges = {group: (min(r[0] for r in samples), max(r[0] for r in samples))
               for group, samples in groups.items()}
     holds = {}
@@ -493,13 +552,13 @@ def _west_responses(root, legs, heading, height, *, groups=None):
                 return rate, delay, lateral
 
             case = replay.Stress(f"west-{offset}-{phase}", phase=phase, y_bias=.01176, z_axis=phase < 0)
-            trial = replay.approach_trial(legs, heading, case, foot_height=height, responses=response)
+            trial = replay.approach_trial(legs, heading, case, foot_height=height, responses=response, **options)
             row = _trial_row(trial, phase, len(legs))
             results.append(dict(row, offset=offset, pulses=sum(cursor.values()), outsideHoldRange=outside,
                                 outsideKeyRange=outside_key, matchedKeyDuration=matches))
     counts = {key+("-long" if long else "-short"): len(rows) for (key, long), rows in groups.items()}
     stopped = sum(not row["finished"] for row in results)
-    return dict(auditSha256=AUDIT, groupSizes=counts, offsets=offsets, results=results,
+    return dict(auditSha256=AUDIT, groupSizes=counts, offsets=offsets, results=results, **extra,
                 keyDurations={k: sorted(v) for k, v in holds.items()},
                 completeCases=len(results)-stopped, stoppedCases=stopped,
                 scope="Simulated speeds and signed lateral steps paired with estimated midpoint delay. "
@@ -595,7 +654,7 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
     if west_responses:
         from scripts.waypoint_west_responses import response_groups
         groups = response_groups(root)
-        extra["westResponses"] = _west_responses(root, legs, heading, height, groups=groups)
+        extra["westResponses"] = _west_responses(root, legs, heading, height, groups=groups, west_bypass=west_bypass)
     if compare_player_height:
         extra["playerTerrainTrial"] = _compare_player(legs, heading, cases, controls, height, root, groups)
     count = sum(r["finished"] for r in results)
@@ -628,7 +687,8 @@ def main(argv=None):
     parser.add_argument("--tangent-gap-y", type=float,
                         help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
     parser.add_argument("--west-responses", action="store_true",
-                        help="also cycle the 68 archived West pulse responses with three pose-error profiles")
+                        help="cycle the 68 archived West responses with three pose-error profiles. With "
+                             "--west-bypass also check independent reentry after each approach W.")
     parser.add_argument("--compare-player-height", action="store_true",
                         help="compare the measured .25 slope correction on terrain only, retaining original "
                              "stops. Requires --from-west and --detour.")

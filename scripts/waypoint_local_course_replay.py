@@ -124,6 +124,7 @@ class CourseModel(sim.LaneModel):
     def read(self):
         self.clock.sleep(self.read_seconds)
         point = self.point(self.x, self.z)
+        self.ideal = point
         # Alternate bounded independent read errors, including at rest.
         phase = self.phase
         self.phase = -phase
@@ -230,10 +231,11 @@ class CourseModel(sim.LaneModel):
 
 
 class _ApproachModel(CourseModel):
-    def __init__(self, origin, heading, stress, *, foot_height=None, responses=None):
+    def __init__(self, origin, heading, stress, *, foot_height=None, responses=None, on_release=None):
         super().__init__(origin, heading, stress)
         self.foot_height = foot_height
         self.responses = responses
+        self.on_release = on_release
         self.maximum_pulses = 0
 
     def response(self, key, hold):
@@ -254,7 +256,10 @@ class _ApproachModel(CourseModel):
         return Position(x, y, z)
 
     def read(self):
+        after_walk = self.step is not None
         pose = super().read()
+        if after_walk and self.on_release is not None:
+            self.on_release(self.guard, self.ideal, pose)
         if self.stage == "turn":
             _require(wp.spatial_distance(pose.position, self.anchor) < wp.TURN_DRIFT_LIMIT,
                      "turn displacement")
@@ -300,7 +305,7 @@ class _ApproachModel(CourseModel):
             turns.append(dict(leg=index, target=target, pulses=budget.pulses))
 
 
-def approach_trial(legs, heading, stress, *, foot_height=None, responses=None):
+def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, on_release=None):
     """Simulate supplied guarded legs once, with no return or automatic recovery.
 
     The caller supplies a checked guard and explicit grade-derived forward_limit
@@ -308,16 +313,20 @@ def approach_trial(legs, heading, stress, *, foot_height=None, responses=None):
     Optional foot_height(guard, x, z) supplies simulated Y before read errors.
     Optional responses(key, hold) varies each pulse without changing the controller's
     seed or bypassing its feedback checks. Do not mix it with the separate D cycle.
+    on_release(guard, true_position, observation) sees the first feedback after
+    each simulated W release. Its return value never directs the controller.
     The original goal and guard still evaluate all observed positions and traces.
     """
     _require(bool(legs) and all(a[1] == b[0] for a, b in zip(legs, legs[1:])), "broken course")
     _require(type(heading) in (float, int) and -180 <= heading <= 180, "invalid heading")
     _require(foot_height is None or callable(foot_height), "invalid foot height function")
     _require(responses is None or (callable(responses) and not stress.cycle_d), "invalid pulse responses")
+    _require(on_release is None or callable(on_release), "invalid release observer")
     stops, turns = [], []
     reason = None
     with patch.object(wp, "time", sim.Clock()):
-        model = _ApproachModel(legs[0][0], heading, stress, foot_height=foot_height, responses=responses)
+        model = _ApproachModel(legs[0][0], heading, stress, foot_height=foot_height, responses=responses,
+                               on_release=on_release)
         for index, (origin, goal, guard) in enumerate(legs, 1):
             model.guard = guard
             try:

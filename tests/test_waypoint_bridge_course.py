@@ -245,6 +245,40 @@ class MotionTests(unittest.TestCase):
 
 
 class ResponseTests(unittest.TestCase):
+    def test_release_diagnostic_cannot_select_a_wrong_guide_or_cross_the_bridge(self):
+        from unittest.mock import Mock
+        end = Position(*course.TIP)
+        points = [Position(end.x-2*(36-i), end.y, end.z) for i in range(37)]
+        rows = [dict(index=i+1, mode="watch", bearing=90., distanceXZ=2.,
+                     origin=[a.x, a.y, a.z], goalXYZ=[b.x, b.y, b.z])
+                for i, (a, b) in enumerate(zip(points, points[1:]))]
+        legs = [(a, b, Mock(forward_limit=150)) for a, b in zip(points, points[1:])]
+        with patch.object(course.checkpoints, "checkpoints", return_value=rows), \
+                patch.object(course.checkpoints, "confirm", return_value=dict(maximumForwardMs=150)):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                course._interruption_check(ROOT, legs)
+            report, observe = course._interruption_check(ROOT, legs+[None]*48)
+
+        def release(i, step, heading, offset=0.):
+            p = Position(points[i].x+step, end.y, end.z)
+            seen = Position(p.x+offset, end.y, end.z)
+            observe(legs[i][2], p, course.replay.wp.Snapshot(seen, heading, 1., "offline"))
+
+        release(0, 1., 90.)
+        release(1, 2., -90.)
+        release(2, 1.7, 90.)
+        release(2, 1.712, 90., .005)  # Opposite read leaves the .29 anchor.
+        release(35, 2., 90.)
+        observe(object(), end, None)  # No bridge lane supplies reentry.
+        self.assertEqual(report["approachReleases"], 5)
+        self.assertEqual((report["interior"], report["anchor"], report["withheld"], report["bridgeStops"]),
+                         (1, 1, 2, 1))
+        self.assertEqual((report["walk"], report["face"]), (1, 1))
+        self.assertTrue(report["STOP"])
+        self.assertFalse(report["automaticResume"] or report["inputSent"])
+        with self.assertRaisesRegex(ValueError, "skip or repeat"):
+            release(0, 4., 90.)
+
     def test_each_cycle_pairs_delay_rate_and_signed_lateral_and_restarts_per_phase(self):
         from scripts import waypoint_west_responses as archived
         groups = {("w", True): ((110, 12., 5., -.003), (150, 6., 6., .002)),

@@ -123,6 +123,26 @@ class CourseReplayTests(unittest.TestCase):
                 self.assertEqual((trial["completed"], trial["keys"]), (0, ""))
                 self.assertEqual(trial["stopReason"], "invalid simulated response")
 
+    def test_observer_sees_only_the_first_feedback_after_each_released_walk(self):
+        guard = self.legs[0][2]
+        guard.forward_limit = 150
+        args = self.legs[:1], 90., replay.Stress("release", phase=.45)
+        seen = []
+        expected = replay.approach_trial(*args)
+        result = replay.approach_trial(*args, on_release=lambda *values: seen.append(values))
+        self.assertEqual(result, expected)
+        self.assertEqual(result["completed"], 1)
+        self.assertTrue(result["turnPulses"])
+        self.assertGreater(len(seen), 1)
+        self.assertEqual(len(seen), result["keys"].count("w"))
+        for active, actual, snapshot in seen:
+            self.assertIs(active, guard)
+            self.assertAlmostEqual(abs(snapshot.position.x-actual.x), .0045)
+            self.assertAlmostEqual(abs(snapshot.position.y-actual.y), .0045)
+        self.assertEqual(seen[-1][1], replay.Position(*result["finalXYZ"]))
+        with self.assertRaisesRegex(ValueError, "release observer"):
+            replay.approach_trial(*args, on_release=True)
+
     def test_foot_height_applies_to_every_true_pose_and_keeps_original_goals(self):
         for _, _, guard in self.legs:
             guard.forward_limit = 150
