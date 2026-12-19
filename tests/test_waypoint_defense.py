@@ -376,6 +376,37 @@ class DefenseTests(unittest.TestCase):
         self.onset(edit=lambda f: f["sweepingStrike"].update(readiness="blocked"))
         self.assertEqual(self.release()["reason"], "spent-ready-ability-blocked")
 
+    def test_full_health_baseline_attack_veto_lasts_until_a_separate_window(self):
+        self.sparse_setup()
+        self.assertEqual(self.read(combat=False, incoming=True), "release-motion")
+        first = self.attacks[0]
+        self.assertFalse(self.p.directed_attack)
+        for _ in range(9):
+            self.assertEqual(self.read(combat=False, awaiting=True), "release-motion")
+        self.assertFalse(self.p.directed_attack)
+        # A different review can start after the same callback has aged out.
+        now = self.clock
+        self.sparse_setup()
+        self.clock = now
+        self.attacks.append(first)
+        self.assertEqual(self.read(combat=False), "watch")
+        self.assertFalse(self.p.directed_attack)
+
+    def test_baseline_never_supplies_a_trigger_even_if_combat_follows(self):
+        self.sparse_setup()
+        self.assertEqual(self.read(combat=False, incoming=True), "release-motion")
+        self.assertEqual(self.read(awaiting=True), "release-motion")
+        self.assertFalse(self.p.directed_attack)
+        self.assertEqual(self.release()["action"], "halt")
+        self.assertEqual(self.p.attempts, 0)
+        self.sparse_setup()
+        self.assertEqual(self.read(combat=False, incoming=True), "release-motion")
+        self.read(awaiting=True, incoming=True)
+        self.assertTrue(self.p.directed_attack)
+        result = self.release()
+        self.assertEqual((result["action"], result["attackSequence"]), ("strike", 2))
+        self.assertAlmostEqual(result["attackAgeSeconds"], .18)
+
     def test_historical_attack_or_only_hp_or_combat_never_initiates(self):
         self.assertEqual(self.read(incoming=True), "release-motion")
         self.assertEqual(self.release()["action"], "wait")

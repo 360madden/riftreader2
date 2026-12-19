@@ -177,6 +177,28 @@ class StreamTests(unittest.TestCase):
             self.s.next()
         self.assertEqual(len(self.failures), 1)
 
+    def test_recent_sparse_baseline_stops_motion_once_and_keeps_watching(self):
+        self.enable_sparse()
+        with self.s:
+            attacks = [(A, 9.9)]
+            baseline = self.read(sparse(1, attacks=attacks))
+            self.assertFalse(baseline.report["incoming"])
+            self.assertTrue(self.s.hazardous)
+            self.assertEqual(self.alerts, [baseline])
+            self.read(sparse(2, attacks=attacks))
+            later = self.read(sparse(3, attacks=attacks+[(B, 10.03)]))
+            self.assertEqual(later.report["incomingCount"], 1)
+            self.assertEqual(later.report["attackers"], [B])
+            self.assertEqual(self.alerts, [baseline])
+            self.assertFalse(self.failures)
+
+    def test_aged_out_history_alone_does_not_revoke_a_new_window(self):
+        with self.s:
+            self.read(sample(1, 12.01, attacks=[(A, 10.)]))
+            self.read(sample(2, 12.03, attacks=[(A, 10.)]))
+            self.assertFalse(self.s.hazardous)
+            self.assertFalse(self.alerts)
+
     def test_existing_combat_releases_motion_but_does_not_stop_observation(self):
         with self.s:
             combat = sample()

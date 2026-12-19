@@ -161,6 +161,17 @@ def _validate(frame, player):
     return {k: latch[k] for k in counters}
 
 
+def recent_baseline_attack(report):
+    """Veto travel for recent player-directed history in a verified first report.
+
+    This uses only the two Lua clocks. It never makes a baseline callback a
+    new attack, even if a later observation confirms ongoing combat.
+    """
+    attack = report["lastAttack"]
+    return (report["baseline"] and attack is not None
+            and 0 <= report["frameTime"]-attack["clock"] <= WINDOW)
+
+
 def sparse_observation(frame, report):
     """For an already verified CombatWatch report, tolerate only absent player flags.
 

@@ -19,7 +19,8 @@ import ntpath
 import re
 
 from scripts.physical_combat_watch import (
-    CombatWatch, SWEEP_ID, SWEEP_NAME, _identity, _unit, _ability, _number, sparse_observation,
+    CombatWatch, SWEEP_ID, SWEEP_NAME, _identity, _unit, _ability, _number,
+    recent_baseline_attack, sparse_observation,
 )
 from scripts.player_action_coordinator import PlayerActionCoordinator
 from scripts.summarize_native_vitals_burst import BUILD_1182
@@ -304,7 +305,8 @@ class WaypointDefense:
                 self._attack = None
             return self._decision(self.action, "awaiting-motion-release" if releasing else "awaiting-ready-receipt")
         if self._start is None:
-            if not report["alert"] and not report["combat"] and report["health"] == self.maximum:
+            if (not report["alert"] and not recent_baseline_attack(verified)
+                    and not report["combat"] and report["health"] == self.maximum):
                 return self._decision("watch", "passive-observation" if self._sparse else "no-new-threat")
             self._start = sampled
             return self._decision("release-motion", "hazard-observed")

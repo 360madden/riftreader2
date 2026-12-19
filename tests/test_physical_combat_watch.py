@@ -135,6 +135,18 @@ class WatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.observe(sample(2, 10.25))
 
+    def test_recent_baseline_veto_is_inclusive_and_does_not_count_a_new_attack(self):
+        for stamp, expected in ((12., True), (10., True), (9.999, False)):
+            self.setUp()
+            frame = sample(1, 12., attacks=[(None, stamp)])
+            frame["combatLatch"]["lastAttack"]["kind"] = "miss"
+            r = self.observe(frame)
+            self.assertEqual(c.recent_baseline_attack(r), expected)
+            self.assertEqual(r["incomingCount"], 0)
+            self.assertFalse(r["alert"] or r["incoming"] or r["attackers"])
+            later = self.observe(dict(frame, sequence=2, frameTime=12.1))
+            self.assertFalse(c.recent_baseline_attack(later))
+
     def test_only_new_hazards_alert_and_unselected_casters_are_distinct(self):
         old = [(A, 9.5)]
         start = self.observe(sample(attacks=old))
