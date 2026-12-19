@@ -42,7 +42,7 @@ from scripts.nav_physical_reservation import PhysicalClientIdentity, PhysicalCli
 from scripts.observe_physical import _plain_path
 from scripts.physical_move_basis_waypoint import read_basis, candidate_calibrations
 from scripts.waypoint_map import LocalMap, ZOOM_RADII, draw_route, fit_route_radius, route_length
-from scripts.waypoint_heading import choose_turn, heading_error
+from scripts.waypoint_heading import choose_turn, damp_lane_turn, heading_error
 from scripts.waypoint_seed_feedback import verify_translation, verify_turn
 from scripts.waypoint_limits import (
     MAX_ROUTE_DISTANCE, MAX_WAYPOINTS, MAX_TRIP_SECONDS,
@@ -709,7 +709,7 @@ def _read_feedback(adapter, previous, not_before):
     return pose
 
 
-def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=True):
+def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=True, lane_bearing=None):
     """Use measured A/D speeds as seeds; each released turn needs actual feedback."""
     rates = adapter.turn_rates()
     started = time.monotonic()
@@ -735,6 +735,8 @@ def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=
             budget.check()
         action = choose_turn(current.bearing, target, rates,
                              trim=budget is not None and (budget.walk_yaw_varied or budget.resumed_alignment))
+        if lane_bearing is not None and not actions:
+            action = damp_lane_turn(action, current.bearing, target, lane_bearing)
         if action is None:
             return current, actions
         if stop.is_set():
@@ -835,7 +837,7 @@ class ArrivalBounds:
 
 def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=True,
             reservation=None, budget=None, face_waypoints=False, goal_y=None, height_guide=None,
-            arrival_bounds=ArrivalBounds()):
+            arrival_bounds=ArrivalBounds(), lane_bearing=None):
     """One existing bounded controller, with a fresh feedback read per pulse."""
     def check_stop():
         if stop.is_set():
@@ -864,7 +866,8 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
         target = None
         if face_waypoints and planar_distance(current.position, goal) > controller.approach_tolerance:
             target = math.degrees(math.atan2(goal.x-current.position.x, goal.z-current.position.z))
-            current, turns = align_heading(adapter, target, current, stop, lease, budget, emit, focus=focus)
+            current, turns = align_heading(adapter, target, current, stop, lease, budget, emit, focus=focus,
+                                           lane_bearing=lane_bearing)
 
         def check_leg_pose(pose, *, released=False):
             # Use the playback corridor for intermediate guides and the tighter

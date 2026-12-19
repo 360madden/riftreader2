@@ -257,8 +257,9 @@ def _goal(adapter, start, goal, angle):
     adapter.desired = angle
 
 
-def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None):
+def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lane=False):
     """Run one stage under a current authorization. Arrival never starts another."""
+    _check(type(damp_lane) is bool and (not damp_lane or goal is not None), "lane-requires-station")
     with ThreadPoolExecutor(max_workers=1) as pool:
         gate = MotionGate(window, pool)
         adapter.attach(gate, terrain)
@@ -276,7 +277,7 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None):
         _goal(adapter, start, goal, angle)
         _save(window.root / "start.json",
               dict(start=asdict(start), goal=asdict(goal) if goal is not None else None,
-                   heading=adapter.desired, zone=zone_read, binding=adapter.binding,
+                   heading=adapter.desired, zone=zone_read, binding=adapter.binding, laneTurnDamping=damp_lane,
                    review=window.review["imageSha256"], terrain=terrain.model))
         gate.idle()
         if not window.defend:
@@ -291,6 +292,7 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None):
         else:
             result = wp.run_leg(adapter, goal.x, goal.z, gate, log, focus=False, reservation=gate,
                                 budget=budget, face_waypoints=True, goal_y=goal.y,
+                                lane_bearing=terrain.model["bearing"] if damp_lane else None,
                                 arrival_bounds=wp.ArrivalBounds.independent_reads(
                                     horizontal_error=.01, height_error=.020327))
         _save(window.root / "result.json", result)
@@ -327,11 +329,15 @@ def main(argv=None):
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--turn-to", type=float)
     action.add_argument("--station", type=float)
+    parser.add_argument("--damp-lane-turn", action="store_true",
+                        help="Shorten a small first correction across the surveyed lane by up to 8 ms")
     parser.add_argument("--execute", action="store_true", help="Execute this single reviewed movement stage")
     parser.add_argument("--defend", action="store_true", help="Confirm top-row 4 is the authorized Sweeping Strike")
     args = parser.parse_args(argv)
     if args.execute != args.defend:
         parser.error("Supply both --execute and --defend or neither for a read-only preflight")
+    if args.damp_lane_turn and args.station is None:
+        parser.error("--damp-lane-turn applies only to --station")
     try:
         _check(0 < args.lane_length <= 4 and math.isfinite(args.lane_bearing), "invalid-lane")
         refs = [(Path(path), pin) for path, pin in args.reference]
@@ -348,7 +354,8 @@ def main(argv=None):
         with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
                            physical_rift._native_reader_path().absolute(), review, defend=args.defend,
                            coverage_sha256=args.coverage_sha256) as window:
-            result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to)
+            result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to,
+                               damp_lane=args.damp_lane_turn)
         _check(not window.stream.hazardous, "post-action-hazard")
         print(json.dumps(dict(result, STOP=True, automaticResume=False, navigationQualified=False)))
         return 0

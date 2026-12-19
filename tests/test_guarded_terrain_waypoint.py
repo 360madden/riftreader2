@@ -14,6 +14,29 @@ def pose(x=0, z=0, heading=0, delay=0, source="position-b"):
 
 
 class GuardedTerrainTests(unittest.TestCase):
+    def test_lane_adjustment_only_changes_first_turn_and_rechecks_feedback(self):
+        for lane, expected in [(None, 35), (100., 27)]:
+            adapter, stop = Mock(basis_reused=False), Mock()
+            adapter.turn_rates.return_value = {"a": .2, "d": -.2}
+            stop.is_set.return_value = stop.wait.return_value = False
+            bearings = iter((97., 102.))
+            adapter.read.side_effect = lambda: pose(heading=next(bearings))
+            final, _ = guarded.wp.align_heading(adapter, 103., pose(heading=95.), stop, Mock(),
+                                                 None, Mock(), focus=False, lane_bearing=lane)
+            self.assertEqual(final.bearing, 102.)
+            self.assertEqual([c.args[0].hold_ms for c in adapter.pulse.call_args_list], [expected, 25])
+
+    def test_shortened_turn_cannot_continue_on_opposite_or_unproductive_feedback(self):
+        for heading in (94., 95.1, 111.):
+            adapter, stop = Mock(basis_reused=False), Mock()
+            adapter.turn_rates.return_value = {"a": .2, "d": -.2}
+            stop.is_set.return_value = stop.wait.return_value = False
+            adapter.read.side_effect = lambda: pose(heading=heading)
+            with self.assertRaises(guarded.wp.WaypointError):
+                guarded.wp.align_heading(adapter, 103., pose(heading=95.), stop, Mock(),
+                                         None, Mock(), focus=False, lane_bearing=100.)
+            adapter.pulse.assert_called_once()
+
     def test_stop_verification_services_the_guard_during_both_waits(self):
         for abort, expected in [(0, 0), (1, 1), (2, 2)]:
             adapter, gate = Mock(), Mock()
