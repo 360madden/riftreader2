@@ -1,0 +1,338 @@
+"""Offline consistency check of one saved DefenseWindow directory.
+
+Unkeyed digests and replay can detect inconsistent records, not authenticate
+their producer. A terminal in-flight read may have no matching policy action.
+No game, movement receipts, review image or independent input proof is read.
+"""
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import math
+from pathlib import Path, PureWindowsPath
+from statistics import median
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import physical_defense_window as window
+from scripts import physical_survival_wire as source
+from scripts import survival_live as live
+from scripts.physical_combat_watch import CombatWatch, WINDOW, _unit, sparse_observation
+from scripts.waypoint_defense import WaypointDefense, _npc_damage, _json, _ready
+
+T = window.TICKS_PER_SECOND
+BASE = datetime(1, 1, 1, tzinfo=timezone.utc)
+# UTC endpoints are INSIDE the monotonic read interval. Allow 2 ms clock
+# disagreement, never add it to the 600 ms read or source cadence budgets.
+SLACK = T // 500
+LIMITS = dict(STOP=True, inputSent=False, executionEligible=False, navigationQualified=False,
+              movementAuthorized=False, automaticResume=False, gameResponseVerified=False,
+              keyCausalityVerified=False, eventCoverageConfirmed=False)
+
+
+class ReplayError(ValueError):
+    pass
+
+
+def check(ok, reason):
+    if not ok:
+        raise ReplayError(reason)
+
+
+def integer(n, lo=1, hi=2**63-1):
+    return type(n) is int and lo <= n <= hi
+
+
+def number(n):
+    check(type(n) in (float, int) and math.isfinite(n) and 0 <= n < 1e12, "invalid-clock")
+    return n
+
+
+def ticks(s):
+    date, digit = live.physical_rift._utc_tick_order_key(s)
+    d = date-BASE
+    return ((d.days*86400+d.seconds)*1_000_000+d.microseconds)*10+digit
+
+
+def date(t):
+    return BASE+timedelta(microseconds=t//10)
+
+
+def stats(values):
+    v = sorted(1000*x for x in values)
+    return dict(count=len(v), median=median(v), p95=v[math.ceil(.95*len(v))-1], maximum=v[-1]) if v else None
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest().upper()
+
+
+def packets(rows, target, player, session):
+    watch = CombatWatch(target, session, player)
+    observations, hazards, npc = [], [], {}
+    last = lower = upper = None
+    for i, row in enumerate(rows):
+        wire = row["wire"].encode("utf-8")
+        decoded = live.decode_frame(wire, session, player)
+        f = decoded["frame"]
+        r = watch.observe(wire, target=target)
+        check(row["schema"] == "rr2.physical-survival-wire/1" and row["target"] == target
+              and row["sessionId"] == session and row["playerId"] == player
+              and row["baseline"] is (i == 0) and row["telemetryReady"] is (i != 0)
+              and row["STOP"] is True and all(row[k] is False for k in
+                  ("inputSent", "focusChanged", "executionEligible"))
+              and wire.find(live.SUFFIX)+len(live.SUFFIX) == len(wire)
+              and row["wireSha256"] == digest(wire) and row["frameSha256"] == decoded["frameSha256"]
+              and f["eventScope"] == "selected-or-self/1" and _unit(f["player"]["id"]) == player
+              and all(_json(row[k]) == _json(f[k]) for k in ("epoch", "sequence", "frameTime")),
+              "inconsistent-observation")
+        check(sparse_observation(f, r) and not r["skippedFrames"]
+              and (not i or r["healthMax"] == observations[0][0]["healthMax"]),
+              "gap-or-unsafe-observation")
+        info = row["acquisition"]
+        a, b = number(row["startedAt"]), number(row["sampledAt"])
+        begin, end = (ticks(info[k]) for k in ("hostReadStartedUtc", "hostReadCompletedUtc"))
+        elapsed = number(info["elapsedMilliseconds"])/1000
+        scope = info["scope"]
+        check(0 < elapsed <= b-a <= source.MAX_SECONDS and 0 < end-begin <= source.MAX_SECONDS*T
+              and abs((end-begin)-elapsed*T) <= SLACK
+              and info["utcTimingScope"] == "host-read-window-not-lua-production-time"
+              and integer(info["selectedSequence"]) and info["selectedSequence"] == f["sequence"]
+              and integer(info["scans"], 1, 32) and integer(info["matchingGenerations"])
+              and scope == rows[0]["acquisition"]["scope"] and scope["mode"] == "discovered"
+              and scope["bandBytes"] == source.BAND and integer(scope["discoveredBands"], 1, 4)
+              and integer(scope["readableBands"], 1, 1024)
+              and integer(info["matchingBands"], 1, scope["readableBands"])
+              and integer(scope["bytesPerScan"], 1, source.MAX_SCOPE), "bad-acquisition")
+        low, high = end-round(b*T), begin-round(a*T)
+        lower, upper = (max(lower, low), min(upper, high)) if i else (low, high)
+        check(lower-upper <= SLACK, "inconsistent-utc-clock")
+        if i:
+            prev = rows[i-1]
+            check(last < begin and prev["sampledAt"] <= a
+                  and 0 < b-prev["sampledAt"] <= source.MAX_SECONDS
+                  and 0 < f["frameTime"]-prev["frameTime"] <= source.MAX_SECONDS
+                  and abs((b-rows[0]["sampledAt"])-(f["frameTime"]-rows[0]["frameTime"])) <= source.MAX_SKEW,
+                  "acquisition-gap")
+        last = end
+        if r["alert"] or r["combat"] or r["health"] < r["healthMax"]:
+            attack = r["lastAttack"] if r["incoming"] else None
+            identified = bool(attack and attack["kind"] == "damage" and attack.get("caster")
+                              and _npc_damage(f, attack))
+            if identified:
+                npc.setdefault(_unit(attack["caster"]), attack["clock"])
+            hazards.append(dict(sequence=f["sequence"], events=r["newEvents"], health=r["health"],
+                                combat=r["combat"], incoming=r["incomingCount"],
+                                latestLowerLevelHostileNpcDamage=identified))
+        observations.append((r, f))
+    return observations, hazards, npc, (lower+upper)//2
+
+
+def native(doc, rows, maximum):
+    logs = doc["inputs"]
+    first = logs[0]["receipt"]
+    review = first["reviewTicks"]
+    owner = first["owner"]
+    stop = PureWindowsPath(first["stopFile"])
+    check(integer(review) and integer(owner["processId"]) and integer(owner["processStartUtcTicks"])
+          and stop.is_absolute() and stop.name == "owner.stop"
+          and int(doc["target"]["processStartUtcTicks"]) < review, "invalid-owner-or-review")
+    begin = ticks(rows[0]["acquisition"]["hostReadStartedUtc"])
+    end = ticks(rows[-1]["acquisition"]["hostReadCompletedUtc"])
+    check(end-review <= (window.MAX_REVIEW+source.MAX_SECONDS)*T, "expired-window")
+    previous = max(owner["processStartUtcTicks"], review)
+    calls, combat = [], []
+    alerted = False
+    for i, log in enumerate(logs):
+        r = log["receipt"]
+        at = ticks(r["sampledAtUtc"])
+        sent = r["inputSent"]
+        done = ticks(r["releasedAtUtc"]) if sent else at
+        delay = number(log["elapsedSeconds"])
+        operation = r["operation"]
+        check(0 < delay <= (source.MAX_SECONDS if i else 3) and previous < at <= done
+              and (done-at) <= delay*T+SLACK and done-review <= window.MAX_REVIEW*T
+              and (begin <= at <= end if i else at < begin and operation == "idle-check")
+              and integer(r["reviewedInputTick"], 0, 2**32-1) and integer(r["maximumHealth"])
+              and integer(r["holdMilliseconds"])
+              and integer(r["target"]["processId"]) and integer(r["target"]["processStartUtcTicks"])
+              and type(sent) is bool and (not sent or i == len(logs)-1)
+              and (sent or all(r[k] is None for k in ("attackTicks", "insertedAtUtc",
+                  "releasedAtUtc", "releasedInputTick", "releaseFallback"))), "invalid-native-order")
+        window._same_receipt(r, doc["target"], int(doc["playerId"][1:], 16), maximum, first,
+                             r["reviewedInputTick"], (owner["processId"], owner["processStartUtcTicks"]),
+                             first["stopFile"], operation=operation, sent=sent, now=date(done))
+        if operation == "idle-check":
+            check(not alerted and not combat, "idle-after-alert")
+            alerted = r["status"] == "guard-alert"
+        else:
+            check(doc.get("defenseEnabled") is True, "unconfirmed-defense-mode")
+            if sent:
+                check(combat and combat[-1] is logs[i-1]["receipt"]
+                      and combat[-1]["reviewedInputTick"] == r["reviewedInputTick"],
+                      "changed-input-before-strike")
+            combat.append(r)
+        previous = done
+        calls.append(dict(operation=operation, status=r["status"], health=r["health"], combat=r["combat"],
+                          sent=sent, roundTripMs=1000*delay,
+                          inputTickChanged=i > 0 and r["reviewedInputTick"] != logs[i-1]["receipt"]["reviewedInputTick"],
+                          holdMs=(done-ticks(r["insertedAtUtc"]))/10000 if sent else None,
+                          sampledRelativeMs=(at-begin)/10000))
+    return calls, combat
+
+
+def strike_time(entry, rows, latest, offset):
+    """Invert the two elapsed clocks and rounded UTC ticks logged at preflight.
+
+    The action logger takes a slightly later sample. Reconstruct the evaluation
+    boundary, then require exact policy agreement including the original ticks.
+    """
+    age, clock = number(entry["attackAgeSeconds"]), number(entry["attackClock"])
+    initial = [r for r in rows if r["sampledAt"] == entry["attackSampledAt"]]
+    check(len(initial) == 1 and initial[0]["sequence"] <= latest["sequence"]
+          and integer(entry["attackTicksCandidate"]), "inconsistent-trigger")
+    when = min(r["sampledAt"]+(age-(r["frameTime"]-clock)) for r in (initial[0], latest))
+    utc = entry["attackTicksCandidate"]+math.ceil(age*T)
+    check(0 <= entry["now"]-when <= .01 and utc % 10 == 0
+          and abs(utc-round(when*T)-offset) <= SLACK, "inconsistent-attack-time")
+    return when, date(utc)
+
+
+def decisions(doc, rows, observations, policy, combat, offset):
+    """One action per consumed packet, plus an action for each defense receipt."""
+    activity, hit = [], None
+    index, used = -1, 0
+    previous = 0
+    release = doc.get("releasedAtMonotonic")
+    pending_ready = False
+    for entry in doc["actions"]:
+        seq, now = entry["sequence"], number(entry["now"])
+        check(integer(seq) and previous <= now and seq >= rows[0]["sequence"], "invalid-decision-clock")
+        previous = now
+        if index < 0 or seq != rows[index]["sequence"]:
+            pending = entry["reason"] == "awaiting-ready-receipt"
+            if pending and not pending_ready:
+                check(index > 0 and policy.directed_attack and _ready(observations[index][1], True),
+                      "unexplained-pending-frame")
+                pending_ready = True
+            index += 1
+            row = rows[index]
+            report, frame = observations[index]
+            check(seq == row["sequence"] and 0 <= now-row["sampledAt"] <= source.MAX_SECONDS,
+                  "missing-or-stale-action")
+            candidate = doc["hit"] if doc["hit"] and doc["hit"]["sequence"] == seq else None
+            expected = policy.update(report, frame, started_at=row["startedAt"], sampled_at=row["sampledAt"],
+                                     now=now, hit=candidate, preflight_pending=pending,
+                                     awaiting_release=not pending and policy.action == "release-motion")
+            if candidate is not None:
+                check(candidate["candidate"] is True and release is not None
+                      and 0 < now-release <= WINDOW, "hit-outside-release")
+                hit = candidate
+        else:
+            check(index > 0 and used < len(combat), "extra-action")
+            receipt = combat[used]
+            used += 1
+            logged = offset+round(now*T)
+            at = ticks(receipt["sampledAtUtc"])
+            check(at <= logged+SLACK and 0 <= now-row["sampledAt"] <= source.MAX_SECONDS,
+                  "inconsistent-defense-clock")
+            if receipt["inputSent"]:
+                check(policy.action == "strike" and row["sampledAt"] < number(release) <= now
+                      and now-release <= .01 and integer(receipt["releasedInputTick"], 0, 2**32-1)
+                      and integer(receipt["attackTicks"])
+                      and ticks(receipt["releasedAtUtc"]) <= offset+round(release*T)+SLACK,
+                      "inconsistent-release")
+                expected = policy.receipt(receipt, now=release,
+                                          utc_now=date(max(at, offset+round(release*T))))
+            else:
+                check(policy.action in ("release-motion", "preflight")
+                      and (pending_ready or policy.directed_attack and _ready(frame, True)),
+                      "unexplained-preflight")
+                pending_ready = False
+                when, utc = (strike_time(entry, rows, row, offset) if entry["action"] == "strike"
+                             else (now, date(max(logged, at))))
+                expected = policy.released(receipt, now=when, utc_now=utc)
+        check(expected["action"] != "halt" and _json(dict(expected, sequence=seq, now=now)) == _json(entry),
+              "decision-mismatch")
+        activity.append(dict(sequence=seq, action=entry["action"], reason=entry["reason"],
+                             sinceSampleMs=1000*(now-row["sampledAt"]),
+                             attackAgeMs=entry["attackAgeSeconds"]*1000 if "attackAgeSeconds" in entry else None,
+                             sinceStartMs=1000*(now-rows[0]["startedAt"])))
+    check(index >= 1 and used == len(combat) and policy.action != "strike" and not pending_ready
+          and (release is not None) == any(r["inputSent"] for r in combat)
+          and _json(hit) == _json(doc["hit"]), "incomplete-actions")
+    return activity, index+1
+
+
+def replay(directory):
+    def read(name, bound):
+        with (Path(directory)/name).open("rb") as f:
+            data = f.read(bound+1)
+        check(0 < len(data) <= bound, "missing-or-oversized-evidence")
+        return data
+
+    raw = read("receipts.json", 2**20)
+    packets_raw = read("observations.jsonl", 8*2**20)
+    doc = json.loads(raw, object_pairs_hook=live._strict_object)
+    lines = packets_raw.splitlines()
+    check(2 <= len(lines) <= 256 and 1 <= len(doc["inputs"]) <= 256
+          and 2 <= len(doc["actions"]) <= 512 and doc["automaticResume"] is False
+          and type(doc["stopped"]) is bool and doc["failure"] is None
+          and ("defenseEnabled" in doc) == ("releasedAtMonotonic" in doc)
+          and ("defenseEnabled" not in doc or type(doc["defenseEnabled"]) is bool), "incomplete-window")
+    rows = [json.loads(s, object_pairs_hook=live._strict_object) for s in lines]
+    _json([doc, rows])  # reject non-finite numbers even in unused metadata
+    target, player = doc["target"], doc["playerId"]
+    session = rows[0]["sessionId"]
+    check(_unit(player) == player and live.NONCE.fullmatch(session), "invalid-binding")
+    observed, hazards, npc, offset = packets(rows, target, player, session)
+    check(doc["hazardous"] is bool(hazards), "hazard-mismatch")
+    reports = [r for r, _ in observed]
+    maximum = reports[0]["healthMax"]
+    policy = WaypointDefense(target, session, player, maximum, allow_sparse=True)
+    calls, combat = native(doc, rows, maximum)
+    actions, consumed = decisions(doc, rows, observed, policy, combat, offset)
+    hits = set(doc["hit"]["recipients"]) if doc["hit"] else set()
+    alert = any(call["status"] == "guard-alert" for call in calls)
+    pairs = list(zip(rows, rows[1:]))
+    return dict(schema="rr2.physical-defense-replay/1", status="consistent", **LIMITS,
+                receiptsSha256=digest(raw), observationsSha256=digest(packets_raw),
+                sourceIdentitySha256=reports[0]["sourceIdentitySha256"], epoch=reports[0]["epoch"],
+                host=target["hostName"], samples=len(rows), unconsumedTail=len(rows)-consumed,
+                durationSeconds=rows[-1]["sampledAt"]-rows[0]["startedAt"],
+                acquisitionMs=stats(x["acquisition"]["elapsedMilliseconds"]/1000 for x in rows),
+                hostCadenceMs=stats(b["sampledAt"]-a["sampledAt"] for a, b in pairs),
+                sourceCadenceMs=stats(b["frameTime"]-a["frameTime"] for a, b in pairs),
+                startupMs=calls[0]["roundTripMs"], nativeRoundTripMs=stats(
+                    log["elapsedSeconds"] for log in doc["inputs"][1:]),
+                native=calls, actions=actions, hazards=hazards, ownerStopped=doc["stopped"],
+                nativeGuardAlert=alert, anyRecordedHazard=alert or bool(hazards) or bool(combat),
+                minimumNativeHealth=min(call["health"] for call in calls),
+                incoming=sum(r["incomingCount"] for r in reports), minimumHealth=min(r["health"] for r in reports),
+                maximumHealth=maximum, unknownCombat=sum(r["combat"] is None for r in reports),
+                unknownDead=sum(r["dead"] is None for r in reports),
+                distinctLowerLevelNpcAttackers=len(npc), defenseEnabled=doc.get("defenseEnabled"),
+                preflights=sum(not r["inputSent"] for r in combat), strikeReleased=any(r["inputSent"] for r in combat),
+                hitCandidate=bool(hits), distinctHostileHitCandidates=len(hits),
+                distinctAttackingNpcHitCandidates=sum(npc[k] <= doc["hit"]["firstClock"] for k in hits & npc.keys()),
+                scope="Internal consistency only. Missing booleans remain unknown. No visual, movement, "
+                      "input continuity or absolute freshness proof. Hostile recipients are only counted "
+                      "as NPC candidates when independently seen as lower-level NPC attackers.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    try:
+        print(json.dumps(replay(parser.parse_args(argv).directory), allow_nan=False, indent=2))
+        return 0
+    except (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError, ArithmeticError, RecursionError) as exc:
+        reason = str(exc) if isinstance(exc, ReplayError) else "invalid-record"
+        print(json.dumps(dict(status="inconsistent-or-incomplete", reason=reason, **LIMITS)))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
