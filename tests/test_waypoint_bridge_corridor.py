@@ -5,7 +5,9 @@ import unittest
 from scripts import waypoint_bridge_corridor as bridge
 from scripts.waypoint_candidate_adoption import reject_review_route
 from scripts.waypoint_corridor import assemble
+from scripts.waypoint_support_margin import endpoint_example
 from tests.test_waypoint_bridge_fence import corridor
+from tests.test_waypoint_corridor import app, terrain_replay
 
 
 def surface():
@@ -36,6 +38,36 @@ class BridgeCorridorTests(unittest.TestCase):
         for z, y in ((0., .04), (.999, .06)):
             with self.subTest(z=z), self.assertRaises(ValueError):
                 bridge._project([[.25, y, z], [37.75, y, z]], deck, deck)
+
+    def test_controller_arrival_at_planner_goals_cannot_establish_deck_clearance(self):
+        # The synthetic controller steers in XZ. Preserve the independent
+        # terrain feedback and replay the same motion with nominal goal Y.
+        deck = surface()
+        planner, _, nominal, _, _ = bridge._project([[.25, .06, 0.], [37.75, .06, 0.]], deck, deck)
+        self.assertEqual([p[::2] for p in planner], [p[::2] for p in nominal])
+        self.assertTrue(all(a[1] > b[1] for a, b in zip(planner, nominal)))
+        guide = bridge.guide
+        bounds = app.ArrivalBounds.independent_reads(**guide.ERRORS)
+        errors = dict(**guide.ERRORS, tracking_error=guide.SHELL)
+        self.assertTrue(guide.sweep_track(planner, deck, **errors)["positiveSeparationProved"])
+        for case, seed in (("combined", 0), ("fast", 4)):
+            with self.subTest(response=case):
+                legs, calls, samples, arc = terrain_replay(planner, case, seed, bounds, deck, offset=.06)
+                control = terrain_replay(nominal, case, seed, bounds, deck, offset=.06)
+                self.assertEqual((calls, samples), control[1:3])
+                self.assertEqual(len(legs), len(planner))
+                self.assertTrue(all(l["status"] == "arrived" and l["allPulsesReleased"]
+                                    and l["distance"]+guide.XZ <= .30
+                                    and abs(l["position"]["y"]-l["goal"]["y"])+guide.Y <= .50
+                                    for l in legs))
+                self.assertEqual(arc["maxJump"], 0)
+                self.assertTrue(all(y == .06 and abs(z)+guide.XZ < 1. for x, y, z in samples))
+                swept = guide.sweep_track(arc["pointsXYZ"], deck, **errors)
+                self.assertFalse(swept["positiveSeparationProved"])
+                # One admissible downward displacement at a real simulated
+                # translation endpoint suffices, without changing XZ at all.
+                self.assertTrue(any((w := endpoint_example(p, face, 0., guide.Y, guide.SHELL))
+                                    and w["overlaps"] for p in samples[1:] for face in deck))
 
     def test_source_index_map_preserves_multiplicity_and_extra_seams(self):
         goals = [[0, 0, 0], [1, 0, 0], [1, .01, 0], [3, 0, 0]]
