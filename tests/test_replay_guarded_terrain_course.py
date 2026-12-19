@@ -1,5 +1,6 @@
 """Offline course checks with synthetic joins and optional retained LEGION captures."""
 import json
+from itertools import product
 from pathlib import Path
 import shutil
 import tempfile
@@ -89,6 +90,64 @@ class SteeringTests(unittest.TestCase):
             self.audit([7., 1.], [27])
 
 
+class WideSourceTests(unittest.TestCase):
+    def setUp(self):
+        bounds = {key: dict(referenceSha256=audit.REFS[0][1]) for key in audit.CATEGORIES}
+        bounds.update({key: dict(referenceSha256=audit.seam.INDEX) for key in audit.seam.DIRECT})
+        self.model = dict(meshSha256=audit.seam.WIDE_FLOOR, wideSeamSha256=audit.seam.WIDE_FLOOR,
+                          directSeamSha256=audit.seam.INDEX, obstacleXZ=bounds)
+        self.start = dict(terrain=self.model, approach={}, watchCheckpoint=dict(mode="seam", westBypass=True))
+
+    def test_wide_mesh_requires_both_pins_and_the_complete_separate_inventory(self):
+        self.assertEqual(audit._stage_source(self.start), "seam-wide")
+        for key in ("wideSeamSha256", "meshSha256", "directSeamSha256"):
+            with self.subTest(missing=key), patch.dict(self.model), self.assertRaisesRegex(ValueError, "signature"):
+                del self.model[key]
+                audit._lane_source(self.model)
+        for edit in (dict(meshSha256=audit.seam.FLOOR), dict(wideSeamSha256=None),
+                     dict(directWatchSha256=audit.watch.INDEX), dict(directWestSha256=audit.PROJECTION)):
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "signature"):
+                audit._lane_source(dict(self.model, **edit))
+        bounds = self.model["obstacleXZ"]
+        for name in bounds.copy():
+            with self.subTest(missing=name), patch.dict(bounds), self.assertRaisesRegex(ValueError, "signature"):
+                del bounds[name]
+                audit._lane_source(self.model)
+            wrong = audit.REFS[1][1] if name in audit.seam.DIRECT else audit.seam.INDEX
+            with self.subTest(changed=name), patch.dict(bounds[name], referenceSha256=wrong), self.assertRaises(ValueError):
+                audit._lane_source(self.model)
+
+    def test_no_manual_wide_lane_or_wrong_mode_or_narrow_fallback(self):
+        for missing in ("watchCheckpoint", "approach"):
+            with patch.dict(self.start), self.assertRaisesRegex(ValueError, "bypass checkpoint"):
+                del self.start[missing]
+                audit._stage_source(self.start)
+        for selection in (dict(mode="seam"), dict(mode="seam", seamDetour=True),
+                          dict(mode="watch", westBypass=True), dict(mode="west", westBypass=True)):
+            with self.subTest(selection=selection), self.assertRaisesRegex(ValueError, "bypass checkpoint"):
+                audit._stage_source(dict(self.start, watchCheckpoint=selection))
+        del self.model["wideSeamSha256"]
+        self.model["meshSha256"] = audit.seam.FLOOR
+        self.assertEqual(audit._lane_source(self.model), "seam")
+        with self.assertRaisesRegex(ValueError, "bypass checkpoint"):
+            audit._stage_source(self.start)
+        with self.assertRaisesRegex(ValueError, "bypass checkpoint"):
+            audit._stage_source(dict(self.start, terrain=dict(obstacleXZ={})))
+
+    def test_reader_separates_the_two_seam_packages_even_at_the_same_origin(self):
+        with patch.object(audit, "TerrainFeedback") as build:
+            lane = audit._lane_reader(NAV.parent)
+            for source in ("seam", "seam-wide", "seam"):
+                lane((7164., 871., 3074.), 90., 2., source)
+        narrow, wide = build.call_args_list
+        self.assertIs(narrow.kwargs["wide_seam"], False)
+        self.assertEqual(wide.args[0], NAV.parent/"seam-wide-01/terrain.obj")
+        self.assertIs(wide.kwargs["wide_seam"], True)
+        self.assertEqual(wide.kwargs["seam_root"], NAV.parent)
+        self.assertIsNone(wide.kwargs["watch_root"])
+        self.assertIsNone(wide.kwargs["west_root"])
+
+
 class CourseJoinTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(audit.wp, "read_waypoints_basis", return_value=({}, audit.BASIS)))
@@ -114,12 +173,12 @@ class CourseJoinTests(unittest.TestCase):
 
     def test_shared_watch_lanes_cannot_hide_a_change_of_seam(self):
         names = ["stage-approach01", "stage-approach02"]
-        for first, second in ((False, True), (True, False), (True, True), (False, False)):
+        for first, second in product((None, "seamDetour", "westBypass"), repeat=2):
             rows = [stage(1, 0, 2, 90, 90), stage(2, 2, 4, 90, 90)]
             for index, (entry, alternate) in enumerate(zip(rows, (first, second)), 1):
                 selection = dict(mode="west", index=index)
                 if alternate:
-                    selection["seamDetour"] = True
+                    selection[alternate] = True
                 entry[0]["watchCheckpoint"] = selection
             with self.subTest(first=first, second=second), patch.object(audit, "_stage", side_effect=rows):
                 if first != second:
@@ -128,8 +187,15 @@ class CourseJoinTests(unittest.TestCase):
                 else:
                     report = audit.replay(NAV, names)
                     self.assertTrue(report["STOP"])
-                    self.assertEqual(["seamDetour" in r["watchCheckpoint"] for r in report["stages"]],
-                                     [first, second])
+                    self.assertEqual([r["watchCheckpoint"] for r in report["stages"]],
+                                     [entry[0]["watchCheckpoint"] for entry in rows])
+
+    def test_west_bypass_rejects_manual_stages_before_or_after_a_shared_watch_guide(self):
+        for missing in (0, 1):
+            rows = [stage(1, 0, 2, 90, 90), stage(2, 2, 4, 90, 90)]
+            rows[1-missing][0]["watchCheckpoint"] = dict(mode="watch", index=12, westBypass=True)
+            with patch.object(audit, "_stage", side_effect=rows), self.assertRaises(ValueError):
+                audit.replay(NAV, ["stage-approach01", "stage-approach02"])
 
     def test_no_empty_or_path_directed_stages(self):
         for names in ([], ["../stage-leg01"], ["stage-leg01/../other"], ["stage-dry01"]):

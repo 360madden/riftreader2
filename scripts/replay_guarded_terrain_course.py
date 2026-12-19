@@ -17,6 +17,7 @@ from scripts.movement_controller import MovementAction, Position, planar_distanc
 from scripts.replay_physical_defense import check, ticks
 from scripts.waypoint_grade_pulse import grade_pulse_limit
 from scripts.waypoint_heading import approach_plan, choose_turn, damp_lane_turn
+from scripts.waypoint_local_corridor import CATEGORIES
 from scripts import waypoint_seam_reference as seam, waypoint_watch_reference as watch
 from scripts import waypoint_watch_checkpoint as checkpoint
 from scripts.waypoint_terrain_feedback import TerrainFeedback
@@ -131,6 +132,14 @@ def _lane_source(model):
               "invalid final Watch facet signature")
     direct = {k for k, pin in pins.items() if pin == seam.INDEX}
     approach = {k for k, pin in pins.items() if pin == watch.INDEX}
+    if "wideSeamSha256" in model or model.get("meshSha256") == seam.WIDE_FLOOR:
+        check(model.get("wideSeamSha256") == model.get("meshSha256") == seam.WIDE_FLOOR
+              and model.get("directSeamSha256") == seam.INDEX and direct == set(seam.DIRECT)
+              and set(pins) == CATEGORIES | direct and not facets
+              and all(pins[k] in (REFS[0][1], REFS[1][1]) for k in CATEGORIES-direct)
+              and "directWatchSha256" not in model and "directWestSha256" not in model,
+              "invalid wide seam signature")
+        return "seam-wide"
     if approach or "directWatchSha256" in model or model.get("meshSha256") == watch.FLOOR:
         check(model.get("directWatchSha256") == watch.INDEX and model.get("meshSha256") == watch.FLOOR
               and approach == set(watch.DIRECT) and direct == set(seam.DIRECT)
@@ -145,19 +154,42 @@ def _lane_source(model):
     return "west" if _direct_west(model) else "transfer"
 
 
+def _variant(recorded):
+    check(type(recorded) is dict and ("seamDetour" not in recorded or recorded["seamDetour"] is True),
+          "invalid Watch seam detour")
+    if "westBypass" in recorded:
+        check(recorded["westBypass"] is True and "seamDetour" not in recorded,
+              "invalid Watch West bypass")
+        return "westBypass"
+    return "seamDetour" if "seamDetour" in recorded else "original"
+
+
+def _stage_source(start):
+    source = _lane_source(start["terrain"])
+    selected = start.get("watchCheckpoint", {})
+    bypass = _variant(selected) == "westBypass"
+    if bypass or source == "seam-wide":
+        mode = {"seam-wide": "seam", "west": "west", "watch": "watch", "watch-facets": "watch"}
+        check(bypass and source in mode and selected.get("mode") == mode[source]
+              and "approach" in start, "missing or mismatched West bypass checkpoint")
+    check(source != "watch-facets" or "watchCheckpoint" in start, "missing final Watch checkpoint")
+    return source
+
+
 def _lane_reader(patch):
     """Rebuild only from known local files, regardless of any path in a stage."""
     refs = [(patch/"livecheck-archive-02"/name, sha) for name, sha in REFS]
 
     @lru_cache(maxsize=4)
     def lane(origin, bearing, distance, source):
-        check(source in ("watch", "watch-facets", "seam", "west", "transfer"), "unknown lane source")
+        check(source in ("watch", "watch-facets", "seam", "seam-wide", "west", "transfer"), "unknown lane source")
         mode = "watch" if source == "watch-facets" else source
-        floor = (patch/f"{mode}-01/terrain.obj" if mode in ("seam", "watch")
+        floor = (patch/f"{mode}-01/terrain.obj" if mode in ("seam", "seam-wide", "watch")
                  else patch/"livecheck-position-01/terrain-6912-3072.obj")
         return TerrainFeedback(floor, refs, Position(*origin), bearing, distance, lateral=1., padding=1.75,
                                west_root=patch if source == "west" else None,
-                               seam_root=patch if source == "seam" else None,
+                               seam_root=patch if source in ("seam", "seam-wide") else None,
+                               wide_seam=source == "seam-wide",
                                watch_root=patch if mode == "watch" else None,
                                watch_facets=source == "watch-facets")
     return lane
@@ -165,7 +197,7 @@ def _lane_reader(patch):
 
 def _approach(start, pose, guard, rates):
     station = guard.goal(guard.length)
-    detour = start.get("watchCheckpoint", {}).get("seamDetour") is True
+    detour = _variant(start.get("watchCheckpoint", {})) != "original"
     plan = approach_plan(pose.position, pose.bearing, station, rates,
                          forward_limit=grade_pulse_limit(guard.model), split_long_turns=detour)
     _same(start["approach"], plan, "changed approach")
@@ -216,10 +248,9 @@ def _checkpoint(root, start, position, guard, *, lua=None, preinput=()):
     """Independently match the stationary native pose to the selected guide."""
     check("approach" in start, "checkpoint requires approach")
     recorded = start["watchCheckpoint"]
-    check(type(recorded) is dict and ("seamDetour" not in recorded or recorded["seamDetour"] is True),
-          "invalid Watch seam detour")
-    detour = "seamDetour" in recorded
-    rows = checkpoint.checkpoints(root, seam_detour=detour)
+    variant = _variant(recorded)
+    options = dict(west_bypass=True) if variant == "westBypass" else dict(seam_detour=variant == "seamDetour")
+    rows = checkpoint.checkpoints(root, **options)
     if "watchInterior" in start:
         check(lua is not None and len(preinput) >= 2 and preinput[1] == position,
               "missing interior start evidence")
@@ -233,14 +264,15 @@ def _checkpoint(root, start, position, guard, *, lua=None, preinput=()):
               "changed interior projection")
     else:
         row = checkpoint.locate(rows, position)
-    selected = checkpoint.confirm(row, guard, seam_detour=detour)
+    selected = checkpoint.confirm(row, guard, **options)
     _same(recorded, selected, "changed Watch checkpoint")
     trimmed = start["laneTurnDamping"] and start["goal"] is not None and selected["maximumForwardMs"] > 100
     check(start.get("entryHeadingTrim") is trimmed, "changed Watch entry trim")
 
 
 def _entry(folder, start, poses, guard, doc, review):
-    check("seamDetour" not in start and ("entryHeadingTrim" not in start or "watchCheckpoint" in start),
+    check("seamDetour" not in start and "westBypass" not in start
+          and ("entryHeadingTrim" not in start or "watchCheckpoint" in start),
           "missing or misplaced Watch checkpoint")
     anchor = poses[1].position
     if "watchInterior" in start:
@@ -347,8 +379,7 @@ def _stage(folder, basis, lane):
     check(binding.get("mode") == ("reused-seed" if reused else "measured-epoch"), "calibration mode")
     model = start["terrain"]
     check(0 < model["distanceXZ"] <= 4, "invalid lane length")
-    source = _lane_source(model)
-    check(source != "watch-facets" or "watchCheckpoint" in start, "missing final Watch checkpoint")
+    source = _stage_source(start)
     guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"], source)
     _same(_normalized(model), _normalized(guard.model), "terrain model")
     poses, windows, poses_sha = _poses(folder, identity, key, guard, ticks(info["sampledAtUtc"]))
@@ -460,6 +491,8 @@ def _stage(folder, basis, lane):
         metrics["directWestSha256"] = PROJECTION
     if "directSeamSha256" in model:
         metrics["directSeamSha256"] = seam.INDEX
+    if source == "seam-wide":
+        metrics["wideSeamSha256"] = seam.WIDE_FLOOR
     if "directWatchSha256" in model:
         metrics["directWatchSha256"] = watch.INDEX
     owner = (target, identity, binding, review["sourceIdentitySha256"], review["epoch"])
@@ -473,17 +506,21 @@ def replay(directory, stages):
     check(pin == BASIS and isinstance(stages, (tuple, list)) and stages, "missing stages or changed calibration")
 
     rows, previous = [], None
-    watch_detour = None
+    watch_variant = None
     for name in stages:
         check(re.fullmatch(r"stage-(?:leg|turn|approach)[0-9]{2,}[a-z0-9-]*", name)
               and not (directory/name).is_symlink(), "invalid stage name")
         row, owner, poses, begin, end = _stage(directory/name, basis, lane)
+        # All three variants share the West connectors and final Watch lanes.
+        # A bypass requires a confirmed checkpoint on every stage.
         if "watchCheckpoint" in row:
-            # Both variants share the West connectors and final Watch lanes.
-            # Station continuity alone would miss a switch on those stages.
-            detour = "seamDetour" in row["watchCheckpoint"]
-            check(watch_detour is None or watch_detour is detour, "changed Watch course variant")
-            watch_detour = detour
+            variant = _variant(row["watchCheckpoint"])
+            check((watch_variant is None or watch_variant == variant)
+                  and (variant != "westBypass" or not rows or watch_variant is not None),
+                  "changed Watch course variant")
+            watch_variant = variant
+        else:
+            check(watch_variant != "westBypass", "missing West bypass checkpoint")
         if previous:
             check(owner == identity and last < begin, "stage identity or time discontinuity")
             drift, angle = _stationary(previous, poses[0])

@@ -91,6 +91,22 @@ class InteriorTests(unittest.TestCase):
         self.enter()
         self.rows.assert_called_once_with(self.folder.parent.parent, seam_detour=False)
 
+    def test_west_bypass_requires_one_exclusive_nested_true_marker(self):
+        selected = dict(self.start["watchCheckpoint"], westBypass=True)
+        for bad in (None, False, 0, 1, 1., "true"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid Watch West bypass"):
+                self.enter(watchCheckpoint=dict(selected, westBypass=bad))
+        with self.assertRaisesRegex(ValueError, "invalid Watch West bypass"):
+            self.enter(watchCheckpoint=dict(selected, seamDetour=True))
+        with self.assertRaisesRegex(ValueError, "misplaced"):
+            self.enter(westBypass=True)
+        self.rows.assert_not_called()
+        with patch.object(cp, "confirm", return_value=selected) as confirm:
+            for goal in (None, self.start["goal"]):
+                self.enter(watchCheckpoint=selected, goal=goal)
+                self.rows.assert_called_with(self.folder.parent.parent, west_bypass=True)
+                confirm.assert_called_with(ROW, self.lane, west_bypass=True)
+
     def test_no_edited_claims_or_rebinding(self):
         claim = self.start["watchInterior"]
         edits = [dict(luaSelectedAt=t) for t in (10.59, 10.81, 20., True, float("nan"))]
@@ -141,6 +157,46 @@ class InteriorTests(unittest.TestCase):
 
 
 class RetainedTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT/"seam-wide-01/terrain.obj").is_file(), "Wide seam archive unavailable")
+    def test_shared_west_midpoint_becomes_ambiguous_only_on_the_bypass(self):
+        row = cp.checkpoints(ROOT, west_bypass=True)[1]
+        self.assertEqual((row["mode"], row["index"]), ("west", 2))
+        lane = audit._lane_reader(ROOT)(tuple(row["origin"]), row["bearing"], row["distanceXZ"], "west")
+        point = lane.goal(lane.length/2)
+        start = dict(watchCheckpoint=cp.confirm(row, lane), approach={}, goal=None, laneTurnDamping=False,
+                     entryHeadingTrim=False, watchInterior=dict(nativeProjection=cp.interior_projection(row, point)))
+        audit._checkpoint(ROOT, start, point, lane, lua=point, preinput=[point, point])
+        # The first bypass guide doubles back within .247 units of this midpoint.
+        start["watchCheckpoint"] = cp.confirm(row, lane, west_bypass=True)
+        with self.assertRaisesRegex(ValueError, "one Watch lane interior"):
+            audit._checkpoint(ROOT, start, point, lane, lua=point, preinput=[point, point])
+
+    @unittest.skipUnless((ROOT/"seam-wide-01/terrain.obj").is_file(), "Wide seam archive unavailable")
+    def test_west_bypass_rebuilds_the_interior_and_splits_long_turns(self):
+        row = cp.checkpoints(ROOT, west_bypass=True)[6]
+        self.assertEqual((row["mode"], row["index"]), ("seam", 5))
+        lane = audit._lane_reader(ROOT)(tuple(row["origin"]), row["bearing"], row["distanceXZ"], "seam-wide")
+        point = lane.goal(lane.length/2)
+        selected = cp.confirm(row, lane, west_bypass=True)
+        self.assertEqual(selected["modelSha256"], "F8849FA9BFAF1C08CC79F1812873BD0D8F7D4A323F1ED43C6E5C59223E05148F")
+        rates = dict(a=.17, d=-.17)
+        pose = replace(snapshot(point, 20.), bearing=158.)
+        goal = lane.goal(lane.length)
+        plan = audit.approach_plan(point, pose.bearing, goal, rates, split_long_turns=True)
+        self.assertEqual(plan["action"], "face")
+        self.assertEqual(audit.approach_plan(point, pose.bearing, goal, rates)["action"], "walk")
+        start = dict(watchCheckpoint=selected, approach=plan, heading=plan["heading"], terrain=lane.model,
+                     watchInterior=dict(nativeProjection=cp.interior_projection(row, point)),
+                     goal=None, laneTurnDamping=False, entryHeadingTrim=False)
+        self.assertEqual(audit._stage_source(start), "seam-wide")
+        audit._approach(start, pose, lane, rates)
+        audit._checkpoint(ROOT, start, point, lane, lua=point, preinput=[point, point])
+        del selected["westBypass"]
+        with self.assertRaisesRegex(ValueError, "changed approach"):
+            audit._approach(start, pose, lane, rates)
+        with self.assertRaises(ValueError):
+            audit._checkpoint(ROOT, start, point, lane, lua=point, preinput=[point, point])
+
     @unittest.skipUnless((ROOT/"seam-01/index.json").is_file(), "Seam archive unavailable")
     def test_detour_only_seam_rebuilds_from_anchor_and_interior(self):
         row = cp.checkpoints(ROOT, seam_detour=True)[6]
