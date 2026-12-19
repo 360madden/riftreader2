@@ -139,24 +139,42 @@ class MotionGate:
         completed = task.result()
         receipt = json.loads(completed.stdout, object_pairs_hook=_strict_object)
         _save(w.root / f"delivery-{self.pulses}.json", receipt)
-        if fault is not None:
-            raise fault
-        expected_exit = 2 if receipt.get("status") in ("blocked", "input-uncertain") else 0
-        _check(completed.returncode == expected_exit, "motion-exit-disagreement")
-        pins = dict(target=w.target, unit_key=w.key, max_health=w.maximum,
-                    owner=w.native.owner, stop_file=w.stop.movement_file, input_tick=before,
-                    key=action.key, hold_ms=action.hold_ms, now=datetime.now(timezone.utc))
-        if receipt.get("reason") == "interlock-idle-changed-before-admission":
-            from scripts.waypoint_motion_interlock import validate_withheld
-            w.stop.release_motion()
-            tick = validate_withheld(receipt, **pins)
-            _check(tick == before == last_input(), "external-input-at-motion-veto")
+        from scripts.waypoint_defense import _json
+        handoff = dict(schema="rr2.motion-handoff/1", index=self.pulses, key=action.key,
+                       holdMs=action.hold_ms, exitCode=completed.returncode,
+                       canonicalReceiptSha256=hashlib.sha256(_json(receipt).encode()).hexdigest().upper(),
+                       validationUtc=None, recheckedInputTick=None, recheckedAtUtc=None)
+        try:
+            if fault is not None:
+                raise fault
+            expected_exit = 2 if receipt.get("status") in ("blocked", "input-uncertain") else 0
+            _check(completed.returncode == expected_exit, "motion-exit-disagreement")
+            withheld = receipt.get("reason") == "interlock-idle-changed-before-admission"
+            if withheld:
+                from scripts.waypoint_motion_interlock import validate_withheld
+                w.stop.release_motion()
+            now = datetime.now(timezone.utc)
+            handoff["validationUtc"] = now.isoformat()
+            pins = dict(target=w.target, unit_key=w.key, max_health=w.maximum,
+                        owner=w.native.owner, stop_file=w.stop.movement_file, input_tick=before,
+                        key=action.key, hold_ms=action.hold_ms, now=now)
+            if withheld:
+                tick = validate_withheld(receipt, **pins)
+            else:
+                tick = validate_release(receipt, **pins,
+                                        hazard=w.stream.hazardous and w.stop.movement_file.exists())
+            observed = last_input()
+            handoff.update(recheckedInputTick=observed, recheckedAtUtc=datetime.now(timezone.utc).isoformat())
+            if withheld:
+                _check(tick == before == observed, "external-input-at-motion-veto")
+            else:
+                _check(tick == observed, "external-input-after-motion")
+        finally:
+            _save(w.root / f"handoff-{self.pulses}.json", handoff)
+        if withheld:
             self.interrupted = True
             w.monitor(6.)
             raise wp.Stopped("Player left idle before movement. Travel remains stopped.")
-        tick = validate_release(receipt, **pins,
-                                hazard=w.stream.hazardous and w.stop.movement_file.exists())
-        _check(tick == last_input(), "external-input-after-motion")
         w.native.tick = tick
         self.check()
         return completed

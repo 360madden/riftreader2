@@ -211,6 +211,42 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid-motion-interlock-1"):
             self.result()
 
+    def companion(self, row, delay, observed=300, code=0):
+        stamp = (data.UTC+timedelta(seconds=10.25+delay)).isoformat()
+        return dict(schema="rr2.motion-handoff/1", index=1, key=row["keys"][0], holdMs=row["holdMilliseconds"],
+                    exitCode=code, canonicalReceiptSha256=replay.digest(replay._json(row).encode()),
+                    validationUtc=stamp, recheckedAtUtc=stamp, recheckedInputTick=observed)
+
+    def test_motion_companion_binding_and_chronology(self):
+        row = self.stage()
+        self.assertFalse(self.result()["movement"]["handoffsRecorded"])
+        path = self.root/"handoff-1.json"
+        evidence = self.companion(row, .4)
+        path.write_text(json.dumps(evidence))
+        m = self.result()["movement"]
+        self.assertTrue(m["handoffsRecorded"])
+        self.assertEqual(m["deliveries"][0]["handoffSha256"], replay.digest(path.read_bytes()))
+        for field, value in dict(schema="other", index=True, key="w", holdMs=120, exitCode=2,
+                                 canonicalReceiptSha256="F"*64, recheckedInputTick=299,
+                                 validationUtc=self.source.utc(-.5).isoformat(),
+                                 recheckedAtUtc=self.source.utc(-.1).isoformat()).items():
+            path.write_text(json.dumps(dict(evidence, **{field: value})))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.result()
+        path.rename(self.root/"handoff-2.json")
+        with self.assertRaisesRegex(ValueError, "incomplete-motion-handoffs"):
+            self.result()
+
+    def test_withheld_companion_enforces_actual_validation_age(self):
+        row = self.stage(veto=True)
+        self.push(tail=True)
+        path = self.root/"handoff-1.json"
+        path.write_text(json.dumps(self.companion(row, .4, 100, 2)))
+        self.assertTrue(self.result()["movement"]["handoffsRecorded"])
+        path.write_text(json.dumps(self.companion(row, .48, 100, 2)))
+        with self.assertRaisesRegex(ValueError, "invalid-motion-interlock-1"):
+            self.result()
+
     def test_future_hazard_cannot_explain_interrupted_delivery(self):
         self.stage(stop=True)
         self.push()

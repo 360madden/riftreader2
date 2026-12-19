@@ -64,7 +64,7 @@ class HandoffTests(unittest.TestCase):
             command = ["native", "move-key", "--no-focus", "--execute", "--trace-xyz"]
             action = SimpleNamespace(key="w", hold_ms=100)
             pose = SimpleNamespace(acquired=time.monotonic())
-            with self.subTest(kind=kind), patch.object(guarded, "_save"), \
+            with self.subTest(kind=kind), patch.object(guarded, "_save") as save, \
                     patch.object(guarded, "datetime") as dt, patch.object(guarded, "last_input") as tick:
                 dt.now.return_value = args["now"]
                 tick.return_value = 301 if kind == "external" else 300
@@ -80,6 +80,15 @@ class HandoffTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         gate.move(Mock(), command, action, pose)
                 task.result.assert_called_once()
+                delivery, handoff = save.call_args_list
+                self.assertEqual(delivery.args, (Path("delivery-1.json"), row))
+                self.assertEqual(handoff.args[0], Path("handoff-1.json"))
+                report = handoff.args[1]
+                self.assertEqual(report["exitCode"], status)
+                self.assertEqual(report["validationUtc"], None if kind in ("gap", "failed-exit", "unexpected-success")
+                                 else args["now"].isoformat())
+                self.assertEqual(report["recheckedInputTick"], tick.return_value if tick.called else None)
+                self.assertEqual(report["recheckedAtUtc"], args["now"].isoformat() if tick.called else None)
                 self.assertEqual(window.stop.set.called, kind == "gap")
                 if kind in ("gap", "external", "lost", "failed-exit", "unexpected-success"):
                     self.assertEqual(window.native.tick, args["input_tick"])
@@ -107,7 +116,7 @@ class HandoffTests(unittest.TestCase):
             command = ["native", "move-key", "--no-focus", "--execute", "--trace-xyz"]
             exception = (guarded.wp.Stopped if kind == "stable" else
                          guarded.DefenseError if kind == "changed-tick" else ValueError)
-            with self.subTest(kind=kind), patch.object(gate, "check"), patch.object(guarded, "_save"), \
+            with self.subTest(kind=kind), patch.object(gate, "check"), patch.object(guarded, "_save") as save, \
                     patch.object(guarded, "datetime") as dt, patch.object(guarded, "last_input") as tick, \
                     patch.object(guarded, "validate_release") as normal:
                 dt.now.return_value = args["now"]
@@ -117,6 +126,8 @@ class HandoffTests(unittest.TestCase):
                               SimpleNamespace(acquired=time.monotonic()))
                 normal.assert_not_called()
                 pool.submit.assert_called_once()
+                self.assertEqual(save.call_args.args[1]["recheckedInputTick"],
+                                 tick.return_value if kind in ("stable", "changed-tick") else None)
                 if kind != "abnormal-exit":
                     window.stop.release_motion.assert_called_once()
                 self.assertEqual(window.monitor.call_count, int(kind == "stable"))

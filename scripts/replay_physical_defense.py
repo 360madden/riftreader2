@@ -185,15 +185,35 @@ def native(doc, rows, maximum):
     return calls, combat
 
 
+def handoff(read, index, receipt, done, after, end):
+    raw = read(f"handoff-{index}.json", 4096)
+    row = json.loads(raw, object_pairs_hook=live._strict_object)
+    expected = 2 if receipt["status"] in ("blocked", "input-uncertain") else 0
+    check(row["schema"] == "rr2.motion-handoff/1" and integer(row["index"]) and row["index"] == index
+          and integer(row["exitCode"], 0, 2) and row["exitCode"] == expected
+          and [row["key"]] == receipt["keys"] and integer(row["holdMs"], 20, 150)
+          and row["holdMs"] == receipt["holdMilliseconds"]
+          and row["canonicalReceiptSha256"] == digest(_json(receipt).encode())
+          and integer(row["recheckedInputTick"], 0, 2**32-1)
+          and isinstance(row["validationUtc"], str) and isinstance(row["recheckedAtUtc"], str),
+          "invalid-motion-handoff")
+    start, finish = ticks(row["validationUtc"]), ticks(row["recheckedAtUtc"])
+    check(start % 10 == finish % 10 == 0 and done <= start <= finish <= end
+          and (after is None or finish < ticks(after["sampledAtUtc"])), "invalid-handoff-time")
+    return date(start), row["recheckedInputTick"], digest(raw)
+
+
 def movement(directory, read, doc, rows, hazards, maximum):
     """Replay the stage's native idle -> delivery -> next native observation chain.
 
-    The owner does not record its validation time, process exit code or OS tick
-    recheck. Test timing feasibility at the earliest possible validation instant.
+    Legacy stages without companions use the earliest possible validation time.
     An interrupted last delivery may lack a subsequent native tick observation.
     """
     root = Path(directory)
     names = {p.name for p in root.glob("delivery-*.json")}
+    companions = {p.name for p in root.glob("handoff-*.json")}
+    check(not companions or companions == {f"handoff-{i+1}.json" for i in range(len(names))},
+          "incomplete-motion-handoffs")
     if not names and not any((root/k).exists() for k in ("start.json", "result.json", "settled.json")):
         return None
     check(len(names) <= 5 and names == {f"delivery-{i+1}.json" for i in range(len(names))},
@@ -263,9 +283,12 @@ def movement(directory, read, doc, rows, hazards, maximum):
               and (after is not None or doc["stopped"]), "invalid-motion-order")
         key, = r["keys"]
         check(key != "w" or start["goal"] is not None, "unexpected-translation")
+        now, observed, companion_sha = date(done+9), None, None
+        if companions:
+            now, observed, companion_sha = handoff(read, index, r, done, after, end)
         pins = dict(target=doc["target"], unit_key=int(doc["playerId"][1:], 16), max_health=maximum,
                     owner=(owner["processId"], owner["processStartUtcTicks"]), stop_file=stop,
-                    input_tick=tick, key=key, hold_ms=r["holdMilliseconds"], now=date(done+9))
+                    input_tick=tick, key=key, hold_ms=r["holdMilliseconds"], now=now)
         try:
             if withheld:
                 tick = validate_withheld(r, **pins)
@@ -273,16 +296,19 @@ def movement(directory, read, doc, rows, hazards, maximum):
                 tick = validate_release(r, hazard=bool(hazards), **pins)
         except ValueError as exc:
             raise ReplayError(f"invalid-motion-interlock-{index}") from exc
+        check(not companions or observed == tick, "motion-recheck-disagreement")
         if result is not None:
             action = dict(result["actions"][index-1])
             action.pop("seedFeedback", None)
             check(_json(action) == _json(r), "stage-action-mismatch")
         deliveries.append(dict(index=index, key=key, holdMs=r["holdMilliseconds"], status=r["status"],
-                               sha256=digest(raw), halted=halted, idleVeto=withheld,
+                               sha256=digest(raw), handoffSha256=companion_sha, halted=halted, idleVeto=withheld,
                                released=r["windowsInputInserted"], followingNativeTickObserved=after is not None))
     return dict(deliveries=deliveries, stageResultRecorded=result is not None,
                 terminalInterlock=any(x["halted"] for x in deliveries),
-                timingScope="Earliest possible validation time only. No exit code or OS tick recheck recorded.")
+                handoffsRecorded=bool(companions),
+                timingScope=("Recorded validation time, exit code and OS tick recheck. No independent proof."
+                             if companions else "Earliest possible validation time only. No exit code or OS tick recheck recorded."))
 
 
 def strike_time(entry, rows, latest, offset):
