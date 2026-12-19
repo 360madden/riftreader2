@@ -242,6 +242,53 @@ class WireTests(unittest.TestCase):
             with scanner.SurvivalWire(TARGET, NONCE, PLAYER, coverage_sha256=hint):
                 self.fail("omitted current seed")
 
+    def test_four_observed_slots_can_span_multiple_holes_with_no_extra_reads(self):
+        # Long-lived 1182 observations spread to offsets 0,3,4,5. No single
+        # contiguous 64 MiB range can contain all newly validated sources.
+        b = scanner.BAND
+        def layout():
+            region = self.open.return_value = Bands()
+            for i in (3, 4, 5):
+                region.slots[START+i*b] = bytearray(len(region.data))
+            return region
+        region = layout()
+        for i in (3, 4, 5):
+            region.publish(i, sample())
+        with self.consumer() as reader:
+            self.assertEqual(reader.scope["readableBands"], 4)
+            self.assertEqual(reader.scope["adjacentBands"], 0)
+            self.assertEqual(reader.scope["bytesPerScan"], 8*CHUNK)
+            reader.snapshot()
+            for n, band in enumerate((0, 3, 5, 4), 1):
+                region.publish(band, sample(10+n, 40+n*.2))
+                self.advance(.2)
+                reader.snapshot()
+                if n < 4:
+                    self.assertIsNone(reader.coverage_sha256)
+            hint = reader.coverage_sha256
+            self.assertRegex(hint, "^[A-F0-9]{64}$")
+        region = layout()
+        with scanner.SurvivalWire(TARGET, NONCE, PLAYER, coverage_sha256=hint) as reader:
+            self.assertEqual(reader.scope["readableBands"], 4)
+            self.assertTrue(reader.snapshot()["baseline"])
+            region.publish(1, sample(11, 40.2))
+            region.publish(5, sample(12, 40.4))
+            with self.assertRaisesRegex(ValueError, "sequence-gap"):
+                reader.snapshot()
+        region = layout()
+        region.publish(2, sample())
+        with self.assertRaisesRegex(ValueError, "changed-scope"), \
+                scanner.SurvivalWire(TARGET, NONCE, PLAYER, coverage_sha256=hint):
+            self.fail("suppressed a current marker in an old gap")
+
+    def test_sparse_slots_never_span_more_than_the_discovery_budget(self):
+        region = self.open.return_value = Bands()
+        region.slots[START+scanner.locator.MAX_SCAN_BYTES] = bytearray(len(region.data))
+        for i in (1, 2, scanner.locator.MAX_SCAN_BYTES//scanner.BAND):
+            region.publish(i, sample())
+        with self.assertRaisesRegex(ValueError, "scope-budget-exceeded"), self.consumer():
+            self.fail("unbounded layout")
+
     def test_identical_generation_copies_count_all_matching_bands(self):
         region = self.open.return_value = Bands()
         with self.consumer() as reader:

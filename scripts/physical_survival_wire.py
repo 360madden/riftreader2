@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import hashlib
+from itertools import combinations
 import json
 from pathlib import Path
 import sys
@@ -26,6 +27,7 @@ MARKER = live.MARKER + b"{"
 MIB = 1024 * 1024
 BAND = 16*MIB
 MAX_SCOPE = 64*MIB
+MAX_LAYOUT_BANDS = locator.MAX_SCAN_BYTES//BAND
 MAX_SECONDS = .60
 MAX_SKEW = .35
 MAX_MARKERS = 256
@@ -63,17 +65,21 @@ def _fingerprint(target, nonce, player, first):
 
 
 def _matching_envelopes(seeds, target, nonce, player, hint):
-    # Four complete 16 MiB bands, either contiguous or with exactly one
-    # interior hole. Rediscover all seeds before considering a saved layout.
-    for base in range(max(0, max(seeds)-4), min(seeds)+1):
-        for gap in (4, 1, 2, 3):
-            slots = [base+i for i in range(5) if i != gap]
-            if (seeds.issubset(slots)
-                    and _fingerprint(target, nonce, player, base if gap == 4 else slots) == hint):
+    # Compare only layouts that contain every independently rediscovered
+    # seed. This bounded enumeration performs no additional process reads.
+    low = max(0, max(seeds)-MAX_LAYOUT_BANDS+1)
+    high = min(locator.MAX_ADDR//BAND, min(seeds)+MAX_LAYOUT_BANDS)
+    rest = [i for i in range(low, high) if i not in seeds]
+    for extra in combinations(rest, 4-len(seeds)):
+        slots = sorted(seeds.union(extra))
+        width = slots[-1]-slots[0]
+        if width < MAX_LAYOUT_BANDS:
+            layout = slots[0] if width == 3 else slots
+            if _fingerprint(target, nonce, player, layout) == hint:
                 yield slots
 
 
-def _locations(reader, nonce, player, start_address, *, metrics=None, target=None, hint=None):
+def _locations(reader, nonce, player, start_address, *, metrics=None, target=None, hint=None, discovered=None):
     if metrics is None:
         metrics = {}
     if start_address is not None:
@@ -94,10 +100,13 @@ def _locations(reader, nonce, player, start_address, *, metrics=None, target=Non
     _require(0 < count <= 4, "missing-or-ambiguous-scope")
     seeds = {zone.canonical_address(value)//BAND for value in survey["candidateStartAddresses"]}
     _require(len(seeds) == count, "missing-or-ambiguous-scope")
+    _require(max(seeds)-min(seeds) < MAX_LAYOUT_BANDS, "scope-budget-exceeded")
+    if discovered is not None:
+        discovered.update(seeds)
 
     # Lua may place the next generation across a band boundary even when
     # discovery found no retained frame there. Never grow the window again.
-    if hint is None and count == 4 and max(seeds)-min(seeds) == 4:
+    if hint is None and count == 4 and max(seeds)-min(seeds) > 3:
         # All four slots were positively observed at discovery. Spare budget
         # is zero. A generation in the fifth slot must still stop this stream.
         bands = sorted(seeds)
@@ -219,7 +228,7 @@ class SurvivalWire:
         _require(coverage_sha256 is None or start_address is None and type(coverage_sha256) is str
                  and len(coverage_sha256) == 64 and all(c in "0123456789ABCDEF" for c in coverage_sha256),
                  "invalid-coverage-hint")
-        self._hint, self._observed_bands = coverage_sha256, set()
+        self._hint, self._observed_bands, self._discovered_bands = coverage_sha256, set(), set()
         self._start_address = zone.canonical_address(start_address) if start_address is not None else None
         _require(self._start_address is None or self._start_address + MAX_SCOPE < locator.MAX_ADDR,
                  "scope-out-of-range")
@@ -242,9 +251,9 @@ class SurvivalWire:
         if not self._active or self._start_address is not None or self._count < 3 or not seen:
             return None
         width = max(seen)-min(seen)
-        if len(seen) == 4 and width == 4:
+        if len(seen) == 4 and 3 < width < MAX_LAYOUT_BANDS and self._discovered_bands <= seen:
             layout = sorted(seen)
-        elif width == 3:
+        elif width == 3 and self._discovered_bands <= set(range(min(seen), max(seen)+1)):
             layout = min(seen)
         else:
             return None
@@ -267,7 +276,8 @@ class SurvivalWire:
             # The retained kernel handle cannot follow PID reuse.
             self._pin()
             self._spans = _locations(self._reader, self._session, self._player, self._start_address,
-                                     metrics=self._scope, target=self._target, hint=self._hint)
+                                     metrics=self._scope, target=self._target, hint=self._hint,
+                                     discovered=self._discovered_bands)
             self._stack = stack.pop_all()
         self._active = True
         return self
