@@ -173,6 +173,46 @@ class MotionTests(unittest.TestCase):
         self.assertNotIn("results", report)
 
 
+class ResponseTests(unittest.TestCase):
+    def test_each_cycle_pairs_delay_rate_and_signed_lateral_and_restarts_per_phase(self):
+        from scripts import waypoint_west_responses as archived
+        groups = {("w", True): ((110, 12., 5., -.003), (150, 6., 6., .002)),
+                  ("w", False): ((60, 4., 4., -.001),), ("d", False): ((35, 9., -.15, 0.),)}
+        observed = []
+        height = object()
+
+        def simulate(legs, heading, case, *, foot_height, responses):
+            self.assertIs(foot_height, height)
+            a = responses("w", 145)
+            self.assertEqual(responses("d", 35), (-.15, 9., 0.))
+            self.assertEqual(responses("w", 20), (4., 4., -.001))
+            b = responses("w", 110)
+            self.assertEqual(responses("w", 145), a)
+            observed.append((a, b))
+            return dict(name=case.name, completed=1, turns=[], maximumPulses=5, stopReason=None,
+                        stoppedLeg=None, stoppedStage=None, maxima={}, turnPulses=1)
+
+        with patch.object(archived, "response_groups", return_value=groups) as load, \
+                patch.object(course.replay, "approach_trial", side_effect=simulate):
+            result = course._west_responses(ROOT, [None], 90., height)
+        load.assert_called_once_with(ROOT)
+        a, b = (5., 12., -.003), (6., 6., .002)
+        self.assertEqual(observed, [(a, b)]*3+[(b, a)]*3)
+        self.assertEqual(result["offsets"], 2)
+        self.assertEqual(result["completeCases"], 6)
+        self.assertEqual([x["phase"] for x in result["results"]], [0., .45, -.45]*2)
+        self.assertTrue(all(x["outsideHoldRange"] == 1 and x["pulses"] == 5 for x in result["results"]))
+
+    def test_response_halt_affects_cli_status_and_motion_veto_precedes_loading(self):
+        with patch.object(course, "review", return_value=dict(
+                westResponses=dict(stoppedCases=1), results=[dict(finished=True)])) as build, \
+                redirect_stdout(StringIO()):
+            self.assertEqual(course.main([".", "--west-responses"]), 1)
+            self.assertIs(build.call_args.kwargs["west_responses"], True)
+        with patch.object(course, "_west_responses", side_effect=AssertionError), redirect_stdout(StringIO()):
+            self.assertEqual(course.main([".", "--detour", "--west-responses"]), 2)
+
+
 class GeometryTests(unittest.TestCase):
     def test_possible_shell_contact_never_erases_raw_overlap(self):
         for radius in (.25, .5):

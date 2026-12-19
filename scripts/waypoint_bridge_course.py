@@ -421,19 +421,58 @@ def _tangent_feedback(gap):
     return height
 
 
+def _trial_row(trial, phase, stages):
+    row = {k: trial[k] for k in ("name", "completed", "turns", "maximumPulses", "stopReason",
+                                 "stoppedLeg", "stoppedStage", "maxima", "turnPulses")}
+    row.update(phase=phase, finished=trial["completed"] == stages
+               and trial["stopReason"] is None and trial["stoppedLeg"] is None)
+    return row
+
+
 def _results(legs, heading, cases, *, foot_height=None):
+    return [_trial_row(replay.approach_trial(legs, heading, case, foot_height=foot_height),
+                       case.phase, len(legs)) for case in cases]
+
+
+def _west_responses(root, legs, heading, height):
+    """Keep the timing and displacement of each archived pulse paired."""
+    from scripts.waypoint_west_responses import AUDIT, group_key, response_groups
+    groups = response_groups(root)
+    offsets = max(map(len, groups.values()))
     results = []
-    for case in cases:
-        trial = replay.approach_trial(legs, heading, case, foot_height=foot_height)
-        row = {k: trial[k] for k in ("name", "completed", "turns", "maximumPulses", "stopReason",
-                                     "stoppedLeg", "stoppedStage", "maxima", "turnPulses")}
-        row.update(phase=case.phase, finished=trial["completed"] == len(legs)
-                   and trial["stopReason"] is None and trial["stoppedLeg"] is None)
-        results.append(row)
-    return results
+    for offset in range(offsets):
+        for phase in (0., .45, -.45):
+            cursor = dict.fromkeys(groups, 0)
+            outside = 0
+
+            def response(key, hold):
+                nonlocal outside
+                group = group_key(key, hold)
+                samples = groups[group]
+                index = (offset + cursor[group]) % len(samples)
+                cursor[group] += 1
+                durations = [sample[0] for sample in samples]
+                if not min(durations) <= hold <= max(durations):
+                    outside += 1
+                _, delay, rate, lateral = samples[index]
+                return rate, delay, lateral
+
+            case = replay.Stress(f"west-{offset}-{phase}", phase=phase, y_bias=.01176, z_axis=phase < 0)
+            trial = replay.approach_trial(legs, heading, case, foot_height=height, responses=response)
+            row = _trial_row(trial, phase, len(legs))
+            results.append(dict(row, offset=offset, pulses=sum(cursor.values()), outsideHoldRange=outside))
+    counts = {key+("-long" if long else "-short"): len(rows) for (key, long), rows in groups.items()}
+    stopped = sum(not row["finished"] for row in results)
+    return dict(auditSha256=AUDIT, groupSizes=counts, offsets=offsets, results=results,
+                completeCases=len(results)-stopped, stoppedCases=stopped,
+                scope="Simulated speeds and signed lateral steps paired with estimated midpoint delay. "
+                      "Cycle independently within key and duration groups. Durations above 100 ms for W "
+                      "or 40 ms for turns are long. Outside-range counts mark extrapolation. "
+                      "Vertical errors and reuse on new terrain are hypothetical.")
 
 
-def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False):
+def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False,
+           west_responses=False):
     height = None if tangent_gap_y is None else _tangent_feedback(tangent_gap_y)
     legs, strips = prepare(root, motion_367=motion_367, motion_368=motion_368, detour=detour)
     heading = 90.
@@ -486,6 +525,8 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
                                      scope="Simulated vertical gap above finite floor tangency before "
                                            "read errors. No measured response or clearance inferred.")
     results = _results(legs, heading, cases, foot_height=height)
+    if west_responses:
+        extra["westResponses"] = _west_responses(root, legs, heading, height)
     count = sum(r["finished"] for r in results)
     return dict(schema="rr2.stopped-bridge-course/1", host="LEGION", **LIMITS, **extra,
                 modelSha256=pins.MODEL, playerSha256=player.REPORT, meshSha256=pins.MESH,
@@ -509,13 +550,18 @@ def main(argv=None):
                              "Requires --motion-367 and --motion-368.")
     parser.add_argument("--tangent-gap-y", type=float,
                         help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
+    parser.add_argument("--west-responses", action="store_true",
+                        help="also cycle the 68 archived West pulse responses with three pose-error profiles")
     try:
         args = parser.parse_args(argv)
         report = review(args.root, from_west=args.from_west, motion_367=args.motion_367,
-                        motion_368=args.motion_368, tangent_gap_y=args.tangent_gap_y, detour=args.detour)
+                        motion_368=args.motion_368, tangent_gap_y=args.tangent_gap_y, detour=args.detour,
+                        west_responses=args.west_responses)
         print(json.dumps(report, allow_nan=False))
         if report.get("status") == "blocked":
             return 2
+        if args.west_responses and report["westResponses"]["stoppedCases"]:
+            return 1
         if args.from_west:
             return int(bool(report["stoppedCases"] or report["stressStoppedCases"]))
         return int(not report["results"][0]["finished"])
