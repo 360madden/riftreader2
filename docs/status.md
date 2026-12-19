@@ -1,5 +1,33 @@
 # Current status
 
+**2026-12-19 — LEGION Watch → bridge → plaza. Connected in simulation. Execution stays off.**
+
+The 209-point corridor starts on Watch at (7216.670, 872.778, 3028.481) and ends in the plaza at (7377.956, 871.776, 3069.373). It covers 190.824 source units in 3D. The separate western approach below is outside this trip. All ten sections share exact XYZ junctions. They combine historical observations and modeled replacements across time gaps.
+
+| Crossing | How it was connected |
+|---|---|
+| Watch to approach | Turn wider around the pillar, bypass cylinder 426 and rejoin the approach at observed point 6. The original recorded start overlaps the modeled cylinder. |
+| Approach to bridge | Follow 24 deck vertices over the 76.70-unit XZ gap on placement 384. Interpolating endpoint heights alone went 1.947 units below the deck. |
+| Bridge to plaza | Use 27 distinct positions through the settled corner of historical receipt e05ae250-1. That run halted on the subsequent turn. |
+
+Four starting headings in each direction reached 1,672 of 1,672 waypoint goals with worst endpoint XZ error 0.0513. The model uses build 1182 candidate rates with ideal pulse responses. An independent terrain replay used a foot offset of `0.060 + 0.5 × (sec(slope) − 1)`. It reproduced the horizontal tracks. Exact interval checks on 2,111 supplied floor triangles found continuous support and zero height jumps throughout. Historical height fit error was 0.00629 RMS on 663 held-out XZ positions. The seven 1182 terrain comparisons include only one sloped point. Neither the global horizontal transform nor bridge contact behavior is established on 1182.
+
+**Remaining blocker.** The Watch obstacle export repeats eight bridge deck triangles. The review keeps the raw result and identifies exact duplicates. Even after separating those supports, Watch face 218 fails the 0.30 margin at 0.2045 on the supplied path and 0.2095 on the floor projection. Exact clipping places it entirely below terrain. Omitting it diagnostically leaves at least 0.3285 on the other Watch faces for the slope-adjusted tracks. This does not prove that the engine ignores it. No guard was relaxed. Unknown bodies and unmatched placements still limit collision coverage.
+
+Run `python -B -m unittest tests.test_waypoint_corridor` for portable replay. From the RR2 root on LEGION, inspect the original and floor-projected polylines with the local evidence below.
+
+```powershell
+$root = 'artifacts/patch-recovery/patch-20261219-01'
+$py = '.local/physical-python-link/core/Scripts/python.exe'
+& $py -B scripts/waypoint_corridor.py tests/fixtures/watch_bridge_plaza.json `
+  --floor "$root/connect-alignment-01/corridor-floor.obj" --offset 0.060 `
+  --mesh-sha256 DC946ED32C6F9E1CF352E3EC23AA4DC40C6BB50012CCD7606C70E4C55766014B `
+  --obstacles "$root/connect-watch-01/obstacles.obj" `
+  --obstacle-sha256 451D37495C8BBABE85B3169DB6E0802E6F4647FE2FC68FFCE8B9E3DB53340444
+```
+
+A successful command means the review ran. Read the individual results. The ignored `connect-full-01/verified-trip.json` manifest under that root pins 29 evidence files (manifest SHA-256 `F8B5EEA74B1185F92904B2B33EEB7828E6F0FF40E2808A1C7D9CFD8C7646321D`). The tracked fixture carries the exact section data without requiring those local files.
+
 **2026-12-19 — LEGION offline stairs, bridge and plaza replay. Keep execution off.**
 
 The western approach reached raised goal 0 in the controller model. Combining the terrain with placement 223's ramp brought both goal snaps within 0.08 vertically. The first stair route replayed 29 waypoints and 138 pulses with final XZ error 0.147. Its margin depends on modeled height. No build 1182 traversal was observed.
