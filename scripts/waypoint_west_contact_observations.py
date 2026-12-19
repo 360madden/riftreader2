@@ -1,0 +1,127 @@
+"""Compare replayed West roots with a trial support shell, offline only.
+
+python -B -m scripts.waypoint_west_contact_observations PATCH_DIR
+
+The measured capsule is stationary. Moving XYZ candidates are cached positions,
+not simultaneous contacts. The shell and all existing clearance gates are unchanged.
+"""
+import argparse
+import json
+import math
+from pathlib import Path
+import struct
+
+from scripts import replay_guarded_terrain_course as course, waypoint_player_support_1182 as support
+from scripts.compare_physical_player_context_pair import load
+from scripts.replay_physical_defense import check
+from scripts.verify_navigation_sweep import _cross, _sub, read_mesh
+from scripts.waypoint_bridge_contact_calibration import FloorContact
+from scripts.waypoint_bridge_transition import SHELL
+
+AUDIT = "5D09BAAE96190DDB7F5C96521E26305FA9D63D18BAD75D49125BBA120F746489"
+FLAGS = dict(support.FLAGS, movementAuthorized=False, contactResponseVerified=False, liveBridgeObserved=False)
+
+
+def _xyz(row):
+    # Move-key emits shortest round-tripping singles. Restore the original XYZ.
+    return struct.unpack("<3f", struct.pack("<3f", *(row[k] for k in "xyz")))
+
+
+def _bind(target, owner):
+    ident = owner["identity"]
+    check(target["hostName"] == owner["computerName"] == "LEGION"
+          and target["processId"] == ident["processId"]
+          and target["processStartUtcTicks"] == str(ident["processStartUtcTicks"])
+          and target["executablePath"] == ident["executablePath"]
+          and target["executableSha256"].upper() == ident["executableSha256"], "different support owner")
+
+
+def _trace(pulse, owner):
+    check(pulse["machine"] == owner["computerName"] and pulse["keys"] == ["w"]
+          and all(pulse[k] == owner["identity"][k] for k in
+                  ("processId", "processStartUtcTicks", "executableSha256")), "different pulse owner")
+    rows = pulse["xyzTrace"]["samples"]
+    check(rows and all(row["unitKey"] == str(owner["playerUnitKey"])
+                       and row["phase"] in ("other", "held", "settling") for row in rows),
+          "different player or phase")
+    return rows
+
+
+def _points(directory, stages, owner):
+    for stage in stages:
+        if not stage["traces"]:
+            continue
+        folder = directory/stage["name"]
+        for i, trace in enumerate(stage["traces"], 1+len(stage["turnRequests"])):
+            pulse, _ = load(folder/f"measured-{i}.json", trace["measuredSha256"])
+            for j, sample in enumerate(_trace(pulse, owner)):
+                yield dict(stage=stage["name"], pulse=i, sample=j, phase=sample["phase"],
+                           startedAtUtc=sample["startedAtUtc"], xyz=_xyz(sample))
+        settled, _ = load(folder/"settled.json", stage["settledSha256"])
+        for j, sample in enumerate(settled["samples"]):
+            yield dict(stage=stage["name"], pulse=None, sample=j, phase="settled",
+                       xyz=_xyz(sample["position"]))
+
+
+def _summarize(mesh, radius, points):
+    floor = FloorContact(mesh)
+    groups, unique, observed = {}, {}, []
+    for point in points:
+        x, y, z = xyz = point["xyz"]
+        if xyz not in unique:
+            tangent, face, feature = floor(x, z, radius=radius, margin=SHELL)
+            a, b, c = mesh[face]
+            nx, ny, nz = _cross(_sub(b, a), _sub(c, a))
+            unique[xyz] = dict(minusTangentY=y-tangent, face=face, feature=feature,
+                               gradeDegrees=math.degrees(math.atan2(math.hypot(nx, nz), abs(ny))))
+        groups.setdefault(point["phase"], {})[xyz] = unique[xyz]["minusTangentY"]
+        observed.append(dict(point, **unique[xyz]))
+    check(observed, "no observations")
+    index = min(range(len(observed)), key=lambda j: observed[j]["minusTangentY"])
+    minimum = observed[index]
+    nearby = [row for row in observed[max(index-1, 0):index+2] if row is not minimum
+              and row["stage"] == minimum["stage"] and row["pulse"] == minimum["pulse"]]
+    return dict(distinctXYZ=len(unique), nonpositiveXYZ=sum(v["minusTangentY"] <= 0 for v in unique.values()),
+                phases={phase: dict(distinctXYZ=len(values), nonpositiveXYZ=sum(v <= 0 for v in values.values()),
+                                    minMinusTangentY=min(values.values()), maxMinusTangentY=max(values.values()))
+                        for phase, values in groups.items()},
+                maximumShortfallY=max(0., -minimum["minusTangentY"]), lowest=minimum, adjacentSamples=nearby)
+
+
+def review(patch):
+    patch = Path(patch)
+    directory = patch/"navigation-live-02"
+    audit, pin = load(directory/"audit-fence01.json", AUDIT)
+    verified = support.review(patch)
+    owner, _ = load(patch/support.OWNER/"report.json", verified["reportSha256"])
+    _bind(audit["target"], owner)
+    same = tuple(verified["comparison"]["rootXYZ"])
+    check(same == _xyz(audit["end"]["position"]), "different final pose")
+    current = course.replay(directory, [row["name"] for row in audit["stages"]])
+    course._same(current, audit, "changed West replay")
+    mesh, digest = read_mesh(patch/"livecheck-position-01/terrain-6912-3072.obj", verified["westSha256"])
+    radius = verified["capsule"]["radius"]
+    return dict(schema="rr2.west-contact-observations/1", auditSha256=pin, meshSha256=digest,
+                supportSha256=verified["reportSha256"], radius=radius, trialShell=SHELL,
+                pulses=sum(len(row["traces"]) for row in audit["stages"]),
+                **_summarize(mesh, radius, _points(directory, audit["stages"], owner)), **FLAGS,
+                scope="West native W trace phases and settled walking-stage poses. XYZ deduplicated "
+                      "independently per phase and overall. Vertical differences to finite-face tangency "
+                      "are diagnostic only. No synchronous contacts, deck measurements or travel inference.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("patch", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        print(json.dumps(review(args.patch), allow_nan=False))
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, IndexError, AttributeError,
+            RuntimeError, struct.error):
+        print(json.dumps(dict(status="unqualified", **FLAGS)))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
