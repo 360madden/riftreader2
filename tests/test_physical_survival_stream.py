@@ -50,6 +50,11 @@ class Feed:
                     if self.last:
                         frame["sequence"] += 1
                         frame["frameTime"] += .01
+                        latch = frame["combatLatch"]
+                        if (not latch["playerCombatObserved"] or not latch["playerDeadObserved"]):
+                            latch["uncertainSequence"] += 1
+                            if "sparseSequence" in latch:
+                                latch["sparseSequence"] += 1
                     break
         if isinstance(frame, Exception):
             raise frame
