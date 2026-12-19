@@ -50,7 +50,7 @@ public sealed class MoveKeyAdmissionTests
             new(Located.Interlock!, Ready, "w", Idle, () => true, () => false, _ => [], () => 678,
                 () => At.AddMilliseconds(age), position: check);
         Gate(Check, 240).BeforeDown("w", true);
-        Gate(Check with { Observed = Expected with { X = Expected.X+.019 } }).BeforeDown("w", true);
+        Gate(Check with { Observed = Expected with { X = Expected.X + .019 } }).BeforeDown("w", true);
         foreach (var bad in new MoveKeyPositionCheck?[] {
             null, Check with { Expected = Expected with { Y = Expected.Y+.001 } },
             Check with { Observed = Expected with { Y = Expected.Y+.021 } },
@@ -67,7 +67,7 @@ public sealed class MoveKeyAdmissionTests
     [Fact]
     public void MotionPositionEvidenceUsesWidenedSinglesAndRefusesIdleDriftWithoutAttempts()
     {
-        var drift = Check with { Observed = Expected with { Z = Expected.Z+.125 } };
+        var drift = Check with { Observed = Expected with { Z = Expected.Z + .125 } };
         object Refuse(MoveKeyPositionCheck point, PlayerActionObservation sample, int age = 0) =>
             MoveKeyInterlock.Withheld(Located, Ready, 678, [], At.AddMilliseconds(age), false, sample, point);
         var row = JsonDocument.Parse(SerializeReceipt(true, Refuse(drift, Idle), null)).RootElement;

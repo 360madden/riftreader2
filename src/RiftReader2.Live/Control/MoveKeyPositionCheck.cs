@@ -50,7 +50,7 @@ internal sealed record MoveKeyPositionCheck(
             var dx = Expected.X - Observed.X;
             var dy = Expected.Y - Observed.Y;
             var dz = Expected.Z - Observed.Z;
-            return Math.Sqrt(dx*dx + dy*dy + dz*dz) < .020;
+            return Math.Sqrt(dx * dx + dy * dy + dz * dz) < .020;
         }
     }
 }
