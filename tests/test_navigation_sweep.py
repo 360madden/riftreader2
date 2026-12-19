@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.verify_navigation_sweep import sweep, verify
+from scripts.verify_navigation_sweep import player_support_sweep, sweep, verify
 
 
 def wall(x):
@@ -14,6 +14,35 @@ def wall(x):
 
 
 class SweepTests(unittest.TestCase):
+    def test_1182_height_is_not_the_short_planner_spine(self):
+        path = [(0., 0., 0.)]*2
+        def ceiling(y):
+            return [(-3., y, -3.), (3., y, -3.), (0., y, 4.)]
+        for y, separated in ((0., False), (-.0001, True), (2.2, False), (2.20001, True)):
+            with self.subTest(y=y):
+                result = player_support_sweep(path, [ceiling(y)], horizontal_error=0.,
+                                              height_error=0., tracking_error=0.)
+                self.assertIs(result["positiveSeparationProved"], separated)
+                self.assertEqual((result["radius"], result["totalHeight"]), (.25, 2.200000047683716))
+                self.assertTrue(result["STOP"])
+                self.assertFalse(result["executionEligible"])
+        self.assertTrue(sweep(path, [ceiling(2.2)])["suppliedSurfaceMarginProved"])
+        self.assertEqual(sweep(path, [ceiling(2.2)])["totalHeight"], 1.8)
+
+    def test_1182_radius_keeps_uncertainty_and_does_not_relax_planner(self):
+        path = [(0., .055, 0.)]*2
+        floor = [(-3., 0., -3.), (3., 0., -3.), (0., 0., 4.)]
+        def observed(triangle, x=0., y=0.):
+            return player_support_sweep(path, [triangle], horizontal_error=x, height_error=y,
+                                        tracking_error=.050001)
+        self.assertFalse(observed(wall(.30))["positiveSeparationProved"])
+        self.assertTrue(observed(wall(.31))["positiveSeparationProved"])
+        self.assertFalse(observed(wall(.31), .01)["positiveSeparationProved"])
+        self.assertTrue(observed(floor)["positiveSeparationProved"])
+        self.assertFalse(observed(floor, .01, .020327)["positiveSeparationProved"])
+        self.assertFalse(sweep(path, [wall(.31)])["positiveSeparationProved"])
+        self.assertFalse(observed(wall(.60))["suppliedSurfaceMarginProved"])
+
     def test_thin_wall_between_clear_samples(self):
         a, b = (-2, 0, 0), (2, 0, 0)
         for point in (a, b):

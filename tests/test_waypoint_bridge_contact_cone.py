@@ -16,6 +16,17 @@ def wall(x):
 
 
 class ContactConeTests(unittest.TestCase):
+    def test_measured_capsule_does_not_dismiss_high_lateral_contact(self):
+        high = [(0., 2., -.1), (0., 2., .1), (0., 2.25, 0.)]
+        self.assertEqual(cone.classify([POINT, POINT], [high])["separate"], 1)
+        for face in (high, wall(.25)):
+            result = cone.classify([POINT, POINT], [face], player_1182=True)
+            self.assertEqual(result["unresolved"], 1)
+        floor = cone.classify([POINT, POINT], [FLAT], player_1182=True)
+        self.assertEqual(floor["facePlane"], 1)
+        with self.assertRaises(ValueError):
+            cone.classify([POINT, POINT], [FLAT], player_1182=1)
+
     def test_tangent_height_is_independent_of_observed_y_and_winding(self):
         slope = .15
         face = [(x, x*slope, z) for x, _, z in FLAT]

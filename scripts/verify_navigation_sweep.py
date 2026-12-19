@@ -97,6 +97,19 @@ def sweep(points, triangles, *, horizontal_error=0, height_error=0, tracking_err
     Extend the vertical spine in both directions for height uncertainty.
     Enlarge the radius for additional tracking error in any direction.
     """
+    return _sweep(points, triangles, horizontal_error, height_error, tracking_error, player_1182=False)
+
+
+def player_support_sweep(points, triangles, *, horizontal_error, height_error, tracking_error):
+    """Compare a supplied support surface with the observed 1182 capsule.
+
+    This is a separate foot-contact diagnostic. The original planner capsule,
+    obstacle margins and navigation eligibility are unchanged.
+    """
+    return _sweep(points, triangles, horizontal_error, height_error, tracking_error, player_1182=True)
+
+
+def _sweep(points, triangles, horizontal_error, height_error, tracking_error, *, player_1182):
     for error in (horizontal_error, height_error, tracking_error):
         if type(error) not in (int, float) or not 0 <= error <= 1e7:
             raise ValueError("expected nonnegative bounded error")
@@ -110,6 +123,9 @@ def sweep(points, triangles, *, horizontal_error=0, height_error=0, tracking_err
     # is below 1e-8. Include that guard for decimal input rounded outward.
     scale = math.lcm(100_000_000, height_error.as_integer_ratio()[1],
                      horizontal_error.as_integer_ratio()[1], tracking_error.as_integer_ratio()[1])
+    if player_1182:
+        # The upper center is the exact observed binary32 value.
+        scale = math.lcm(scale, 1.9500000476837158.as_integer_ratio()[1])
     for v in vertices:
         if len(v) != 3 or any(type(x) not in (int, float) or abs(x) > 1e7
                               or not math.isfinite(x) for x in v):
@@ -121,15 +137,17 @@ def sweep(points, triangles, *, horizontal_error=0, height_error=0, tracking_err
         return tuple(n*(scale//d) for n, d in (x.as_integer_ratio() for x in v))
 
     dy, drift, radial = integer_point((height_error, tracking_error, horizontal_error))
+    radius = scale//4 if player_1182 else scale//2
+    upper_center = integer_point((0, 1.9500000476837158, 0))[1] if player_1182 else 13*scale//10
 
     def end_caps(v):
         x, y, z = integer_point(v)
-        return (x, y + scale//2 - dy, z), (x, y + 13*scale//10 + dy, z)
+        return (x, y + radius - dy, z), (x, y + upper_center + dy, z)
 
     mesh = [[integer_point(v) for v in face] for face in triangles]
     caps = [end_caps(v) for v in points]
-    threshold = 8*scale//10 + scale//100_000_000 + drift
-    contact = scale//2 + scale//100_000_000 + drift
+    contact = radius + scale//100_000_000 + drift
+    threshold = contact + 3*scale//10
     # Axis intervals are invariant across segments for a fixed mesh. Preserve
     # the largest axis gap even for distant pairs so bounds are reproducible.
     boxes = [_box(face) for face in mesh]
@@ -157,9 +175,9 @@ def sweep(points, triangles, *, horizontal_error=0, height_error=0, tracking_err
                 firstUnresolved=first, weakestBound={"segment": i, "face": j},
                 unresolvedFaceIndices=sorted(affected),
                 positiveSeparationProved=n > contact**2*d,
-                approximateLowerBound=math.sqrt(n / (d*scale**2)) - 0.5 - 1e-8 - tracking_error,
+                approximateLowerBound=math.sqrt(n / (d*scale**2)) - radius/scale - 1e-8 - tracking_error,
                 horizontalError=horizontal_error, heightError=height_error, trackingError=tracking_error,
-                radius=0.5, totalHeight=1.8, strictMargin=0.30, roundingGuard=1e-8,
+                radius=radius/scale, totalHeight=(upper_center+radius)/scale, strictMargin=0.30, roundingGuard=1e-8,
                 suppliedSurfaceMarginProved=unresolved == 0, navigationQualified=False,
                 executionEligible=False, inputSent=False, STOP=True)
 

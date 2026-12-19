@@ -18,7 +18,7 @@ if __package__ in (None, ""):
 
 from scripts import waypoint_bridge_fence as pins
 from scripts import waypoint_recorded_support as recorded
-from scripts.verify_navigation_sweep import _axes, _box, _cross, _dot, _sub, read_mesh, sweep
+from scripts.verify_navigation_sweep import _axes, _box, _cross, _dot, _sub, player_support_sweep, read_mesh, sweep
 from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL, CLEARANCE, XZ, Y
 from scripts.waypoint_navigation_candidate import MAX_CANDIDATE_BYTES, _read_document
 from scripts.waypoint_surface_profile import profile
@@ -46,8 +46,11 @@ def _cone(axis, cap, face, radial, radius):
     return rest > 0 and (2*rest)**2 > (10**9*(radius+2*radial))**2*h2
 
 
-def classify(points, deck):
+def classify(points, deck, *, player_1182=False):
     """Cover entire chords, including contacts with neighboring seam features."""
+    if type(player_1182) is not bool:
+        raise ValueError("expected an explicit capsule selection")
+    separate = player_support_sweep if player_1182 else sweep
     values = [XZ, Y, SHELL]
     for v in list(points)+[v for face in deck for v in face]:
         if len(v) != 3 or any(type(x) not in (float, int) or not -1e7 <= x <= 1e7 for x in v):
@@ -61,12 +64,14 @@ def classify(points, deck):
         n, d = x.as_integer_ratio()
         return n*(scale//d)
 
+    lower_radius = scale//4 if player_1182 else scale//2
+
     def lower(p):
         x, y, z = map(scaled, p)
-        return x, y+scale//2-scaled(Y), z
+        return x, y+lower_radius-scaled(Y), z
 
     radial = scaled(XZ)
-    radius = scale//2+scaled(SHELL)+scale//100_000_000
+    radius = lower_radius+scaled(SHELL)+scale//100_000_000
     faces = [[tuple(map(scaled, v)) for v in f] for f in deck]
     boxes = [_box(f) for f in faces]
     counts = Counter()
@@ -82,8 +87,8 @@ def classify(points, deck):
                 counts["facePlane"] += 1
             elif any(_cone(n, (a, b), f, radial, radius) for n in _axes([a, b, b, a], f)):
                 counts["alternatePlane"] += 1
-            elif sweep(points[i:i+2], [deck[j]], horizontal_error=XZ, height_error=Y,
-                       tracking_error=SHELL)["positiveSeparationProved"]:
+            elif separate(points[i:i+2], [deck[j]], horizontal_error=XZ, height_error=Y,
+                          tracking_error=SHELL)["positiveSeparationProved"]:
                 counts["separate"] += 1
             else:
                 counts["unresolved"] += 1
