@@ -301,10 +301,10 @@ def _goal(adapter, start, goal, angle):
     adapter.desired = angle
 
 
-def _interior_entry(rows, point, terrain, selected):
+def _interior_entry(rows, point, terrain, selected, *, seam_detour=False):
     """All pre-input observations must identify the same interior and player pose."""
     row = checkpoint.locate(rows, point, interior=True)
-    _check(checkpoint.confirm(row, terrain) == selected, "changed-interior-guide")
+    _check(checkpoint.confirm(row, terrain, seam_detour=seam_detour) == selected, "changed-interior-guide")
 
     def verify(position):
         _check(wp.spatial_distance(position, point) <= .02, "watch-interior-moved")
@@ -315,12 +315,14 @@ def _interior_entry(rows, point, terrain, selected):
 
 
 def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lane=False, approach=False,
-              next_watch_root=None, watch_interior=False):
+              next_watch_root=None, watch_interior=False, seam_detour=False):
     """Run one stage under a current authorization. Arrival never starts another."""
     _check(type(approach) is bool and (not approach or (goal is None and angle is None)), "mixed-approach")
     _check(type(damp_lane) is bool and (not damp_lane or goal is not None or approach), "lane-requires-station")
     _check(type(watch_interior) is bool and (not watch_interior or next_watch_root is not None),
            "invalid-watch-interior")
+    _check(type(seam_detour) is bool and (not seam_detour or next_watch_root is not None),
+           "invalid-seam-detour")
     _check(next_watch_root is None or (approach and terrain is None and zone == checkpoint.ZONE
            and adapter.host == "LEGION"), "invalid-watch-checkpoint")
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -342,10 +344,13 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
             frame = window.last.frame
             point = _lua_position(frame, window.key)
             terrain, details["watchCheckpoint"] = gate.observe_during(
-                checkpoint.select, next_watch_root, point, interior=watch_interior)
+                checkpoint.select, next_watch_root, point, interior=watch_interior, seam_detour=seam_detour)
+            selected = details["watchCheckpoint"]
+            _check(selected.get("seamDetour") is True if seam_detour else "seamDetour" not in selected,
+                   "changed-seam-choice")
             if watch_interior:
-                rows = gate.observe_during(checkpoint.checkpoints, next_watch_root)
-                gate.watch_entry = _interior_entry(rows, point, terrain, details["watchCheckpoint"])
+                rows = gate.observe_during(checkpoint.checkpoints, next_watch_root, seam_detour=seam_detour)
+                gate.watch_entry = _interior_entry(rows, point, terrain, selected, seam_detour=seam_detour)
                 details["watchInterior"] = dict(luaPosition=asdict(point), luaSequence=frame["sequence"],
                                                 luaSelectedAt=selected_at)
         adapter.attach(gate, terrain)
@@ -440,6 +445,9 @@ def main(argv=None):
     parser.add_argument("--watch-interior", action="store_true",
                         help="Start a new reviewed Watch stage strictly inside one surveyed approach lane "
                              "after an interruption. Requires --next-watch-root and --approach.")
+    parser.add_argument("--seam-detour", action="store_true",
+                        help="With --next-watch-root, select the surveyed approach around the steep seam. "
+                             "Keeps the same stop before the bridge.")
     parser.add_argument("--reference", nargs=2, action="append", metavar=("FILE", "SHA256"))
     parser.add_argument("--origin", nargs=3, type=float, metavar=("X", "Y", "Z"))
     parser.add_argument("--lane-bearing", type=float)
@@ -462,6 +470,8 @@ def main(argv=None):
     if args.next_watch_root is None:
         if args.watch_interior:
             parser.error("--watch-interior requires --next-watch-root")
+        if args.seam_detour:
+            parser.error("--seam-detour requires --next-watch-root")
         if any(v is None for v in lane):
             parser.error("Provide --floor, --reference, --origin, --lane-bearing and --lane-length")
     elif not args.approach or args.zone_id != checkpoint.ZONE or any(v is not None for v in lane):
@@ -491,7 +501,8 @@ def main(argv=None):
                            **({"ring": True} if args.publisher_ring else {})) as window:
             result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to,
                                damp_lane=args.damp_lane_turn, approach=args.approach,
-                               next_watch_root=args.next_watch_root, watch_interior=args.watch_interior)
+                               next_watch_root=args.next_watch_root, watch_interior=args.watch_interior,
+                               seam_detour=args.seam_detour)
         _check(not window.stream.hazardous, "post-action-hazard")
         print(json.dumps(dict(result, STOP=True, automaticResume=False, navigationQualified=False)))
         return 0

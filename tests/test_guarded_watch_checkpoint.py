@@ -77,6 +77,31 @@ class CheckpointStageTests(unittest.TestCase):
         self.gate.idle.assert_not_called()
         self.adapter.pulse.assert_not_called()
 
+    def test_detour_option_reaches_both_interior_rechecks_and_saved_decision(self):
+        self.midlane()
+        with patch.object(cp, "DETOUR_MODELS", (cp.route.model_digest(self.lane.model),)):
+            result = self.run_one(watch_interior=True, seam_detour=True)
+        cp.checkpoints.assert_called_with(self.root, seam_detour=True)
+        self.assertEqual(cp.checkpoints.call_count, 2)
+        record = json.loads((self.root/"start.json").read_bytes())
+        self.assertIs(record["watchCheckpoint"]["seamDetour"], True)
+        self.assertEqual(result["watchCheckpoint"], record["watchCheckpoint"])
+        self.assertFalse(result["inputSent"])
+        self.adapter.pulse.assert_not_called()
+
+    def test_detour_cannot_fall_back_to_a_default_or_unverified_guide(self):
+        for root, option in ((None, True), (self.root, 1), (self.root, "true")):
+            with self.subTest(option=option), self.assertRaisesRegex(stage.DefenseError, "invalid-seam-detour"):
+                stage.run_stage(self.adapter, self.window, None, cp.ZONE, approach=True,
+                                next_watch_root=root, seam_detour=option)
+        with self.assertRaisesRegex(ValueError, "alternate Watch model mismatch"):
+            self.run_one(seam_detour=True)
+        with patch.object(cp, "select", return_value=(self.lane, dict(mode="seam", index=1))), \
+                self.assertRaisesRegex(stage.DefenseError, "changed-seam-choice"):
+            self.run_one(seam_detour=True)
+        self.read.assert_not_called()
+        self.adapter.pulse.assert_not_called()
+
     def test_interior_needs_explicit_watch_approach(self):
         for root, option in ((None, True), (self.root, 1), (self.root, "yes")):
             with self.subTest(option=option), self.assertRaisesRegex(stage.DefenseError, "invalid-watch-interior"):
@@ -182,6 +207,8 @@ class CheckpointStageTests(unittest.TestCase):
                 " --basis-sha256 b --review-dir r --reviewed-image-sha256 i --output-dir o").split()
         with patch.object(stage, "_load", side_effect=AssertionError), redirect_stderr(StringIO()):
             for extra in ("--approach", "--next-watch-root r --turn-to 0",
+                          "--seam-detour --approach --floor f --origin 0 1 2 --reference p s "
+                          "--lane-bearing 0 --lane-length 2",
                           "--watch-interior --approach --floor f --origin 0 1 2 --reference p s "
                           "--lane-bearing 0 --lane-length 2",
                           "--next-watch-root r --approach --origin 0 1 2",
