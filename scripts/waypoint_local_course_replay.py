@@ -218,7 +218,8 @@ class CourseModel(sim.LaneModel):
         _require(abs(heading_error(target, current.bearing)) <= 35, "heading scope")
         row = wp.run_leg(self, goal.x, goal.z, self.clock, focus=False, reservation=self.clock,
                          budget=self.begin("leg", target), face_waypoints=True, goal_y=goal.y,
-                         arrival_bounds=sim.BOUNDS, maximum_pulse_ms=forward_limit, lane_bearing=lane_bearing)
+                         arrival_bounds=sim.BOUNDS, maximum_pulse_ms=forward_limit, lane_bearing=lane_bearing,
+                         entry_trim=lane_bearing is not None and forward_limit > 100)
         self.peak("legSeconds", row["elapsedSeconds"])
         self.settle()
         error = math.hypot(goal.x-self.x, goal.z-self.z)

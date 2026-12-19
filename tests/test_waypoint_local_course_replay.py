@@ -62,6 +62,17 @@ class CourseReplayTests(unittest.TestCase):
         self.assertEqual(result["legs"][-1]["endpointXYZ"], result["finalXYZ"])
         self.assertTrue(all(result[k] is v for k, v in replay.LIMITS.items()))
 
+    def test_reserve_for_read_drift_and_no_inline_turn_at_the_steep_cap(self):
+        for limit, first in ((125, "a"), (150, "a"), (100, "w")):
+            self.legs[0][2].forward_limit = limit
+            result = replay.approach_trial(self.legs[:1], -3.92, replay.Stress("entry"))
+            self.assertEqual(result["completed"], 1)
+            self.assertEqual(result["keys"][0], first)
+            self.assertLessEqual(result["maximumPulses"], 5)
+        self.legs[0][2].forward_limit = 125
+        result = replay.approach_trial(self.legs[:1], -3.5, replay.Stress("entry"))
+        self.assertEqual(result["keys"][0], "w")
+
     def test_approach_keeps_inline_turn_and_damping_on_shallow_bend(self):
         for _, _, guard in self.legs:
             guard.forward_limit = 150

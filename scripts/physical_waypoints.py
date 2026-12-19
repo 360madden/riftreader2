@@ -709,7 +709,8 @@ def _read_feedback(adapter, previous, not_before):
     return pose
 
 
-def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=True, lane_bearing=None):
+def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=True, lane_bearing=None,
+                  entry_trim=False):
     """Use measured A/D speeds as seeds; each released turn needs actual feedback."""
     rates = adapter.turn_rates()
     started = time.monotonic()
@@ -733,8 +734,11 @@ def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=
             raise WaypointError("Facing exceeded its 20-second budget")
         if budget is not None:
             budget.check()
+        # Reserve half a degree at the initial lane reading. Never chase a
+        # small residual with another trim pulse after a released correction.
+        varied = budget is not None and (budget.walk_yaw_varied or budget.resumed_alignment)
         action = choose_turn(current.bearing, target, rates,
-                             trim=budget is not None and (budget.walk_yaw_varied or budget.resumed_alignment))
+                             trim=varied or (entry_trim and not actions and lane_bearing is not None))
         if lane_bearing is not None and not actions:
             action = damp_lane_turn(action, current.bearing, target, lane_bearing)
         if action is None:
@@ -837,7 +841,7 @@ class ArrivalBounds:
 
 def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=True,
             reservation=None, budget=None, face_waypoints=False, goal_y=None, height_guide=None,
-            arrival_bounds=ArrivalBounds(), lane_bearing=None, maximum_pulse_ms=150):
+            arrival_bounds=ArrivalBounds(), lane_bearing=None, maximum_pulse_ms=150, entry_trim=False):
     """One existing bounded controller, with a fresh feedback read per pulse."""
     def check_stop():
         if stop.is_set():
@@ -846,6 +850,9 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
             budget.check()
 
     actions = []
+    if type(entry_trim) is not bool or (entry_trim and (
+            not face_waypoints or lane_bearing is None or maximum_pulse_ms <= 100)):
+        raise WaypointError("Entry trim requires a damped lane with room for an inline turn")
     if not isinstance(arrival_bounds, ArrivalBounds):
         raise WaypointError("Expected arrival bounds")
     if arrival_bounds.height_error and goal_y is None and height_guide is None:
@@ -868,7 +875,7 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
         if face_waypoints and planar_distance(current.position, goal) > controller.approach_tolerance:
             target = math.degrees(math.atan2(goal.x-current.position.x, goal.z-current.position.z))
             current, turns = align_heading(adapter, target, current, stop, lease, budget, emit, focus=focus,
-                                           lane_bearing=lane_bearing)
+                                           lane_bearing=lane_bearing, entry_trim=entry_trim)
 
         def check_leg_pose(pose, *, released=False):
             # Use the playback corridor for intermediate guides and the tighter

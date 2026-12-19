@@ -22,6 +22,26 @@ def goal(angle):
 
 
 class ApproachTests(unittest.TestCase):
+    def test_first_lane_correction_is_required_only_on_trimmed_walks(self):
+        start = dict(watchCheckpoint={}, approach={"maximumForwardMs": 125},
+                     heading=0., goal=asdict(goal(0)), laneTurnDamping=True,
+                     entryHeadingTrim=True, terrain={"bearing": 0.})
+        before = guard.wp.Snapshot(ZERO, -3.92, 1., "mock")
+        after = guard.wp.Snapshot(ZERO, 1.5, 2., "mock")
+        skip = [dict(keys=["w"], holdMilliseconds=125)]
+        with self.assertRaisesRegex(ValueError, "missed entry trim"):
+            replay._steering(start, [before]*7, skip, RATES)
+        actions = [dict(keys=["a"], holdMilliseconds=20), *skip]
+        poses = [before]*3+[after]*5
+        result = replay._steering(start, poses, actions, RATES)
+        self.assertEqual(result[0]["requestedHoldMs"], 20)
+        with self.assertRaisesRegex(ValueError, "unexpected steering"):
+            replay._steering(dict(start, entryHeadingTrim=False), poses, actions, RATES)
+        for change in (dict(entryHeadingTrim=1), dict(laneTurnDamping=False),
+                       dict(approach={"maximumForwardMs": 100})):
+            with self.assertRaisesRegex(ValueError, "invalid entry trim"):
+                replay._steering(dict(start, **change), poses, actions, RATES)
+
     def test_shortest_grade_cap_reserves_turns_for_a_separate_stage(self):
         for error, cap, expected in ((4., 100, "walk"), (4.01, 100, "face"),
                                      (23., 100, "face"), (23., 120, "walk")):

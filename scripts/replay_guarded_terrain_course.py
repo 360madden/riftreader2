@@ -177,14 +177,20 @@ def _checkpoint(root, start, position, guard):
     """Independently match the stationary native pose to the selected guide."""
     check("approach" in start, "checkpoint requires approach")
     row = checkpoint.locate(checkpoint.checkpoints(root), position)
-    _same(start["watchCheckpoint"], checkpoint.confirm(row, guard), "changed Watch checkpoint")
+    selected = checkpoint.confirm(row, guard)
+    _same(start["watchCheckpoint"], selected, "changed Watch checkpoint")
+    trimmed = start["laneTurnDamping"] and start["goal"] is not None and selected["maximumForwardMs"] > 100
+    check(start.get("entryHeadingTrim") is trimmed, "changed Watch entry trim")
 
 
 def _steering(start, poses, actions, rates):
-    """Replay a fresh stage's untrimmed alignment and its first-turn option."""
+    """Recompute the initial trim and damping, then ordinary subsequent turns."""
     enabled = start.get("laneTurnDamping", False)
+    trim = start.get("entryHeadingTrim", False)
     turn = start["goal"] is None
     check(type(enabled) is bool and not (turn and enabled), "invalid lane damping flag")
+    check(type(trim) is bool and (not trim or (enabled and "watchCheckpoint" in start
+          and "approach" in start and start["approach"]["maximumForwardMs"] > 100)), "invalid entry trim")
     first = 1 if turn else 2
     target = start["heading"]
     if not turn:
@@ -196,6 +202,8 @@ def _steering(start, poses, actions, rates):
         before, after = poses[first+i:first+i+2]
         residual = abs(wp.heading_error(target, after.bearing))
         if action["keys"] == ["w"]:
+            if trim and i == 0:
+                check(choose_turn(before.bearing, target, rates, trim=True) is None, "missed entry trim")
             if "approach" in start:
                 check(defense.integer(action["holdMilliseconds"], 20, start["approach"]["maximumForwardMs"]),
                       "forward request over grade cap")
@@ -204,7 +212,7 @@ def _steering(start, poses, actions, rates):
             continue
         if "approach" in start and not turn:
             check(start["approach"]["maximumForwardMs"] > 100, "unexpected inline turn at grade cap")
-        nominal = choose_turn(before.bearing, target, rates)
+        nominal = choose_turn(before.bearing, target, rates, trim=trim and i == 0)
         check(nominal is not None and len(decisions) == i, "unexpected steering request")
         expected = (damp_lane_turn(nominal, before.bearing, target, start["terrain"]["bearing"])
                     if enabled and i == 0 else nominal)

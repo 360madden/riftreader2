@@ -312,6 +312,8 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
             else:
                 goal = station
         _goal(adapter, start, goal, angle)
+        if next_watch_root is not None:
+            details["entryHeadingTrim"] = damp_lane and goal is not None and adapter.forward_limit > 100
         _save(window.root / "start.json",
               dict(start=asdict(start), goal=asdict(goal) if goal is not None else None,
                    heading=adapter.desired, zone=zone_read, binding=adapter.binding, laneTurnDamping=damp_lane,
@@ -330,6 +332,7 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
             result = wp.run_leg(adapter, goal.x, goal.z, gate, log, focus=False, reservation=gate,
                                 budget=budget, face_waypoints=True, goal_y=goal.y,
                                 maximum_pulse_ms=adapter.forward_limit,
+                                entry_trim=details.get("entryHeadingTrim", False),
                                 lane_bearing=terrain.model["bearing"] if damp_lane else None,
                                 arrival_bounds=wp.ArrivalBounds.independent_reads(
                                     horizontal_error=.01, height_error=.020327))
