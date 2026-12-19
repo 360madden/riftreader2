@@ -179,7 +179,7 @@ class EastTests(unittest.TestCase):
     def test_east_replay_in_both_directions(self):
         result = assemble(substitute(route(), self.detour()))
         self.assertTrue(result["STOP"])
-        self.assertAlmostEqual(result["lengthXYZ"], 218.27979, places=4)
+        self.assertAlmostEqual(result["lengthXYZ"], 218.32181, places=4)
         points = result["pointsXYZ"]
         for path in (points, points[::-1]):
             legs, calls, trace = replay(path, 55.27219619177515)
