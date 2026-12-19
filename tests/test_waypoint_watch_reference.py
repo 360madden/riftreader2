@@ -17,6 +17,34 @@ REFS = [(ROOT/"livecheck-archive-02"/name, pin) for name, pin in watch.seam.west
 
 
 class BoundsTests(unittest.TestCase):
+    def test_facets_require_watch_and_exactly_one_gate(self):
+        for value in (True, 1, "yes"):
+            with self.assertRaisesRegex(ValueError, "Watch archive"):
+                watch.corridor.review(FLOOR, [], START, 90., 2., watch_facets=value)
+        gate = ("watch-mesh", list(watch.GATE), [[7175., 800., 3051.]]*2, .050001)
+        other = ("watch-mesh", [384, 31472, watch.GATE[2]], gate[2], .050001)
+        for rows in ([gate], [gate]*2+[other]*496, [other]*498):
+            with self.assertRaisesRegex(ValueError, "gate-inventory"):
+                watch._mesh_bounds(rows, CORNERS, watch._envelope(CORNERS))
+
+    def test_refines_only_one_body_and_keeps_all_faces(self):
+        near = [(7175., 901., 3050.), (7176., 901., 3050.), (7175., 902., 3050.)]
+        far = [(7180., 800., 3050.), (7181., 800., 3050.), (7180., 801., 3051.)]
+        other = ("watch-mesh", [384, 31472, watch.GATE[2]], watch._bounds_xyz(far), .050001)
+        gate = ("watch-mesh", list(watch.GATE), watch._bounds_xyz(near+far), .050001)
+        env = watch._envelope(CORNERS)
+        with patch.object(watch, "_gate_faces", return_value=[far]*651+[near]):
+            result = watch._mesh_bounds([gate]+[other]*497, CORNERS, env)
+            self.assertEqual(result["facetCheck"]["faceIndex"], 651)
+            self.assertEqual(result["id"], gate[1])
+            self.assertLess(result["gap"], 0)
+        with patch.object(watch, "_gate_faces", return_value=[far]*652):
+            close = (*other[:2], watch._bounds_xyz(near), .050001)
+            result = watch._mesh_bounds([gate]+[other]*496+[close], CORNERS, env)
+            self.assertEqual(result["id"], other[1])
+            self.assertLess(result["gap"], 0)
+            self.assertGreater(result["facetCheck"]["faceGap"], 3.)
+
     def test_rejects_mixed_roots_bad_width_and_long_guides(self):
         settings = dict(lateral=1., padding=1.75, watch_root=ROOT)
         for change in (dict(lateral=True), dict(lateral=.8), dict(padding=1.7),
@@ -58,6 +86,12 @@ class BoundsTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/"watch-01/index.json").is_file(), "LEGION Watch archive unavailable")
 class WatchArchiveTests(unittest.TestCase):
+    def test_margin_and_original_body_must_match_export(self):
+        with self.assertRaisesRegex(ValueError, "gate-bounds"):
+            watch._gate_faces([[0., 0., 0.]]*2, .050001)
+        with self.assertRaisesRegex(ValueError, "gate-identity"):
+            watch._gate_faces([[0., 0., 0.]]*2, .05)
+
     def test_overlap_and_reference_binding(self):
         def common(path, pin):
             mesh, _ = watch.corridor.read_mesh(path, pin)

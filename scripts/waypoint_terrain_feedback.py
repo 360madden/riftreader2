@@ -37,10 +37,10 @@ class TerrainFeedback:
     """
     def __init__(self, floor, references, origin, bearing, distance, *,
                  lateral=.60, padding=1.10, west_root: Path | None = None, seam_root: Path | None = None,
-                 watch_root: Path | None = None):
+                 watch_root: Path | None = None, watch_facets=False):
         self.model = review(floor, references, _point(origin), bearing, distance,
                             lateral=lateral, padding=padding, west_root=west_root, seam_root=seam_root,
-                            watch_root=watch_root)
+                            watch_root=watch_root, watch_facets=watch_facets)
         if not self.model["modelPassed"] or lateral <= RADIAL:
             raise ValueError("insufficient terrain or clearance in the padded envelope")
         self.floor = Path(floor)

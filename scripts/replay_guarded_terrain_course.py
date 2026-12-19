@@ -124,6 +124,11 @@ def _direct_west(model):
 
 def _lane_source(model):
     pins = {name: row["referenceSha256"] for name, row in model["obstacleXZ"].items()}
+    facets = {name for name, row in model["obstacleXZ"].items() if "facetCheck" in row}
+    if facets:
+        check(facets == {"watch-mesh"} and model.get("directWatchSha256") == watch.INDEX
+              and checkpoint.route.model_digest(model) == checkpoint.FOOT_MODEL,
+              "invalid final Watch facet signature")
     direct = {k for k, pin in pins.items() if pin == seam.INDEX}
     approach = {k for k, pin in pins.items() if pin == watch.INDEX}
     if approach or "directWatchSha256" in model or model.get("meshSha256") == watch.FLOOR:
@@ -131,7 +136,7 @@ def _lane_source(model):
               and approach == set(watch.DIRECT) and direct == set(seam.DIRECT)
               and "directSeamSha256" not in model and "directWestSha256" not in model
               and PROJECTION not in pins.values(), "invalid direct Watch signature")
-        return "watch"
+        return "watch-facets" if facets else "watch"
     if direct or "directSeamSha256" in model or model.get("meshSha256") == seam.FLOOR:
         check(model.get("directSeamSha256") == seam.INDEX and model.get("meshSha256") == seam.FLOOR
               and direct == set(seam.DIRECT) and "directWestSha256" not in model
@@ -146,13 +151,15 @@ def _lane_reader(patch):
 
     @lru_cache(maxsize=4)
     def lane(origin, bearing, distance, source):
-        check(source in ("watch", "seam", "west", "transfer"), "unknown lane source")
-        floor = (patch/f"{source}-01/terrain.obj" if source in ("seam", "watch")
+        check(source in ("watch", "watch-facets", "seam", "west", "transfer"), "unknown lane source")
+        mode = "watch" if source == "watch-facets" else source
+        floor = (patch/f"{mode}-01/terrain.obj" if mode in ("seam", "watch")
                  else patch/"livecheck-position-01/terrain-6912-3072.obj")
         return TerrainFeedback(floor, refs, Position(*origin), bearing, distance, lateral=1., padding=1.75,
                                west_root=patch if source == "west" else None,
                                seam_root=patch if source == "seam" else None,
-                               watch_root=patch if source == "watch" else None)
+                               watch_root=patch if mode == "watch" else None,
+                               watch_facets=source == "watch-facets")
     return lane
 
 
@@ -239,7 +246,9 @@ def _stage(folder, basis, lane):
           "runtime identity")
     model = start["terrain"]
     check(0 < model["distanceXZ"] <= 4, "invalid lane length")
-    guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"], _lane_source(model))
+    source = _lane_source(model)
+    check(source != "watch-facets" or "watchCheckpoint" in start, "missing final Watch checkpoint")
+    guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"], source)
     _same(_normalized(model), _normalized(guard.model), "terrain model")
     poses, windows, poses_sha = _poses(folder, identity, key, guard, ticks(info["sampledAtUtc"]))
     turn = start["goal"] is None

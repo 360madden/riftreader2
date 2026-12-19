@@ -12,12 +12,17 @@ from pathlib import Path
 from scripts import waypoint_local_corridor as corridor
 from scripts import waypoint_seam_reference as seam
 from scripts.compare_physical_player_context_pair import load
+from scripts.verify_navigation_sweep import _box
 from scripts.waypoint_local_course import LATERAL, PADDING
 
 INDEX = "8725330F5A72885451B45109A8C3070EA998E635574BDD56A669BBB9E7AB13C7"
 FLOOR = "D0400826405C399C7A76579A1DB07B01E9710986767853EA1413421EE6A2485D"
 LIMITS = (7168, 3046, 7224, 3054)
 DIRECT = {"watch-empty-7318": 184, "watch-cylinder": 98}
+GATE = (384, 7728, "hkpMoppBvTreeShape")
+GATE_BATCH = "watch-full-portable-replay-20261127-r1/six-batch-14"
+GATE_REPORT = "C1021F8D300B23FE389ACA8708904EAA60F0FF6EA3B65702ADBB5D0E5B324CC2"
+GATE_MESH = "558403D732DD9B58B3D008051E4155F677FAABBEC1337F9E8FA30E0D17E54D0C"
 
 
 def _require(ok, reason):
@@ -62,11 +67,50 @@ def _bounds(rows, corners, envelope):
     return bounds
 
 
+def _bounds_xyz(vertices):
+    x, u, y, v, z, w = _box(vertices)
+    return [[x, y, z], [u, v, w]]
+
+
+def _gate_faces(box, margin):
+    batch = seam.ARCHIVE/GATE_BATCH
+    report, _ = load(batch/"report.json", GATE_REPORT)
+    entry, = [r for r in report["results"] if r["placement"]["ordinal"] == GATE[0]]
+    body = entry["bodies"][1]
+    _require((body["bodyOffset"], body["shapeClass"]) == GATE[1:]
+             and body["obj"] == "p0384-body01.obj" and body["objSha256"] == GATE_MESH
+             and body["marginInflated"] is False and body["faceIndices"] == "original triangle order"
+             and body["serializedMargin"] <= margin == .050001, "gate-identity")
+    faces, _ = corridor.read_mesh(batch/"p0384-body01.obj", GATE_MESH)
+    _require(len(faces) == body["triangleCount"] == 652
+             and _bounds_xyz(p for tri in faces for p in tri) == box == body["boundsXYZ"], "gate-bounds")
+    return faces
+
+
+def _mesh_bounds(rows, corners, envelope):
+    """Refine one long box into all its triangle boxes, without dropping any other body."""
+    bodies = [(key, box, m) for name, key, box, m in rows if name == "watch-mesh"]
+    gates = [(box, m) for key, box, m in bodies if tuple(key) == GATE]
+    _require(len(bodies) == seam.DIRECT["watch-mesh"] and len(gates) == 1, "gate-inventory")
+    box, margin = gates[0]
+    faces = _gate_faces(box, margin)
+    # A positive XZ gap separates the whole padded lane at every height.
+    gap, face = min((seam._gap(_bounds_xyz(tri), margin, envelope, corners), i)
+                    for i, tri in enumerate(faces))
+    best, key, m = min(((gap if tuple(key) == GATE else seam._gap(b, m, envelope, corners), key, m)
+                        for key, b, m in bodies), key=lambda r: r[0])
+    return dict(id=key, gap=best, margin=m, count=len(bodies), referenceSha256=seam.INDEX,
+                facetCheck=dict(id=list(GATE), meshSha256=GATE_MESH, reportSha256=GATE_REPORT,
+                                margin=margin, broadGap=seam._gap(box, margin, envelope, corners),
+                                faceCount=len(faces), faceIndex=face, faceGap=gap))
+
+
 class WatchReference:
     """A separate interval using the original seam objects and two extra groups."""
 
-    def __init__(self, root):
+    def __init__(self, root, *, facets=False):
         self.root = Path(root)
+        self.facets = facets
 
     def obstacles(self, references, corners):
         envelope = _envelope(corners)
@@ -85,7 +129,10 @@ class WatchReference:
                 original = ref["obstacleXZ"][kind]
                 _require(original["id"] == row["id"] and original["margin"] == row["margin"]
                          and abs(original["gap"]-row["gap"]) < 1e-8, "reference-alignment")
-        direct = seam._direct(seam._rows(self.root), corners, envelope)
+        rows = seam._rows(self.root)
+        direct = seam._direct(rows, corners, envelope)
+        if self.facets:
+            direct["watch-mesh"] = _mesh_bounds(rows, corners, envelope)
         direct.update(_bounds(extra, corners, envelope))
         for name in set(direct) & set(bounds):
             direct[name]["transferredGap"] = bounds[name]["gap"]

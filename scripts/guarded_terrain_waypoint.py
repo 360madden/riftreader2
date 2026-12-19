@@ -371,7 +371,7 @@ def main(argv=None):
                         help="Check the pinned Watch approach using this archive and watch-01/terrain.obj")
     source.add_argument("--next-watch-root", type=Path,
                         help="With --approach, match one fresh LEGION position to the two West connectors "
-                             "or 29 Watch approach lanes. Omit all manual lane arguments. Stops before bridge.")
+                             "or 30 approach lanes. Omit all manual lane arguments. Stops before bridge.")
     parser.add_argument("--reference", nargs=2, action="append", metavar=("FILE", "SHA256"))
     parser.add_argument("--origin", nargs=3, type=float, metavar=("X", "Y", "Z"))
     parser.add_argument("--lane-bearing", type=float)

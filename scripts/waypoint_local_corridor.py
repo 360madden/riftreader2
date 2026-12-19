@@ -123,12 +123,15 @@ def _grid(faces, low, high):
 
 
 def review(floor, references, origin, bearing, distance, *, lateral=.60, padding=1.10,
-           west_root: Path | None = None, seam_root: Path | None = None, watch_root: Path | None = None):
+           west_root: Path | None = None, seam_root: Path | None = None, watch_root: Path | None = None,
+           watch_facets=False):
     """Return a stopped model for a rectangular envelope around one straight leg."""
     _number(distance, .05, 30)
     _number(padding, 0, 10)
     along = [-padding, distance+padding]
     corners = _corners(origin, bearing, along, lateral)
+    if type(watch_facets) is not bool or (watch_facets and watch_root is None):
+        raise ValueError("expected Watch archive for facet check")
     if seam_root is not None or watch_root is not None:
         from scripts.waypoint_local_course import LATERAL, PADDING
         if (west_root is not None or (seam_root is not None and watch_root is not None)
@@ -142,7 +145,8 @@ def review(floor, references, origin, bearing, distance, *, lateral=.60, padding
             root, package, reader = watch_root, "watch-01", watch.WatchReference
         if not isinstance(root, Path) or Path(floor).absolute() != (root/package/"terrain.obj").absolute():
             raise ValueError("expected pinned terrain path")
-        host, mesh_pin, evidence, obstacles = reader(root).obstacles(references, corners)
+        source = reader(root, facets=True) if watch_facets else reader(root)
+        host, mesh_pin, evidence, obstacles = source.obstacles(references, corners)
     elif west_root is None:
         host, mesh_pin, evidence, obstacles = _obstacles(references, corners)
     else:

@@ -14,6 +14,7 @@ from scripts import waypoint_watch_approach as route, waypoint_west_reference as
 from scripts.movement_controller import Position, planar_distance
 from scripts.physical_position_terrain import OFFSET
 from scripts.verify_navigation_sweep import read_mesh
+from scripts.waypoint_bridge_fence import CENTER_LIMIT
 from scripts.waypoint_grade_pulse import grade_pulse_limit
 from scripts.waypoint_local_course import ARRIVAL, LATERAL, LIMITS, PADDING
 from scripts.waypoint_surface_profile import floor_sampler
@@ -28,7 +29,14 @@ WEST_MODELS = ("2497D3A603E11B93239F1D80695AB2678557CFF9A45488E780000D922CF05B7C
 # Projection of the 29 independently rebuilt static guides. Only these six
 # geometric fields are used. No report or cached clearance is read at runtime.
 GEOMETRY = "ED6BEFCE50014F0C76CE00571E4E6F89ACAEA44FEFD08AB5DB8BD97AAE0B2E11"
+TIP = (route.END[0]+2., route.END[1], route.END[2])
+FOOT_MODEL = "6AA8A54E21F2257119CC0EFE2B984234F1514D26D5498B0C53CABB12528F6962"
 FIELDS = ("index", "origin", "goalXYZ", "bearing", "distanceXZ", "mode")
+
+
+def _last_flat():
+    return dict(mode="watch", index=30, origin=list(route.END), goalXYZ=list(TIP),
+                bearing=90., distanceXZ=2.)
 
 
 def _direction(origin, x, z, count):
@@ -56,6 +64,8 @@ def checkpoints(root):
                 origin = goal
     if route._digest(guides) != GEOMETRY or tuple(origin) != route.END:
         raise ValueError("changed Watch course geometry")
+    # Only this additional flat guide refines the coarse approach box.
+    guides.append(_last_flat())
     connectors = []
     for index, (p, q) in enumerate(zip(WEST, WEST[1:]), 1):
         angle, length = _direction(p, q[0], q[2], 1)
@@ -69,11 +79,13 @@ def locate(rows, position):
     if not isinstance(position, Position) or any(type(v) not in (int, float) or not math.isfinite(v)
                                                 for v in (position.x, position.y, position.z)):
         raise ValueError("invalid checkpoint position")
-    if planar_distance(Position(*route.END), position) <= ARRIVAL:
+    if planar_distance(Position(*TIP), position) <= ARRIVAL:
         raise ValueError("end of Watch approach, bridge stopped")
     matches = [row for row in rows if planar_distance(Position(*row["origin"]), position) <= ARRIVAL]
     if len(matches) != 1:
         raise ValueError("expected one Watch checkpoint")
+    if planar_distance(Position(*route.END), position) <= ARRIVAL and matches[0] != _last_flat():
+        raise ValueError("unrecognized flat guide, bridge stopped")
     return matches[0]
 
 
@@ -84,11 +96,16 @@ def confirm(row, terrain):
     source = {"west": "directWestSha256", "seam": "directSeamSha256", "watch": "directWatchSha256"}
     pin = {"west": west.PROJECTION, "seam": route.seam.INDEX, "watch": route.watch.INDEX}
     mode, index = row["mode"], row["index"]
+    digest = route.model_digest(model)
     if (model.get(source[mode]) != pin[mode] or any(model.get(k) != v for k, v in expected.items())
             or terrain.goal(terrain.length) != Position(*row["goalXYZ"])
-            or (mode == "west" and route.model_digest(model) != WEST_MODELS[index-1])):
+            or (mode == "west" and digest != WEST_MODELS[index-1])):
         raise ValueError("checkpoint terrain mismatch")
-    return dict(mode=mode, index=index, modelSha256=route.model_digest(model),
+    if mode == "watch" and (index == 30 or "facetCheck" in model["obstacleXZ"]["watch-mesh"]):
+        if (row != _last_flat() or digest != FOOT_MODEL
+                or not max(x for x, _ in model["envelopeXZ"]) < CENTER_LIMIT):
+            raise ValueError("invalid final flat guide, bridge stopped")
+    return dict(mode=mode, index=index, modelSha256=digest,
                 maximumForwardMs=grade_pulse_limit(model))
 
 
@@ -100,8 +117,11 @@ def select(root, position):
     floor = (root/"livecheck-position-01/terrain-6912-3072.obj" if mode == "west"
              else root/f"{mode}-01/terrain.obj")
     refs = [(root/"livecheck-archive-02"/name, pin) for name, pin in west.REFS]
+    options = {mode+"_root": root}
+    if row == _last_flat():
+        options["watch_facets"] = True
     terrain = TerrainFeedback(floor, refs, Position(*row["origin"]), row["bearing"], row["distanceXZ"],
-                              lateral=LATERAL, padding=PADDING, **{mode+"_root": root})
+                              lateral=LATERAL, padding=PADDING, **options)
     terrain.check(position)
     return terrain, confirm(row, terrain)
 

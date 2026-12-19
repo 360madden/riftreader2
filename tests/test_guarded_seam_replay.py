@@ -89,6 +89,21 @@ class SeamReplayTests(unittest.TestCase):
             self.assertIsNone(build.call_args.kwargs["seam_root"])
 
     @unittest.skipUnless((ROOT/"watch-01/index.json").is_file(), "Local Watch package unavailable")
+    def test_facet_replay_is_a_separate_bounded_checkpoint(self):
+        origin = audit.checkpoint.route.END
+        lane = audit._lane_reader(ROOT)
+        guard = lane(origin, 90., 2., "watch-facets")
+        self.assertEqual(audit._lane_source(guard.model), "watch-facets")
+        self.assertEqual(guard.model["goalXYZ"], list(audit.checkpoint.TIP))
+        for distance, mode in ((2., "watch"), (2.1, "watch-facets")):
+            with self.assertRaisesRegex(ValueError, "insufficient"):
+                lane(origin, 90., distance, mode)
+        forged = deepcopy(guard.model)
+        forged["obstacleXZ"]["watch-mesh"]["facetCheck"]["meshSha256"] = audit.checkpoint.FOOT_MODEL
+        with self.assertRaisesRegex(ValueError, "facet signature"):
+            audit._lane_source(forged)
+
+    @unittest.skipUnless((ROOT/"watch-01/index.json").is_file(), "Local Watch package unavailable")
     def test_last_walking_guide_stops_before_bridge(self):
         lane = audit._lane_reader(ROOT)
         origin = (7219.45-8/3, 871.7761865234374, 3050.)

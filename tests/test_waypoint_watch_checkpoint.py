@@ -34,6 +34,7 @@ class CheckpointTests(unittest.TestCase):
                 ([ROW], Position(.30001, 10., 0.), "one Watch"),
                 ([ROW], Position(0., 10., 1.), "one Watch"),
                 ([dict(ROW, origin=cp.route.END)], Position(*cp.route.END), "bridge stopped"),
+                ([dict(ROW, origin=cp.TIP)], Position(*cp.TIP), "bridge stopped"),
                 ([ROW], Position(math.nan, 10., 0.), "invalid"),
                 ([ROW], Position(False, 10., 0.), "invalid"),
                 ([ROW], Position(0., math.inf, 0.), "invalid"), ([ROW], None, "invalid")):
@@ -86,14 +87,15 @@ class CheckpointTests(unittest.TestCase):
 class ArchiveTests(unittest.TestCase):
     def test_connections_and_seam_match_full_source_model(self):
         rows = cp.checkpoints(ROOT)
-        self.assertEqual(len(rows), 31)
-        self.assertEqual([row["mode"] for row in rows], ["west"]*2+["seam"]*11+["watch"]*18)
+        self.assertEqual(len(rows), 32)
+        self.assertEqual([row["mode"] for row in rows], ["west"]*2+["seam"]*11+["watch"]*19)
         for row, following in zip(rows, rows[1:]):
             self.assertEqual(row["goalXYZ"], following["origin"])
-        self.assertEqual(tuple(rows[-1]["goalXYZ"]), cp.route.END)
+        self.assertEqual(tuple(rows[-2]["goalXYZ"]), cp.route.END)
+        self.assertEqual(tuple(rows[-1]["goalXYZ"]), cp.TIP)
         self.assertEqual(tuple(rows[13]["origin"]), cp.route.HANDOFF)
         for offset, expected in ((0, 150), (1, 150), (2, 150), (5, 100), (7, 120),
-                                 (13, 150), (30, 150)):
+                                 (13, 150), (30, 150), (31, 150)):
             p = AT if offset == 0 else Position(*rows[offset]["origin"])
             terrain, checkpoint = cp.select(ROOT, p)
             self.assertEqual(checkpoint["maximumForwardMs"], expected)
@@ -102,4 +104,26 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "height"):
             cp.select(ROOT, Position(AT.x, AT.y+1., AT.z))
         with self.assertRaisesRegex(ValueError, "bridge"):
-            cp.select(ROOT, Position(*cp.route.END))
+            cp.select(ROOT, Position(*cp.TIP))
+
+    def test_final_flat_keeps_deck_margin_and_stops_on_drift(self):
+        terrain, check = cp.select(ROOT, Position(*cp.route.END))
+        self.assertEqual(check["modelSha256"], cp.FOOT_MODEL)
+        self.assertEqual(check["index"], 30)
+        mesh = terrain.model["obstacleXZ"]["watch-mesh"]
+        self.assertEqual(mesh["count"], 498)
+        self.assertEqual(mesh["id"][:2], [384, 31472])
+        self.assertAlmostEqual(mesh["gap"], .38791106344583515)
+        facet = mesh["facetCheck"]
+        self.assertEqual(facet["faceCount"], 652)
+        self.assertEqual(facet["faceIndex"], 461)
+        self.assertLess(facet["broadGap"], 0.)
+        self.assertAlmostEqual(facet["faceGap"], 1.29705395644)
+        row = cp.checkpoints(ROOT)[-1]
+        edge = max(x for x, _ in terrain.model["envelopeXZ"])
+        self.assertLess(edge, cp.CENTER_LIMIT)
+        with patch.object(cp, "CENTER_LIMIT", edge), self.assertRaisesRegex(ValueError, "bridge"):
+            cp.confirm(row, terrain)
+        facet["faceCount"] -= 1
+        with self.assertRaisesRegex(ValueError, "bridge"):
+            cp.confirm(row, terrain)
