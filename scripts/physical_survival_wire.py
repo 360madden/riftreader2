@@ -24,6 +24,8 @@ from scripts.summarize_native_vitals_burst import BUILD_1182
 
 MARKER = live.MARKER + b"{"
 MIB = 1024 * 1024
+BAND = 16*MIB
+MAX_SCOPE = 64*MIB
 MAX_SECONDS = .60
 MAX_SKEW = .35
 MAX_MARKERS = 256
@@ -52,9 +54,12 @@ def _decode(raw, nonce, player):
     return wire, decoded
 
 
-def _locations(reader, nonce, player, start_address):
+def _locations(reader, nonce, player, start_address, *, metrics=None):
+    if metrics is None:
+        metrics = {}
     if start_address is not None:
-        return [(start_address, start_address + 64*MIB)]
+        metrics.update(mode="explicit", spanCount=1, bytesPerScan=MAX_SCOPE)
+        return [(start_address, start_address + MAX_SCOPE)]
 
     # Discovery supplies address candidates only. Discard the survey data.
     def validate_at(address):
@@ -63,26 +68,45 @@ def _locations(reader, nonce, player, start_address):
         raw = reader.read(address, live.MAX_FRAME_BYTES)
         return raw.startswith(MARKER) and _decode(raw, nonce, player) is not None
 
-    width = 16*MIB
-    survey = locator.discover(reader, marker=MARKER, scan_bytes=width, validate_at=validate_at)
-    _require(0 < survey["candidateScopeCount"] <= 4, "missing-or-ambiguous-scope")
-    starts = [zone.canonical_address(value) for value in survey["candidateStartAddresses"]]
+    survey = locator.discover(reader, marker=MARKER, scan_bytes=BAND, validate_at=validate_at)
+    count = survey["candidateScopeCount"]
+    metrics.update(mode="discovered", discoveredBands=count, bandBytes=BAND,
+                   discoveryExhausted=survey["searchExhausted"])
+    _require(0 < count <= 4, "missing-or-ambiguous-scope")
+    seeds = {zone.canonical_address(value)//BAND for value in survey["candidateStartAddresses"]}
+    _require(len(seeds) == count, "missing-or-ambiguous-scope")
+
+    # Lua may place the next generation across a band boundary even when
+    # discovery found no retained frame there. Never grow the window again.
+    bands = sorted({seed+step for seed in seeds for step in (-1, 0, 1)})
     regions = reader.readable_private_regions()
+    _require(isinstance(regions, (list, tuple)) and len(regions) <= 100000, "invalid-regions")
     spans = []
-    for start in starts:
-        for left, right in regions:
-            begin, end = max(start, left), min(start + width, right)
+    covered = set()
+    last = 0x10000
+    for left, right in regions:
+        _require(type(left) is int and type(right) is int and last <= left < right < locator.MAX_ADDR,
+                 "invalid-region")
+        last = right
+        for band in bands:
+            begin, end = max(band*BAND, left), min((band+1)*BAND, right)
             if begin < end:
+                covered.add(band)
                 if spans and spans[-1][1] == begin:
                     spans[-1] = spans[-1][0], end
                 else:
                     spans.append((begin, end))
-    _require(0 < len(spans) <= 1024, "invalid-discovered-scope")
+    total = sum(end-begin for begin, end in spans)
+    metrics.update(readableBands=len(covered), adjacentBands=len(covered-seeds),
+                   spanCount=len(spans), bytesPerScan=total)
+    _require(seeds <= covered and 0 < len(spans) <= 1024, "invalid-discovered-scope")
+    _require(total <= MAX_SCOPE, "scope-budget-exceeded")
     return spans
 
 
-def _scan(reader, spans, nonce, player, deadline):
+def _scan(reader, spans, nonce, player, deadline, *, metrics=None):
     generations = {}
+    matching_bands = set()
     epoch = None
     hits = 0
     for begin, end in spans:
@@ -117,9 +141,12 @@ def _scan(reader, spans, nonce, player, deadline):
                 seq = frame["sequence"]
                 _require(seq not in generations or generations[seq][0] == wire,
                          "conflicting-generation")
+                matching_bands.add(location//BAND)
                 generations[seq] = wire, decoded, location
             tail = block[-(len(MARKER)-1):]
     _require(generations, "matching-frame-unavailable")
+    if metrics is not None:
+        metrics.update(matchingBands=len(matching_bands), matchingGenerations=len(generations))
     return generations
 
 
@@ -145,13 +172,19 @@ class SurvivalWire:
         self._target = dict(target)
         self._session, self._player = session_id, player_id
         self._start_address = zone.canonical_address(start_address) if start_address is not None else None
-        _require(self._start_address is None or self._start_address + 64*MIB < locator.MAX_ADDR,
+        _require(self._start_address is None or self._start_address + MAX_SCOPE < locator.MAX_ADDR,
                  "scope-out-of-range")
+        self._scope = {}
         self._stack = None
         self._active = False
         self._previous = None
         self._last_end = None
         self._count = 0
+
+    @property
+    def scope(self):
+        """Aggregate coverage only. No process addresses or session identifiers."""
+        return dict(self._scope)
 
     def _pin(self):
         target = self._target
@@ -168,7 +201,8 @@ class SurvivalWire:
             # Recheck the PID after opening, before even the locator can read.
             # The retained kernel handle cannot follow PID reuse.
             self._pin()
-            self._spans = _locations(self._reader, self._session, self._player, self._start_address)
+            self._spans = _locations(self._reader, self._session, self._player, self._start_address,
+                                     metrics=self._scope)
             self._stack = stack.pop_all()
         self._active = True
         return self
@@ -192,8 +226,10 @@ class SurvivalWire:
         if previous is not None:
             _require(0 <= started - self._last_host <= MAX_SECONDS, "host-gap")
         deadline = started + MAX_SECONDS
+        metrics = {}
         for attempt in range(1, 33):
-            candidates = _scan(self._reader, self._spans, self._session, self._player, deadline)
+            candidates = _scan(self._reader, self._spans, self._session, self._player, deadline,
+                               metrics=metrics)
             seq = max(candidates)
             wire, decoded, addr = candidates[seq]
             frame = decoded["frame"]
@@ -238,7 +274,7 @@ class SurvivalWire:
                     acquisition=dict(hostReadStartedUtc=begin, hostReadCompletedUtc=completed,
                                      utcTimingScope="host-read-window-not-lua-production-time",
                                      elapsedMilliseconds=(finished-started)*1000,
-                                     selectedSequence=seq, scans=attempt),
+                                     selectedSequence=seq, scans=attempt, scope=self.scope, **metrics),
                     qualification="Relative source timing only. No absolute freshness or combat safety proof.",
                     STOP=True, inputSent=False, focusChanged=False, executionEligible=False)
 
@@ -251,6 +287,7 @@ def main(argv=None):
     parser.add_argument("--start-address", help="Explicit 64 MiB window. Otherwise use bounded discovery.")
     parser.add_argument("--samples", type=int, default=3)
     args = parser.parse_args(argv)
+    consumer = None
     try:
         _require(2 <= args.samples <= 32, "sample-count")
         with args.target.open("rb") as stream:
@@ -259,7 +296,8 @@ def main(argv=None):
         config = json.loads(data, object_pairs_hook=live._strict_object)
         target = config.get("target", config)
         samples = []
-        with SurvivalWire(target, args.session_id, args.player_id, args.start_address) as consumer:
+        consumer = SurvivalWire(target, args.session_id, args.player_id, args.start_address)
+        with consumer:
             for _ in range(args.samples):
                 report = consumer.snapshot()
                 samples.append({key: report[key] for key in
@@ -269,6 +307,7 @@ def main(argv=None):
     except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("survival-wire-") else "invalid-capture"
         print(json.dumps(dict(status="blocked", reason=reason, STOP=True,
+                              scope=consumer.scope if consumer is not None else None,
                               inputSent=False, executionEligible=False)))
         return 2
     return 0

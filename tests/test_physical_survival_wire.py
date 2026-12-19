@@ -52,6 +52,27 @@ class Region:
         self.closed = True
 
 
+class Bands(Region):
+    """Sparse map. All slots are readable, but only the middle starts populated."""
+
+    def __init__(self):
+        super().__init__()
+        self.slots = {START+i*scanner.BAND: bytearray(len(self.data)) for i in range(-1, 3)}
+        self.slots[START] = self.data
+
+    def readable_private_regions(self):
+        return [(key, key+len(data)) for key, data in self.slots.items()]
+
+    def read(self, address, length):
+        base = address//scanner.BAND*scanner.BAND
+        self.data = self.slots[base]
+        return super().read(address-base+START, length)
+
+    def publish(self, band, raw):
+        self.data = self.slots[START+band*scanner.BAND]
+        self.place(raw)
+
+
 class WireTests(unittest.TestCase):
     def setUp(self):
         self.region = Region()
@@ -107,6 +128,77 @@ class WireTests(unittest.TestCase):
         with self.consumer() as reader:
             reader.snapshot()
             self.assertEqual(reader.snapshot()["acquisition"]["scans"], 2)
+
+    def test_late_publication_on_either_neighbor_preserves_sequence_without_expanding_again(self):
+        region = self.open.return_value = Bands()
+        with self.consumer() as reader:
+            baseline = reader.snapshot()
+            self.assertEqual(baseline["sequence"], 10)
+            metrics = baseline["acquisition"]["scope"]
+            self.assertEqual(metrics, dict(mode="discovered", discoveredBands=1,
+                                           bandBytes=scanner.BAND, discoveryExhausted=False,
+                                           readableBands=3, adjacentBands=2, spanCount=3,
+                                           bytesPerScan=6*CHUNK))
+            self.assertEqual(baseline["acquisition"]["matchingBands"], 1)
+            metrics.clear()
+            for n, band in enumerate((-1, 1, 0), 1):
+                region.publish(band, sample(10+n, 40+.2*n))
+                self.advance(.2)
+                row = reader.snapshot()
+                self.assertEqual(row["sequence"], 10+n)
+                self.assertEqual(row["acquisition"]["scope"]["spanCount"], 3)
+                self.assertEqual(row["acquisition"]["matchingBands"], min(1+n, 3))
+            region.publish(2, sample(14, 40.8))
+            with self.assertRaisesRegex(ValueError, "not-advanced"):
+                reader.snapshot()
+
+    def test_late_neighbor_cannot_hide_conflict_gap_or_mixed_epoch(self):
+        for raw, error in ((sample(10, 40.01), "conflicting-generation"),
+                           (sample(12, 40.4), "sequence-gap"),
+                           (sample(11, 40.2, epoch=8), "mixed-epoch")):
+            region = self.open.return_value = Bands()
+            with self.subTest(error=error), self.consumer() as reader:
+                reader.snapshot()
+                region.publish(-1, raw)
+                self.advance(.2)
+                with self.assertRaisesRegex(ValueError, error):
+                    reader.snapshot()
+
+    def test_identical_generation_copies_count_all_matching_bands(self):
+        region = self.open.return_value = Bands()
+        with self.consumer() as reader:
+            region.publish(-1, sample())
+            metrics = reader.snapshot()["acquisition"]
+            self.assertEqual(metrics["matchingBands"], 2)
+            self.assertEqual(metrics["matchingGenerations"], 1)
+
+    def test_overlap_is_counted_once_and_coverage_cannot_exceed_64_mib(self):
+        for second, expected in ((1, 4), (2, 5)):
+            region = self.open.return_value = Bands()
+            region.publish(second, sample(11, 40.2))
+            sparse = region.readable_private_regions()
+            continuous = [(START-scanner.BAND, START), (START, START+4*scanner.BAND)]
+            with self.subTest(second=second), patch.object(
+                    region, "readable_private_regions", side_effect=[sparse, continuous]):
+                reader = self.consumer()
+                if second == 1:
+                    with reader:
+                        self.assertEqual(reader._spans, [(START-scanner.BAND, START+3*scanner.BAND)])
+                else:
+                    with self.assertRaisesRegex(ValueError, "scope-budget-exceeded"), reader:
+                        self.fail("over-budget scope accepted")
+                self.assertTrue(region.closed)
+                self.assertEqual(reader.scope["spanCount"], 1)
+                self.assertEqual(reader.scope["bytesPerScan"], expected*scanner.BAND)
+                self.assertEqual(reader.scope["discoveredBands"], 2)
+
+    def test_discovery_still_rejects_more_than_four_independent_seeds(self):
+        region = self.open.return_value = Bands()
+        region.slots[START+3*scanner.BAND] = bytearray(len(region.data))
+        for band in range(-1, 4):
+            region.publish(band, sample())
+        with self.assertRaisesRegex(ValueError, "missing-or-ambiguous-scope"), self.consumer():
+            self.fail("too many discovered bands")
 
     def test_duplicate_forever_vetoes_and_cannot_reactivate(self):
         with self.consumer() as reader:
@@ -187,6 +279,8 @@ class WireTests(unittest.TestCase):
             with scanner.SurvivalWire(TARGET, NONCE, PLAYER, f"0x{START:X}") as reader:
                 self.assertEqual(reader.snapshot()["sequence"], 10)
                 self.assertEqual(reader._spans, [(START, START + 64*scanner.MIB)])
+                self.assertEqual(reader.scope, dict(mode="explicit", spanCount=1,
+                                                   bytesPerScan=64*scanner.MIB))
         discovery.assert_not_called()
 
     def test_wrong_nonce_never_admitted_as_a_baseline(self):
@@ -242,6 +336,17 @@ class WireTests(unittest.TestCase):
             self.assertNotIn(PLAYER, output.getvalue())
             result = json.loads(output.getvalue())
             self.assertEqual([s["sequence"] for s in result["samples"]], [10, 11])
+            self.assertEqual(result["samples"][0]["acquisition"]["scope"]["bytesPerScan"], 2*CHUNK)
+            self.assertNotIn(f"0x{START:X}", output.getvalue())
+            self.region = self.open.return_value = Region()
+            self.sleep.side_effect = self.advance
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(scanner.main(args), 2)
+            blocked = json.loads(output.getvalue())
+            self.assertEqual(blocked["reason"], "survival-wire-frame-not-advanced")
+            self.assertEqual(blocked["scope"]["spanCount"], 1)
+            self.assertNotIn(f"0x{START:X}", output.getvalue())
+            self.assertNotIn(NONCE, output.getvalue())
             with redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(scanner.main(args[:-1]+["33"]), 2)
             self.assertEqual(json.loads(output.getvalue())["status"], "blocked")
