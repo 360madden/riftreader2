@@ -205,6 +205,27 @@ class WireTests(unittest.TestCase):
                 self.assertEqual(reader.scope["flankBytes"], b//2)
                 self.assertEqual(reader.scope["adjacentBands"], 2)
 
+    def test_full_four_band_span_preserves_sparse_interior_but_not_outer_neighbors(self):
+        b = scanner.BAND
+        for occupied in ((-1, 0, 2), (-1, 0, 1, 2), (-1, 0, 3)):
+            region = self.open.return_value = Bands()
+            region.slots[START+3*b] = bytearray(len(region.data))
+            for band in occupied:
+                region.publish(band, sample())
+            with self.subTest(occupied=occupied), patch.object(
+                    region, "readable_private_regions", side_effect=[
+                        region.readable_private_regions(), [(0x10000, START+5*b)]]):
+                reader = self.consumer()
+                if occupied[-1] == 3:
+                    with self.assertRaisesRegex(ValueError, "scope-budget-exceeded"), reader:
+                        self.fail("five-band envelope accepted")
+                else:
+                    with reader:
+                        self.assertEqual(reader._spans, [(START-b, START+3*b)])
+                        self.assertEqual(reader.scope["bytesPerScan"], 64*1024*1024)
+                        self.assertEqual(reader.scope["flankBytes"], 0)
+                        self.assertEqual(reader.scope["adjacentBands"], 4-len(occupied))
+
     def test_discovery_still_rejects_more_than_four_independent_seeds(self):
         region = self.open.return_value = Bands()
         region.slots[START+3*scanner.BAND] = bytearray(len(region.data))

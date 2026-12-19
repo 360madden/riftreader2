@@ -97,11 +97,13 @@ def _locations(reader, nonce, player, start_address, *, metrics=None):
                 else:
                     spans.append((begin, end))
     total = sum(end-begin for begin, end in spans)
-    if total > MAX_SCOPE and count == 3 and max(seeds)-min(seeds) == 2:
-        # Long-lived bindings can fill three consecutive allocation bands.
-        # Keep every seed byte and split the remaining budget equally across
-        # the adjoining edges. Never cut between seeds or follow a moving frame.
-        flank = (MAX_SCOPE-count*BAND)//2
+    width = (max(seeds)-min(seeds)+1)*BAND
+    if total > MAX_SCOPE and count >= 3 and width <= MAX_SCOPE:
+        # Long-lived bindings can span four bands even with no retained
+        # generation in one interior band. Keep the entire envelope, including
+        # the interior, and divide any spare budget between adjoining edges.
+        # Never discard a seed or follow a moving frame after admission.
+        flank = (MAX_SCOPE-width)//2
         lo, hi = min(seeds)*BAND-flank, (max(seeds)+1)*BAND+flank
         spans = [(max(begin, lo), min(end, hi)) for begin, end in spans
                  if begin < hi and end > lo]
