@@ -128,6 +128,48 @@ class PendingSurvivalTests(unittest.TestCase):
             select.assert_not_called()
             self.check_interruption()
 
+    def _attack_during_geometry(self, function, done):
+        with self.w.stream:
+            self.baseline()
+            task = self.gate.pool.submit.return_value
+
+            def arrived():
+                if task.done.call_count > 1:
+                    return True
+                self.queue(True)
+                return done
+
+            task.done.side_effect = arrived
+            task.result.side_effect = ValueError("rejected terrain")
+            with self.assertRaisesRegex(stage.wp.Stopped, "Encounter"):
+                self.gate.observe_during(function, self.w.root)
+            self.gate.pool.submit.assert_called_once_with(function, self.w.root)
+            task.done.assert_called_once()
+            task.result.assert_not_called()
+            self.assertTrue(self.w.policy.directed_attack)
+            self.assertTrue(self.w.stop.movement_file.is_file())
+            self.assertEqual(self.gate.pulses, 0)
+            with self.assertRaises(stage.wp.Stopped):
+                self.gate.check()
+            self.w.monitor.assert_called_once_with(6.)
+
+    def test_attack_interrupts_static_selection_while_the_worker_is_busy(self):
+        self._attack_during_geometry(stage.checkpoint.select, False)
+
+    def test_attack_at_geometry_completion_precedes_a_failed_map_result(self):
+        self._attack_during_geometry(stage.checkpoint.checkpoints, True)
+
+    def test_geometry_failure_without_attack_never_triggers_defense(self):
+        with self.w.stream:
+            self.baseline()
+            task = self.gate.pool.submit.return_value
+            task.done.side_effect = [False, True]
+            task.result.side_effect = ValueError("rejected terrain")
+            with self.assertRaisesRegex(ValueError, "rejected terrain"):
+                self.gate.observe_during(stage.checkpoint.select, self.w.root)
+            self.w.monitor.assert_not_called()
+            self.assertEqual(self.gate.pulses, 0)
+
     def test_benign_pending_rows_still_cancel_the_pulse(self):
         with self.w.stream:
             self.baseline()

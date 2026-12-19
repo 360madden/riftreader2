@@ -114,6 +114,14 @@ class MotionGate:
     def observe_during(self, function, *args, **kwargs):
         self.check()
         task = self.pool.submit(function, *args, **kwargs)
+        if function is checkpoint.checkpoints or function is checkpoint.select:
+            # These two workers read only static map files. A hostile hit
+            # need not wait for the mesh or be lost to an invalid guide.
+            while not task.done():
+                self.check()
+                self.window.stop.wait(.025)
+            self.check()
+            return task.result()
         while not task.done():
             # The sampler has already revoked motion on a hazard. Drain in
             # order, but do not borrow a second native read lease for a
