@@ -5,14 +5,16 @@ physical owner. Prioritize survival between pulses as well as during a hold.
 Require a current in-world player, paired advancing addon and native evidence,
 foreground and clean release. Keep movement stopped through any hazard. Only
 the operator-confirmed defensive 4 is in scope on fresh hostile NPC damage.
-After manual intervention wait for handoff and reacquire the pose. Use the
+After manual intervention wait for handoff and reacquire the pose. A stop
+inside a lane needs a fresh match to its unique interior. Keep defense
+available through the final post-idle report. Use the
 addon's eight retained reports because the old scan missed updates as the
 session aged. Extend the 42.37-unit trip with automatic turn or walk selection
 on the 32-stage West approach. Stop before the ramp and retain the historical
 fence after goal 116. The 80-stage course works under moderate modeled drift.
 The measured player radius and West positions leave the bridge shell conflict
-open. Check physical support against synchronized pose and contact evidence
-on grade before a crossing. See [current results](../status.md).
+open. Compare joint position and stored ground reads at the planned Seam 4
+stop and on the ramp before a crossing. See [current results](../status.md).
 
 **November 27 navigation priority:** Resume functional local navigation ahead of
 additional player-stat discovery. The coordinate-driven local planner now
