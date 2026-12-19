@@ -136,3 +136,39 @@ or unverified coverage must never provide movement clearance. Consumers must
 check source freshness independently. A clear, reload or clock reset breaks
 continuity and requires a fresh nonce. Repeating the current bind preserves
 the latch. The wire grants no input authority.
+
+### Observed outgoing damage
+
+The same nonce-bound `combatLatch` also exposes `outgoingSequence` and
+`outgoingUnavailableSequence`. Both start at zero. `outgoingSequence`
+advances only on finite positive Damage notifications from the bound player
+to a different unit whose current API detail matches the recipient ID and
+reports `relation="hostile"`. Selection and key state play no role. Any
+unusable player damage amount, unresolved hostile recipient, or unverified
+ability mapping advances `outgoingUnavailableSequence`. Unknown hostility
+leaves the previous record in place. A known hostile hit with unresolved
+ability still advances the damage counter and omits both ability fields.
+
+`lastOutgoing` retains the latest qualifying hit across frame rollover.
+`sequence`, `clock`, `caster`, `target`, `relation`, and `damage` refer to
+that one notification. `abilityId` and `abilityName` appear together only
+after matching the event to `Inspect.Ability.New.Detail`. An explicit
+`abilityNew` must match the returned `idNew` or its `id` fallback. Without
+`abilityNew`, the API may map a legacy `ability` to that ID. The ID begins
+with uppercase A followed by 1–16 hexadecimal digits. Any supplied event name
+must agree with the API name. A key-4 dispatch, name alone, unrelated hit,
+miss, or zero damage cannot establish a Sweeping Strike hit.
+
+`firstSequence` and `firstClock` start a group of consecutive positive
+observations with the same resolved ID and name. The window ends 0.25
+source seconds after its first hit, inclusive. `targets` maps each unique
+recipient ID to true. `distinctTargets` equals the number of entries.
+After eight distinct recipients, a new ID sets `targetOverflow=true` and
+the count becomes a lower bound. The latest `target` may then be absent
+from the set. The group describes observed recipients only. It cannot prove
+one cast, key delivery, input causality, or a complete target count.
+
+Consumers must compare advancing source frames in the same generation,
+require a new group beginning after their baseline, and reject incomplete
+or ambiguous evidence, including increases in the unavailable or uncertainty
+counters. These observations confer no movement or combat authority.

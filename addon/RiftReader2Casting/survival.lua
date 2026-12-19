@@ -39,21 +39,25 @@ local function project(raw, nums, strings, bools)
 end
 -- Passive, player-only history. Never depend on selection, an ability, a trial,
 -- or the short-lived, selected-attacker lastIncoming receipt.
-local latch, latchClock, hooksAttached
+local latch, latchClock, hooksAttached, continueHits
 local function unitId(value)
-    if type(value)=="string" and #value==17 and value:match("^u%x+$") then return value end
+    if type(value)=="string" and #value==17 and value~="u0000000000000000"
+            and value:match("^u%x+$") then return value end
 end
 local function bindSession(value)
     nonce, epoch = value, epoch+1
     local p = unitId(invoke(api.Unit.Lookup,"player"))
     local at = invoke(api.Time.Frame)
     latchClock = finite(at) and at >= 0 and at or nil
+    continueHits = false
     latch = {schemaVersion=1, playerId=p, boundAt=latchClock,
+        outgoingSequence=0, outgoingUnavailableSequence=0,
         attackSequence=0, deathSequence=0, engagementSequence=0, deadSequence=0,
         uncertainSequence=(p and latchClock) and 0 or 1,
         eventHooksAttached=hooksAttached==true, coverageConfirmed=false}
 end
 local function uncertain()
+    continueHits = false
     latch.uncertainSequence = latch.uncertainSequence+1
 end
 local function sameGeneration(p, clock)
@@ -65,6 +69,62 @@ local function sameGeneration(p, clock)
     latchClock = clock
     return true
 end
+-- A bounded burst is a set of observed recipients, never proof of an input
+-- or a single cast. Keep the first timestamp fixed so gaps cannot chain.
+local function outgoingAbility(event)
+    local source = api.Ability and api.Ability.New
+    local key = event.abilityNew
+    if key~=nil then
+        if not text(key,17) or not key:match("^A%x+$") then return end
+    else
+        key = text(event.ability,128)
+    end
+    if not key or not source then return end
+    local detail = invoke(source.Detail,key)
+    if type(detail)~="table" then return end
+    local id = text(detail.idNew or detail.id,17)
+    local name = text(detail.name,128)
+    if not id or not id:match("^A%x+$") or not name
+            or (event.abilityNew~=nil and event.abilityNew~=id)
+            or (event.abilityName~=nil and event.abilityName~=name) then return end
+    return id,name
+end
+local function outgoingUnavailable()
+    continueHits = false
+    latch.outgoingUnavailableSequence = latch.outgoingUnavailableSequence+1
+end
+local function outgoingDamage(event,p,target,now)
+    if not finite(event.damage) then outgoingUnavailable(); return end
+    if event.damage<=0 then continueHits=false; return end
+    local unit = invoke(api.Unit.Detail,target)
+    if type(unit)~="table" or not unitId(unit.id) or unit.id:lower()~=target:lower()
+            or unit.relation~="hostile" then
+        outgoingUnavailable()
+        return
+    end
+    local id,name = outgoingAbility(event)
+    if invoke(api.Unit.Lookup,"player")~=p then uncertain(); outgoingUnavailable(); return end
+    if not id then outgoingUnavailable() end
+    target = "u"..target:sub(2):upper()
+    local hit = latch.lastOutgoing
+    latch.outgoingSequence = latch.outgoingSequence+1
+    if not continueHits or hit.abilityId~=id or hit.abilityName~=name or now-hit.firstClock>.25 then
+        hit = {caster=p,relation="hostile",abilityId=id,abilityName=name,
+               firstSequence=latch.outgoingSequence,firstClock=now,
+               targets={},distinctTargets=0,targetOverflow=false}
+    end
+    if not hit.targets[target] then
+        if hit.distinctTargets<8 then
+            hit.targets[target]=true
+            hit.distinctTargets=hit.distinctTargets+1
+        else
+            hit.targetOverflow=true
+        end
+    end
+    hit.sequence,hit.clock,hit.target,hit.damage = latch.outgoingSequence,now,target,event.damage
+    latch.lastOutgoing = hit
+    continueHits = id~=nil
+end
 local function playerEvent(kind, event)
     if not latch then return end
     local p = unitId(invoke(api.Unit.Lookup,"player"))
@@ -72,7 +132,14 @@ local function playerEvent(kind, event)
     if not sameGeneration(p,now) then return end
     local target = type(event)=="table" and unitId(event.target)
     if not target then uncertain(); return end
-    if target:lower()~=p:lower() then return end
+    if target:lower()~=p:lower() then
+        local caster = unitId(event.caster)
+        if caster and caster:lower()==p:lower() then
+            if kind=="damage" then outgoingDamage(event,p,target,now)
+            elseif kind~="death" then continueHits=false end
+        end
+        return
+    end
     if kind=="death" then
         latch.deathSequence = latch.deathSequence+1
         latch.lastDeathClock = now

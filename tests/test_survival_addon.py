@@ -230,6 +230,183 @@ class SurvivalAddonTests(unittest.TestCase):
         self.assertFalse(latch["eventHooksAttached"])
         self.assertFalse(latch["coverageConfirmed"])
 
+    def outgoing_fixture(self, count=2):
+        self.load_bundle(version="0.5.1")
+        self.st.targetId = None
+        self.st.abilities.A01.name = "Sweeping Strike"
+        self.st.abilities.A02 = self.lua.table(id="A02", idNew="A02", name="Unrelated Strike")
+        enemies = [f"u8{i:015X}" for i in range(1, count + 1)]
+        for uid in enemies:
+            self.st.units[uid] = self.lua.table(id=uid, relation="hostile", health=99)
+        self.command("bind " + NONCE)
+        self.observe(22)
+        return enemies
+
+    def hit(self, target, damage=15, ability="A01", **extra):
+        self.hazard("damage", caster=self.st.playerId, target=target, damage=damage,
+                    abilityNew=ability, **extra)
+
+    def test_outgoing_single_target_and_wire_decoder(self):
+        from scripts.survival_live import decode_frame
+
+        a, _ = self.outgoing_fixture()
+        self.hit(a)
+        self.hit(a, 4)
+        frame = self.observe(23)
+        latch = frame["combatLatch"]
+        self.assertEqual((latch["attackSequence"], latch["outgoingSequence"],
+                          latch["outgoingUnavailableSequence"]), (0, 2, 0))
+        self.assertEqual(latch["lastOutgoing"], dict(
+            sequence=2, clock=22, firstSequence=1, firstClock=22, caster=self.st.playerId,
+            target=a, relation="hostile", damage=4, abilityId="A01", abilityName="Sweeping Strike",
+            targets={a: True}, distinctTargets=1, targetOverflow=False))
+        self.assertNotIn("targetId", frame)
+        self.assertNotIn("lastIncoming", frame)
+        wire = self.g.RiftReader2SurvivalWire.encode()
+        self.assertEqual(decode_frame(wire, NONCE, self.st.playerId)["frame"]["combatLatch"], latch)
+        self.assertEqual(self.observe(35)["combatLatch"]["lastOutgoing"], latch["lastOutgoing"])
+
+    def test_outgoing_distinct_targets_and_no_sliding_group(self):
+        a, b = self.outgoing_fixture()
+        self.hit(a)
+        self.st.clock = 22.125
+        self.hit(a, 3)
+        self.hazard("death", caster=self.st.playerId, target=a)
+        self.st.clock = 22.25
+        self.hit(b, 9)
+        hit = self.observe(22.25)["combatLatch"]["lastOutgoing"]
+        self.assertEqual((hit["distinctTargets"], hit["targets"], hit["target"]),
+                         (2, {a: True, b: True}, b))
+        self.assertEqual((hit["firstClock"], hit["clock"], hit["firstSequence"], hit["sequence"]),
+                         (22, 22.25, 1, 3))
+        self.st.clock = 22.251
+        self.hit(a)
+        hit = self.observe(23)["combatLatch"]["lastOutgoing"]
+        self.assertEqual((hit["firstSequence"], hit["distinctTargets"], hit["targets"]), (4, 1, {a: True}))
+
+    def test_outgoing_unrelated_damage_starts_its_own_group(self):
+        a, b = self.outgoing_fixture()
+        self.hit(a)
+        self.hit(b, ability="A02")
+        hit = self.observe(23)["combatLatch"]["lastOutgoing"]
+        self.assertEqual((hit["abilityId"], hit["abilityName"], hit["targets"]),
+                         ("A02", "Unrelated Strike", {b: True}))
+        self.hit(a)
+        self.hit(b, ability="A02")
+        self.hit(b)
+        hit = self.observe(24)["combatLatch"]["lastOutgoing"]
+        self.assertEqual((hit["firstSequence"], hit["sequence"], hit["targets"]), (5, 5, {b: True}))
+
+    def test_outgoing_unverified_ability_never_imputes_the_expected_hit(self):
+        a, b = self.outgoing_fixture()
+        self.st.abilities.legacy = self.st.abilities.A01
+        self.hit(a, ability=None, abilityName="Sweeping Strike")
+        self.hit(b, ability="A02", abilityName="Sweeping Strike")
+        self.hit(b, ability="bogus", abilityName="Sweeping Strike")
+        self.hit(b, ability="A03")
+        self.st.abilities.A04 = self.st.abilities.A01
+        self.hit(b, ability="A04")
+        latch = self.observe(23)["combatLatch"]
+        self.assertEqual((latch["outgoingSequence"], latch["outgoingUnavailableSequence"]), (5, 5))
+        self.assertNotIn("abilityId", latch["lastOutgoing"])
+        self.assertNotIn("abilityName", latch["lastOutgoing"])
+        self.assertEqual(latch["lastOutgoing"]["targets"], {b: True})
+        self.hazard("damage", caster=self.st.playerId, target=a, damage=7, ability="legacy")
+        hit = self.observe(24)["combatLatch"]["lastOutgoing"]
+        self.assertEqual((hit["abilityId"], hit["abilityName"], hit["targets"]),
+                         ("A01", "Sweeping Strike", {a: True}))
+
+    def test_outgoing_misses_nonplayer_and_unknown_recipients(self):
+        a, b = self.outgoing_fixture()
+        p = self.st.playerId
+        self.hazard("damage", caster=b, target=a, damage=15, abilityNew="A01")
+        self.hazard("damage", target=a, damage=9, abilityNew="A01")
+        self.hazard("immune", caster=p, target=b, damage=15, abilityNew="A01")
+        self.hit(a, 0)
+        self.hit(a, -1)
+        self.hit(p)
+        self.hit(a, float("nan"))
+        self.st.units[a].relation = "friendly"
+        self.hit(a)
+        self.st.units[b].id = a
+        self.hit(b)
+        self.st.detailError = True
+        self.hit(b)
+        self.st.detailError = False
+        latch = self.observe(23)["combatLatch"]
+        self.assertEqual(latch["attackSequence"], 1)  # Self-directed damage remains a hazard.
+        self.assertEqual((latch["outgoingSequence"], latch["outgoingUnavailableSequence"]), (0, 4))
+        self.assertNotIn("lastOutgoing", latch)
+
+    def test_outgoing_unknown_recipient_breaks_group_and_new_epoch_clears(self):
+        a, b = self.outgoing_fixture()
+        self.hit(a)
+        self.hit("u80000000000000FF")
+        self.hit(b)
+        latch = self.observe(23)["combatLatch"]
+        self.assertEqual((latch["outgoingUnavailableSequence"], latch["outgoingSequence"]), (1, 2))
+        self.assertEqual(latch["lastOutgoing"]["targets"], {b: True})
+        self.command("bind " + "b" * 32)
+        latch = self.observe(24)["combatLatch"]
+        self.assertEqual((latch["outgoingUnavailableSequence"], latch["outgoingSequence"]), (0, 0))
+        self.assertNotIn("lastOutgoing", latch)
+
+    def test_outgoing_invalid_recipient_and_player_change_fail_closed(self):
+        _, b = self.outgoing_fixture()
+        self.hit("u0000000000000000")
+        self.g.FIXTURE = self.st
+        self.lua.execute("""
+            local detail=Inspect.Unit.Detail
+            Inspect.Unit.Detail=function(id)
+                Inspect.Unit.Detail=detail
+                FIXTURE.playerId=id
+                return detail(id)
+            end
+        """)
+        p = self.st.playerId
+        self.hit(b)
+        self.st.playerId = p
+        latch = self.observe(23)["combatLatch"]
+        self.assertEqual(latch["outgoingSequence"], 0)
+        self.assertNotIn("lastOutgoing", latch)
+        self.assertGreaterEqual(latch["uncertainSequence"], 2)
+
+    def test_outgoing_recipient_budget_is_explicit_and_limited_to_group(self):
+        enemies = self.outgoing_fixture(12)
+        for enemy in enemies:
+            self.hit(enemy)
+        hit = self.observe(23)["combatLatch"]["lastOutgoing"]
+        self.assertEqual((hit["distinctTargets"], hit["targets"]), (8, dict.fromkeys(enemies[:8], True)))
+        self.assertEqual((hit["target"], hit["sequence"], hit["targetOverflow"]), (enemies[-1], 12, True))
+        self.hit(enemies[-1])
+        hit = self.observe(24)["combatLatch"]["lastOutgoing"]
+        self.assertEqual(hit["distinctTargets"], 1)
+        self.assertFalse(hit["targetOverflow"])
+
+    def test_outgoing_pressure_keeps_incoming_and_target_overflow_within_wire_cap(self):
+        enemies = self.outgoing_fixture(12)
+        p, t = self.st.playerId, enemies[0]
+        self.st.targetId = t
+        self.hazard("damage", caster=t, target=p, damage=3)
+        for enemy in enemies:
+            self.hit(enemy)
+        # Force the existing catalog and positive-event budget to shed detail.
+        long_name = '"' * 128
+        damage = self.g.TEST_HANDLERS["RR2 casting damage"]
+        for i in range(8):
+            key = "A" + str(i).zfill(127)
+            self.st.abilityList[key] = True
+            self.st.abilities[key] = self.lua.table(id=key, idNew=key, name=long_name)
+            damage(None, self.lua.table(caster=p, target=t, damage=1, abilityNew=key, ability=long_name))
+        damage(None, self.lua.table(caster=t, target=p, damage=3, abilityNew=key, ability=long_name))
+        frame = self.observe(23)
+        self.assertEqual(frame["status"], "observed")
+        self.assertLess(len(frame["positiveEvents"]), 8)
+        self.assertEqual(frame["lastIncoming"]["damage"], 3)
+        latch = frame["combatLatch"]
+        self.assertEqual((latch["attackSequence"], latch["outgoingSequence"]), (1, 12))
+        self.assertTrue(latch["lastOutgoing"]["targetOverflow"])
+
     def test_no_implicit_bind_or_cast_and_shared_secure_mapping(self):
         self.assertIsNone(self.observe(22))
         self.assertFalse(self.command("select A01")[0])
