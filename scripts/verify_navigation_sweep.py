@@ -164,11 +164,13 @@ def sweep(points, triangles, *, horizontal_error=0, height_error=0, tracking_err
                 executionEligible=False, inputSent=False, STOP=True)
 
 
-def read_mesh(path, expected_hash):
+def read_mesh(path, expected_hash, *, max_bytes=8*1024*1024):
     """Read only explicit, already-triangulated source OBJ exports."""
+    if type(max_bytes) is not int or not 0 < max_bytes <= 8*1024*1024:
+        raise ValueError("invalid mesh size limit")
     with Path(path).open("rb") as stream:
-        data = stream.read(8*1024*1024 + 1)
-    if len(data) > 8*1024*1024:
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
         raise ValueError("oversized mesh")
     digest = hashlib.sha256(data).hexdigest().upper()
     if digest != expected_hash.upper():

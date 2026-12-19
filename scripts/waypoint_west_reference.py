@@ -63,7 +63,7 @@ def _mesh(archive, tile, body, placement):
     spec = body["mesh"]
     name = f"{tile}/p{placement['ordinal']:04d}-body{body['bodyIndex']:02d}.obj"
     _require(spec["path"] == name and not (archive/name).is_symlink(), "mesh-path")
-    faces, _ = corridor.read_mesh(archive/name, spec["sha256"])
+    faces, _ = corridor.read_mesh(archive/name, spec["sha256"], max_bytes=256*1024)
     xyz = list(zip(*(v for face in faces for v in face)))
     bounds = [[fn(axis) for axis in xyz] for fn in (min, max)]
     _require(len(faces) == spec["triangles"] > 0 and bounds == body["boundsXYZ"], "mesh-extents")

@@ -122,13 +122,23 @@ def _grid(faces, low, high):
     return gradient + GUARD
 
 
-def review(floor, references, origin, bearing, distance, *, lateral=.60, padding=1.10):
+def review(floor, references, origin, bearing, distance, *, lateral=.60, padding=1.10,
+           west_root: Path | None = None):
     """Return a stopped model for a rectangular envelope around one straight leg."""
     _number(distance, .05, 30)
     _number(padding, 0, 10)
     along = [-padding, distance+padding]
     corners = _corners(origin, bearing, along, lateral)
-    host, mesh_pin, evidence, obstacles = _obstacles(references, corners)
+    if west_root is None:
+        host, mesh_pin, evidence, obstacles = _obstacles(references, corners)
+    else:
+        # Verify the archive from its directory for every new review. Never
+        # accept a caller-supplied witness or precomputed gap.
+        from scripts.waypoint_west_reference import WestReference
+        if not isinstance(west_root, Path):
+            raise ValueError("expected West archive root path")
+        west = WestReference(west_root)
+        host, mesh_pin, evidence, obstacles = west.obstacles(references, corners)
     mesh, digest = read_mesh(floor, mesh_pin)
     xs, zs = zip(*corners)
     pad = .56 + GUARD
@@ -160,7 +170,7 @@ def review(floor, references, origin, bearing, distance, *, lateral=.60, padding
     passed = (minimum > MARGIN and gap > 0 and variation <= REFERENCE
               and all(c["diskWithinReference"] is True for c in endpoints)
               and sweep["positiveSeparationProved"])
-    return dict(schema="rr2.local-corridor/1", host=host, meshSha256=digest, references=evidence,
+    result = dict(schema="rr2.local-corridor/1", host=host, meshSha256=digest, references=evidence,
                 origin=origin, goalXYZ=goal, bearing=bearing, distanceXZ=distance,
                 rangeAlong=along, lateral=lateral, envelopeXZ=corners,
                 radial=RADIAL, yError=REFERENCE, marginRequired=MARGIN,
@@ -173,6 +183,11 @@ def review(floor, references, origin, bearing, distance, *, lateral=.60, padding
                 worldCollisionVerified=False,
                 scope="Static bounds transferred from pinned censuses. Unknown anchors have no extent guarantee. "
                       "Terrain model assumes ground following. No runtime collision, tracking or traversal proof.")
+    if west_root is not None:
+        result["directWestSha256"] = west.sha256
+        result["scope"] += (" Direct West mesh and anchor bounds. Other classes use transferred bounds."
+                            " No adjacent tile completeness or live clearance.")
+    return result
 
 
 def main(argv=None):
@@ -185,6 +200,7 @@ def main(argv=None):
     parser.add_argument("--distance", type=float, required=True)
     parser.add_argument("--lateral", type=float, default=.60, help="half width")
     parser.add_argument("--padding", type=float, default=1.10, help="extra distance at each end")
+    parser.add_argument("--west-root", type=Path, help="recheck pinned West meshes and anchors in this archive")
     try:
         result = review(**vars(parser.parse_args(argv)))
         print(json.dumps(result, allow_nan=False, indent=2))

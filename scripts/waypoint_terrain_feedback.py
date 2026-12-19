@@ -6,6 +6,7 @@ controller ownership. In particular a stopped route stays stopped.
 """
 from dataclasses import asdict
 import math
+from pathlib import Path
 
 from scripts.movement_controller import (
     Calibration, DEFAULT_MAX_CROSS_TRACK, MovementAction, Position, cross_track, planar_distance,
@@ -35,9 +36,9 @@ class TerrainFeedback:
     including chords. Following the floor between samples is a hypothesis.
     """
     def __init__(self, floor, references, origin, bearing, distance, *,
-                 lateral=.60, padding=1.10):
+                 lateral=.60, padding=1.10, west_root: Path | None = None):
         self.model = review(floor, references, _point(origin), bearing, distance,
-                            lateral=lateral, padding=padding)
+                            lateral=lateral, padding=padding, west_root=west_root)
         if not self.model["modelPassed"] or lateral <= RADIAL:
             raise ValueError("insufficient terrain or clearance in the padded envelope")
         mesh, _ = read_mesh(floor, self.model["meshSha256"])

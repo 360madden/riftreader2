@@ -16,6 +16,7 @@ from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import MovementAction, Position, planar_distance
 from scripts.replay_physical_defense import check, ticks
 from scripts.waypoint_terrain_feedback import TerrainFeedback
+from scripts.waypoint_west_reference import DIRECT, PROJECTION
 
 REFS = [
     ("local-square.json", "D4A6BB1F04B22ED54202C1501C03DDC736B297F4D90348F0CA9C2B84FC26F54F"),
@@ -107,6 +108,16 @@ def _forward(folder, i, action, before, after, goal, anchor, basis, guard, floor
                       measuredSha256=digest, terrainSha256=pin)
 
 
+def _direct_west(model):
+    bounds = model["obstacleXZ"]
+    direct = {k for k, row in bounds.items() if row["referenceSha256"] == PROJECTION}
+    if not direct and "directWestSha256" not in model:
+        return False
+    check(model.get("directWestSha256") == PROJECTION and direct == set(DIRECT),
+          "invalid direct West signature")
+    return True
+
+
 def _stage(folder, basis, floor, lane):
     doc, receipt_sha = load(folder/"receipts.json")
     check(doc["stopped"] is False and doc["defenseEnabled"] is True, "incomplete stage")
@@ -132,7 +143,7 @@ def _stage(folder, basis, floor, lane):
           "runtime identity")
     model = start["terrain"]
     check(0 < model["distanceXZ"] <= 4, "invalid lane length")
-    guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"])
+    guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"], _direct_west(model))
     _same(_normalized(model), _normalized(guard.model), "terrain model")
     poses, windows, poses_sha = _poses(folder, identity, key, guard, ticks(info["sampledAtUtc"]))
     turn = start["goal"] is None
@@ -220,6 +231,8 @@ def _stage(folder, basis, floor, lane):
                    minimumObstacleXZ=model["minimumObstacleXZ"], floorLower=model["modeledFloorLowerBound"],
                    receiptsSha256=receipt_sha, observationsSha256=review["observationsSha256"],
                    posesSha256=poses_sha, startSha256=start_sha, resultSha256=result_sha, settledSha256=settle_sha)
+    if "directWestSha256" in model:
+        metrics["directWestSha256"] = PROJECTION
     owner = (target, identity, binding, review["sourceIdentitySha256"], review["epoch"])
     return metrics, owner, poses, idle[0], idle[-1]
 
@@ -232,9 +245,10 @@ def replay(directory, stages):
     check(pin == BASIS and isinstance(stages, (tuple, list)) and stages, "missing stages or changed calibration")
 
     @lru_cache(maxsize=4)
-    def lane(origin, bearing, distance):
+    def lane(origin, bearing, distance, direct):
         refs = [(patch/"livecheck-archive-02"/name, sha) for name, sha in REFS]
-        return TerrainFeedback(floor, refs, Position(*origin), bearing, distance, lateral=1., padding=1.75)
+        return TerrainFeedback(floor, refs, Position(*origin), bearing, distance, lateral=1., padding=1.75,
+                               west_root=patch if direct else None)
 
     rows, previous = [], None
     for name in stages:
