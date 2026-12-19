@@ -1,6 +1,6 @@
 """Stopped controller replay from the last flat Watch checkpoint across the bridge.
 
-python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH] [--tangent-gap-y N]
+python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH] [--motion-368 PATH] [--tangent-gap-y N]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -33,6 +33,7 @@ from scripts.waypoint_watch_checkpoint import TIP
 MESH_INDEX = "83885E571460CFFB6D5708065765F65CD85693D0A80A7729E746C4631BC3D5F3"
 WEST_STOP = "DFECB7A9BDABE1F2BAB80EA34D4F1EEAAD5DFBE773887D07BF10BA1D24A69518"
 MOTION_367 = "49C20A736B022E5C44CA4683466FF03DA33F5FE79C993D9D137F713ECB5BD4E6"
+MOTION_368 = "600FAE3A79ABDE680A28652139EBFA0558DAEA993DA738874C26619ACF4BFD86"
 DECK = (384, 31472, "hkpMoppBvTreeShape")
 TURN, EXIT = (7225.45, 3052.56), (7346.45, 3050.89)
 # All centers plus the horizontal observation error and .001 for rounding.
@@ -124,21 +125,27 @@ def _mesh(key, box, meshes):
     return faces
 
 
-def _motion_boxes(path):
-    doc, _ = load(path, MOTION_367)
-    _require(doc["schema"] == "riftworld.watch-motion-367/1" and doc["host"] == "LEGION"
-             and type(doc["ordinal"]) is int and doc["ordinal"] == 367 and doc["STOP"] is True
-             and doc["placementKey"] == "world_7168_2816.cdr|367" and doc["skinAllowance"] == .26
+def _motion_spec(ordinal):
+    _require(type(ordinal) is int and ordinal in (367, 368), "unsupported Watch motion")
+    return (MOTION_367, 296) if ordinal == 367 else (MOTION_368, 332)
+
+
+def _motion_boxes(path, ordinal=367):
+    digest, count = _motion_spec(ordinal)
+    doc, _ = load(path, digest)
+    _require(doc["schema"] == f"riftworld.watch-motion-{ordinal}/1" and doc["host"] == "LEGION"
+             and type(doc["ordinal"]) is int and doc["ordinal"] == ordinal and doc["STOP"] is True
+             and doc["placementKey"] == f"world_7168_2816.cdr|{ordinal}" and doc["skinAllowance"] == .26
              and doc["physicsExtentVerified"] is False
              and all(doc[k] is False for k in ("inputSent", "worldCollisionVerified", "navigationQualified"))
-             and doc.get("executionEligible", False) is False, "invalid motion 367 identity")
+             and doc.get("executionEligible", False) is False, f"invalid motion {ordinal} identity")
     boxes = doc["boxesXYZ"]
-    _require(type(boxes) is list and len(boxes) == 296, "incomplete motion 367 intervals")
+    _require(type(boxes) is list and len(boxes) == count, f"incomplete motion {ordinal} intervals")
     for box in boxes:
         _require(type(box) is list and len(box) == 2
                  and all(type(p) is list and len(p) == 3 and
                          all(type(x) in (int, float) and -1e7 <= x <= 1e7 for x in p) for p in box)
-                 and all(lo <= hi for lo, hi in zip(*box)), "invalid motion 367 box")
+                 and all(lo <= hi for lo, hi in zip(*box)), f"invalid motion {ordinal} box")
     return boxes
 
 
@@ -203,7 +210,7 @@ def _motion_gap(line, slope, boxes, *, transverse=None):
                 if gap < best:
                     best, index, segment = gap, j, [p[::2], q[::2]]
             p = q
-    _require(math.isfinite(best), "missing motion 367 comparison")
+    _require(math.isfinite(best), "missing motion comparison")
     return dict(minimumGap=best, boxIndex=index, pieceXZ=segment, pieces=pieces,
                 comparisons=pieces*len(boxes), marginProved=best > MARGIN)
 
@@ -296,12 +303,14 @@ def _strip(sources, start, end, count):
              "unexpected grade or discontinuity")
     obstacles = _obstacles(raw["pointsXYZ"], corners, slope, sources["rows"], sources["meshes"],
                            sources["obstacles"], sources["boxes"])
-    if "motion367" in sources:
-        boxes = sources["motion367"]
+    motions = [name for name in ("motion367", "motion368") if name in sources]
+    if motions:
         cross = _transverse(floor, grade, start, end)
-        original = _motion_gap(raw["pointsXYZ"], slope, boxes)
-        refined = _motion_gap(raw["pointsXYZ"], slope, boxes, transverse=cross)
-        obstacles["motion367"] = dict(refined, transverseSlope=cross, fullSlopeBound=original)
+        for name in motions:
+            boxes = sources[name]
+            original = _motion_gap(raw["pointsXYZ"], slope, boxes)
+            refined = _motion_gap(raw["pointsXYZ"], slope, boxes, transverse=cross)
+            obstacles[name] = dict(refined, transverseSlope=cross, fullSlopeBound=original)
     # A slope correction can jump at a face change. Enclose the full range
     # over the raw continuous floor instead of interpolating the larger lift
     # backward across a flat. Also cover the displaced XZ center's floor.
@@ -331,22 +340,22 @@ def _strip(sources, start, end, count):
                       stressedCenterlineShellGap=shell["approximateLowerBound"])
 
 
-def prepare(root, *, motion_367=None):
+def prepare(root, *, motion_367=None, motion_368=None):
     root = Path(root)
-    boxes = _motion_boxes(motion_367) if motion_367 is not None else None
+    motions = {f"motion{n}": _motion_boxes(path, n)
+               for n, path in ((367, motion_367), (368, motion_368)) if path is not None}
     capsule = player.review(root)["capsule"]
     _require(capsule["radius"] == .25 and capsule["height"] == 2.200000047683716
              and capsule["lowerCenterLocalXYZ"] == [0., .25, 0.]
              and capsule["upperCenterLocalXYZ"] == [0., 1.9500000476837158, 0.],
              "changed 1182 capsule")
     sources = _sources(root)
-    if boxes is not None:
-        sources["motion367"] = boxes
+    sources.update(motions)
     first, west = _strip(sources, TIP[::2], TURN, 2)
     second, east = _strip(sources, TURN, EXIT, 46)
     _require(first[0][0] == Position(*TIP) and first[-1][1] == second[0][0],
              "bridge course did not join exactly")
-    if boxes is not None and not all(s["obstacles"]["motion367"]["marginProved"] for s in (west, east)):
+    if not all(s["obstacles"][name]["marginProved"] for s in (west, east) for name in motions):
         return [], [west, east]
     return first+second, [west, east]
 
@@ -412,26 +421,33 @@ def _results(legs, heading, cases, *, foot_height=None):
     return results
 
 
-def review(root, *, from_west=False, motion_367=None, tangent_gap_y=None):
+def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None):
     height = None if tangent_gap_y is None else _tangent_feedback(tangent_gap_y)
-    legs, strips = prepare(root, motion_367=motion_367)
+    legs, strips = prepare(root, motion_367=motion_367, motion_368=motion_368)
     heading = 90.
     cases = replay.CASES + replay.CHALLENGES
     distance = sum(s["distanceXZ"] for s in strips)
     extra = {}
-    if motion_367 is not None:
-        bounds = [s["obstacles"]["motion367"] for s in strips]
-        _require(len(bounds) == 2, "missing motion 367 strip")
-        extra["motion367"] = dict(sha256=MOTION_367, boxes=296, skinAllowance=.26,
-                                  minimumGap=min(r["minimumGap"] for r in bounds),
-                                  marginRequired=MARGIN, obstacleShell=OBSTACLE_SHELL,
-                                  marginProved=all(r["marginProved"] for r in bounds),
-                                  physicsExtentVerified=False,
-                                  scope="Conditional render motion on the two bridge strips only. "
-                                        "No physical extent or collision response inferred.")
-        if not extra["motion367"]["marginProved"]:
-            return dict(status="blocked", reason="unresolved motion 367", strips=strips,
-                        liveStopXYZ=TIP, anchorExtentsVerified=False, **LIMITS, **extra)
+    unresolved = []
+    for ordinal, path in ((367, motion_367), (368, motion_368)):
+        if path is None:
+            continue
+        name = f"motion{ordinal}"
+        digest, count = _motion_spec(ordinal)
+        bounds = [s["obstacles"][name] for s in strips]
+        _require(len(bounds) == 2, f"missing motion {ordinal} strip")
+        extra[name] = dict(sha256=digest, boxes=count, skinAllowance=.26,
+                           minimumGap=min(r["minimumGap"] for r in bounds),
+                           marginRequired=MARGIN, obstacleShell=OBSTACLE_SHELL,
+                           marginProved=all(r["marginProved"] for r in bounds),
+                           physicsExtentVerified=False,
+                           scope="Conditional render motion on the two bridge strips only. "
+                                 "No physical extent or collision response inferred.")
+        if not extra[name]["marginProved"]:
+            unresolved.append(str(ordinal))
+    if unresolved:
+        return dict(status="blocked", reason="unresolved motion " + ", ".join(unresolved), strips=strips,
+                    liveStopXYZ=TIP, anchorExtentsVerified=False, **LIMITS, **extra)
     if from_west:
         prefix, heading, start = _west(Path(root))
         _require(len(legs) == 48 and prefix[-1][1] == legs[0][0], "invalid bridge handoff")
@@ -472,12 +488,13 @@ def main(argv=None):
     parser.add_argument("--from-west", action="store_true",
                         help="prepend 32 stopped approach legs and run separate full-drift controls")
     parser.add_argument("--motion-367", type=Path, help="test the pinned Watch 367 motion envelope")
+    parser.add_argument("--motion-368", type=Path, help="test the pinned Watch 368 motion envelope")
     parser.add_argument("--tangent-gap-y", type=float,
                         help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
     try:
         args = parser.parse_args(argv)
         report = review(args.root, from_west=args.from_west, motion_367=args.motion_367,
-                        tangent_gap_y=args.tangent_gap_y)
+                        motion_368=args.motion_368, tangent_gap_y=args.tangent_gap_y)
         print(json.dumps(report, allow_nan=False))
         if report.get("status") == "blocked":
             return 2

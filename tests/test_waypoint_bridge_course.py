@@ -47,6 +47,25 @@ class MotionTests(unittest.TestCase):
             with patch.object(course, "MOTION_367", self.save(dict(self.doc, **edit))), self.assertRaises(ValueError):
                 course._motion_boxes(self.file)
 
+    def test_second_motion_requires_its_own_source_identity_and_all_intervals(self):
+        doc = dict(self.doc, schema="riftworld.watch-motion-368/1", ordinal=368,
+                   placementKey="world_7168_2816.cdr|368", boxesXYZ=[self.box]*332)
+        with patch.object(course, "MOTION_368", self.save(doc)):
+            self.assertEqual(course._motion_boxes(self.file, 368), doc["boxesXYZ"])
+            with self.assertRaisesRegex(ValueError, "sha-mismatch"):
+                course._motion_boxes(self.file)
+            self.file.write_bytes(self.file.read_bytes()+b" ")
+            with patch.object(course.player, "review", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+                self.assertEqual(course.main([".", "--motion-368", str(self.file)]), 2)
+            result = json.loads(out.getvalue())
+            self.assertTrue(result["STOP"])
+            self.assertIn("sha-mismatch", result["reason"])
+        for edit in (dict(schema=self.doc["schema"]), dict(ordinal=367), dict(placementKey=self.doc["placementKey"]),
+                     dict(boxesXYZ=self.doc["boxesXYZ"]), dict(boxesXYZ=[self.box]*331+[self.box[::-1]]),
+                     dict(skinAllowance=.25), dict(executionEligible=True)):
+            with patch.object(course, "MOTION_368", self.save(dict(doc, **edit))), self.assertRaises(ValueError):
+                course._motion_boxes(self.file, 368)
+
     def test_whole_padded_width_and_motion_interval_include_shell_and_strict_margin(self):
         line = [[0., 0., 0.], [10., 0., 0.]]
         limit = course.WIDTH+.50+course.OBSTACLE_SHELL+course.MARGIN
@@ -93,13 +112,37 @@ class MotionTests(unittest.TestCase):
                 patch.object(course, "_west", side_effect=AssertionError), \
                 patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
             self.assertEqual(course.main([".", "--from-west", "--motion-367", str(self.file)]), 2)
-        prepare.assert_called_once_with(Path("."), motion_367=self.file)
+        prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=None)
         result = json.loads(out.getvalue())
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(result["STOP"])
         self.assertEqual(result["motion367"]["minimumGap"], .29)
         self.assertFalse(result["motion367"]["marginProved"] or result["motion367"]["physicsExtentVerified"])
         self.assertNotIn("results", result)
+
+    def test_either_motion_veto_keeps_both_strip_reports_and_prevents_controller(self):
+        other = self.file.with_name("other.json")
+        for failed in ((367,), (368,), (367, 368)):
+            strips = []
+            for index in range(2):
+                obstacles = {}
+                for n in (367, 368):
+                    gap = .30 if n in failed and n-367 == index else .31
+                    obstacles[f"motion{n}"] = dict(minimumGap=gap, marginProved=gap > .30)
+                strips.append(dict(distanceXZ=2., obstacles=obstacles))
+            with self.subTest(failed=failed), patch.object(course, "prepare", return_value=([], strips)) as prepare, \
+                    patch.object(course, "_west", side_effect=AssertionError), \
+                    patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+                self.assertEqual(course.main([".", "--from-west", "--motion-368", str(other),
+                                              "--motion-367", str(self.file)]), 2)
+                prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=other)
+                result = json.loads(out.getvalue())
+                self.assertTrue(result["STOP"])
+                self.assertEqual(result["strips"], strips)
+                self.assertEqual(result["reason"], "unresolved motion " + ", ".join(map(str, failed)))
+                for n in (367, 368):
+                    self.assertEqual(result[f"motion{n}"]["marginProved"], n not in failed)
+                self.assertNotIn("results", result)
 
 
 class GeometryTests(unittest.TestCase):
@@ -269,6 +312,39 @@ class GeometryTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/course.player.OWNER/"report.json").is_file(), "LEGION archive unavailable")
 class RetainedTests(unittest.TestCase):
+    @unittest.skipUnless(all((ROOT/f"bridge-variant/motion-{n}-01.json").is_file() for n in (367, 368)),
+                         "paired motion archives unavailable")
+    def test_both_pinned_ramps_check_every_strip_and_keep_eastern_veto(self):
+        a, b = (ROOT/f"bridge-variant/motion-{n}-01.json" for n in (367, 368))
+        with patch.object(course, "_west", side_effect=AssertionError), \
+                patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+            self.assertEqual(course.main([str(ROOT), "--from-west", "--motion-367", str(a),
+                                          "--motion-368", str(b)]), 2)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["reason"], "unresolved motion 368")
+        self.assertTrue(result["STOP"] and result["motion367"]["marginProved"])
+        self.assertFalse(result["motion368"]["marginProved"] or result["motion368"]["physicsExtentVerified"]
+                         or result["executionEligible"] or result["worldCollisionVerified"] or result["inputSent"])
+        self.assertNotIn("results", result)
+        for n, size, witnesses, gaps in (
+                (367, 296, (210, 195), (.98928142252, .38699537019)),
+                (368, 332, (64, 229), (3.21250214698, -.47454488654))):
+            name = f"motion{n}"
+            self.assertEqual(result[name]["boxes"], size)
+            self.assertAlmostEqual(result[name]["minimumGap"], min(gaps))
+            for strip, index, gap, count in zip(result["strips"], witnesses, gaps, (174, 2543), strict=True):
+                row = strip["obstacles"][name]
+                self.assertEqual(row["boxIndex"], index)
+                self.assertAlmostEqual(row["minimumGap"], gap)
+                for bound in (row, row["fullSlopeBound"]):
+                    self.assertEqual(bound["comparisons"], count*size)
+        east = result["strips"][1]["obstacles"]["motion368"]
+        self.assertAlmostEqual(east["fullSlopeBound"]["minimumGap"], -.56082612028)
+        self.assertAlmostEqual(east["pieceXZ"][0][0], 7242.665619347)
+        self.assertAlmostEqual(east["pieceXZ"][1][1], 3052.321714702)
+        with self.assertRaisesRegex(ValueError, "sha-mismatch"):
+            course.prepare(ROOT, motion_367=a, motion_368=a)
+
     @unittest.skipUnless((ROOT/"bridge-variant/motion-367-01.json").is_file(), "motion archive unavailable")
     def test_pinned_render_motion_retains_original_full_grade_veto(self):
         report = course.review(ROOT, motion_367=ROOT/"bridge-variant/motion-367-01.json")
