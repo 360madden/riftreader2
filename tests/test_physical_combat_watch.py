@@ -266,6 +266,13 @@ class WatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.watch.poll(source)
 
+    def test_identical_bytes_in_different_epochs_have_distinct_source_bindings(self):
+        other = dict(TARGET, processStartUtcTicks=TARGET["processStartUtcTicks"]+1)
+        first = self.observe(sample())
+        second = c.CombatWatch(other, NONCE, PLAYER).observe(wire(sample()), target=other)
+        self.assertEqual(first["frameSha256"], second["frameSha256"])
+        self.assertNotEqual(first["sourceIdentitySha256"], second["sourceIdentitySha256"])
+
 
 if __name__ == "__main__":
     unittest.main()

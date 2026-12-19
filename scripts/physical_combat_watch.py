@@ -186,6 +186,9 @@ class CombatWatch:
         _check(isinstance(session_id, str) and live.NONCE.fullmatch(session_id), "invalid-session")
         self._target = _identity(target)
         self._pins = {k: target[k] for k in ("hostName", "hwnd", "executablePath") if k in target}
+        # Wire bytes identify the addon binding, not the host/process that supplied them.
+        binding = json.dumps([self._target, self._pins], sort_keys=True, allow_nan=False)
+        self._source_digest = hashlib.sha256(binding.encode()).hexdigest().upper()
         self._session, self._player = session_id, _unit(player_id)
         self._frame = self._marker = self._source = None
         self._baseline_clock = None
@@ -243,7 +246,8 @@ class CombatWatch:
             raise ValueError("combat-watch-invalid-source") from exc
         self._accepted = time.monotonic()
         self._frame, self._source, self._broken = frame, consumer, False
-        return dict(result, frameSha256=decoded["frameSha256"], **FLAGS)
+        self._digest = decoded["frameSha256"]
+        return dict(result, frameSha256=self._digest, sourceIdentitySha256=self._source_digest, **FLAGS)
 
     def _record(self, frame):
         counters = _validate(frame, self._player)
@@ -310,6 +314,7 @@ class CombatWatch:
         hit = b.get("lastOutgoing")
         result = dict(candidate=False, recipientCount=None, recipients=[], abilityId=ability_id,
                       abilityName=ability_name, baselineSequence=base["sequence"],
+                      frameSha256=self._digest, sourceIdentitySha256=self._source_digest,
                       sequence=frame["sequence"], keyCausalityVerified=False, **FLAGS)
         if not (at <= self._accepted <= time.monotonic() <= at+WINDOW
                 and 0 < frame["frameTime"]-base["frameTime"] <= WINDOW):
