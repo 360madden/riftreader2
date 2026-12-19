@@ -1,10 +1,21 @@
 using System.Globalization;
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using RiftReader2.Application;
+using RiftReader2.Domain;
 using RiftReader2.Infrastructure;
 
 namespace RiftReader2.Live;
+
+internal sealed record FacingSampleReport(int SchemaVersion, string ContractVersion, string Status,
+    NativeProcessIdentity Identity, int RequestedSamples, int CompletedSamples,
+    CurrentBuildFacingCandidate Observation, List<CurrentBuildFacingCandidate> Observations, string[] Limitations);
+
+[JsonSourceGenerationOptions(GenerationMode = JsonSourceGenerationMode.Serialization,
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, RespectNullableAnnotations = true)]
+[JsonSerializable(typeof(FacingSampleReport))]
+internal partial class FacingSampleJson : JsonSerializerContext;
 
 internal static class CurrentBuildFacingSampleCommand
 {
@@ -90,26 +101,18 @@ internal static class CurrentBuildFacingSampleCommand
         if (await session.RevalidateAsync(ct) is not null || session.Identity != identity)
             throw new InvalidDataException("Facing process revalidation failed; no completed report.");
         ct.ThrowIfCancellationRequested();
-        var report = new
-        {
-            schemaVersion = 1,
-            contractVersion = "native-current-facing-candidate-samples/1",
-            status = "complete",
-            identity,
-            requestedSamples = count,
-            completedSamples = observations.Count,
-            observation = observations[^1],
-            observations,
-            limitations = new[]
-            {
+        var report = new FacingSampleReport(1, "native-current-facing-candidate-samples/1", "complete",
+            identity, count, observations.Count, observations[^1], observations,
+            [
                 "Owner and consumed bytes are rechecked; sequential reads cannot exclude ABA.",
                 "The player-system scalar can differ from the position orientation during and after input.",
                 "Source-specific current-session evidence does not establish restart recovery or alternate view modes.",
                 "Optional target projection uses sequential positions bracketed by camera reads; it is not atomic or an occlusion test.",
                 "Executable SHA256 identifies on-disk bytes; loaded module bytes are not hashed."
-            }
-        };
-        await JsonReportWriter.WriteNewAsync(path, report, ct);
+            ]);
+        // One bounded report per process. Streaming serialization cannot use the cold fast path.
+        var json = new FacingSampleJson(new JsonSerializerOptions(JsonFormat.Options));
+        await JsonReportWriter.WriteNewAsync(path, report, json.FacingSampleReport, ct);
         await output.WriteLineAsync(JsonSerializer.Serialize(new
         {
             recordType = "native-current-facing-summary/1",

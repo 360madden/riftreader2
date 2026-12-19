@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Text.Json;
 using RiftReader2.Application;
 using RiftReader2.Domain;
+using RiftReader2.Infrastructure;
 
 namespace RiftReader2.Live.Tests;
 
@@ -244,6 +245,74 @@ public sealed class CurrentBuildFacingTests
         session.Identity = session.Identity with { ExecutableSha256 = new string('0', 64) };
         Assert.Throws<InvalidDataException>(() => CurrentBuildFacingCandidateReader.Read(session,
             _ => throw new Exception("Must reject the build before resolving ownership."), Orientation));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(30)]
+    public async Task Build1182FacingMatchesOriginalReportBytes(int count)
+    {
+        var directory = Directory.CreateTempSubdirectory("rr2-facing-json-");
+        try
+        {
+            var session = new Fake { ComponentVptrRva = 0x26B68B0, ComponentPosition = new(101, 22, 203) };
+            var identity = session.Identity = session.Identity with
+            {
+                ExecutableSha256 = CurrentBuildPlayerLookup.Build1182Sha256
+            };
+            var path = Path.Combine(directory.FullName, "facing.json");
+            var observations = new List<CurrentBuildFacingCandidate>();
+            var options = new Dictionary<string, string>
+            {
+                ["--pid"] = "123", ["--start-ticks"] = "456", ["--sha256"] = identity.ExecutableSha256,
+                ["--output"] = path, ["--samples"] = count.ToString(), ["--interval-ms"] = "0"
+            };
+            Assert.Equal(0, await CurrentBuildFacingSampleCommand.RunAsync(options, TextWriter.Null, default,
+                (_, _, _) => Task.FromResult<IAsyncDisposable>(new Lease(() => Assert.True(session.Disposed))),
+                (_, _, _) => Task.FromResult<IReadOnlyNativeMemorySession>(session),
+                _ => { observations.Add(Read(session)); return observations[^1]; },
+                _ => throw new InvalidOperationException()));
+            var expected = Path.Combine(directory.FullName, "legacy.json");
+            await JsonReportWriter.WriteNewAsync(expected, new
+            {
+                schemaVersion = 1, contractVersion = "native-current-facing-candidate-samples/1",
+                status = "complete", identity, requestedSamples = count, completedSamples = count,
+                observation = observations[^1], observations,
+                limitations = new[]
+                {
+                    "Owner and consumed bytes are rechecked; sequential reads cannot exclude ABA.",
+                    "The player-system scalar can differ from the position orientation during and after input.",
+                    "Source-specific current-session evidence does not establish restart recovery or alternate view modes.",
+                    "Optional target projection uses sequential positions bracketed by camera reads; it is not atomic or an occlusion test.",
+                    "Executable SHA256 identifies on-disk bytes; loaded module bytes are not hashed."
+                }
+            });
+            Assert.Equal(await File.ReadAllBytesAsync(expected), await File.ReadAllBytesAsync(path));
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public async Task BufferedFacingPublicationRejectsCancellationNullFieldsAndReplacement()
+    {
+        var directory = Directory.CreateTempSubdirectory("rr2-facing-json-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "report.json");
+            var sample = Read(new Fake());
+            var report = new FacingSampleReport(1, "test", "complete", sample.Identity, 1, 1, sample, [sample], []);
+            var json = new FacingSampleJson(new JsonSerializerOptions(JsonFormat.Options));
+            Task Write(FacingSampleReport value, CancellationToken ct = default) =>
+                JsonReportWriter.WriteNewAsync(path, value, json.FacingSampleReport, ct);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Write(report, new CancellationToken(true)));
+            await Assert.ThrowsAsync<JsonException>(() => Write(report with { Observation = null! }));
+            Assert.Empty(directory.GetFiles());
+            await File.WriteAllTextAsync(path, "prior evidence");
+            await Assert.ThrowsAsync<IOException>(() => Write(report));
+            Assert.Single(directory.GetFiles());
+            Assert.Equal("prior evidence", await File.ReadAllTextAsync(path));
+        }
+        finally { directory.Delete(true); }
     }
 
     [Fact]
