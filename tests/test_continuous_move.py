@@ -870,7 +870,8 @@ class ContinuousMoveTests(unittest.TestCase):
                       "start": {"x": 0, "y": 10, "z": 0},
                       "goal": {"x": x, "y": 10, "z": z},
                       "position": {"x": x, "y": 10, "z": z}, "bearing": 90,
-                      "distance": 0, "pulses": 1, "elapsedMilliseconds": 10}
+                      "distance": 0, "pulses": 1, "elapsedMilliseconds": 10,
+                      "releaseSucceeded": True, "desktopInputsDown": []}
             adapter.last_input_receipt = {"version": 1, "status": "arrived"}
             emit(result)
             return result

@@ -3920,6 +3920,9 @@ def launch_window(args):
         nonlocal playback_view, pending_progress_selection, checkpoint, cli_close_id, cli_record_output, map_radius
         nonlocal saved_view, saved_rerun, rerun_viewer
         nonlocal last_capture_state, last_capture_error
+        # Include reader startup and settings I/O in the passive wait. Leave
+        # room inside the five-second caller budget for polling and delivery.
+        passive_deadline = time.monotonic() + 3
         try:
             if command.startswith("survival."):
                 if command == "survival.status":
@@ -4147,11 +4150,10 @@ def launch_window(args):
                 try:
                     explore_controls._owner()
                 except ValueError:
-                    pose_deadline = time.monotonic() + 4
                     def ready():
                         if not markers.running() or markers.stop_requested or closing:
                             return cli_error("reader-unavailable", "The owned beacon reader ended", exit_code=3)
-                        if time.monotonic() >= pose_deadline:
+                        if time.monotonic() >= passive_deadline:
                             return cli_error("pose-unavailable", "No fresh exploration pose; start was not applied",
                                 exit_code=3, hint="Focus RIFT or Waypoints, wait for Live pose, then retry explicitly")
                         try: explore_controls._owner()
@@ -4348,11 +4350,10 @@ def launch_window(args):
                 if command == "radar.hide" and not markers.running(): return cli_ok(cli_radar_status())
                 if not explore_controls.enabled.get() and command != "radar.hide": return cli_ok(cli_radar_status(), "configured")
                 if not markers.running(): raise CliError("reader-unavailable", state.get(), exit_code=3)
-                display_deadline = time.monotonic() + 4
                 def applied():
                     status = cli_radar_status()
                     observed = status["observed"]
-                    if time.monotonic() >= display_deadline:
+                    if time.monotonic() >= passive_deadline:
                         return cli_ok(dict(status, displayPending=True), "configured")
                     if observed is None: return None
                     if command in ("radar.move", "radar.reset-position") and observed.get("appliedRevision") != rid: return None

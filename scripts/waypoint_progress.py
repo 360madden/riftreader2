@@ -273,7 +273,10 @@ class RouteProgress:
         # says nothing about these separately stored coordinates. Recheck
         # them at index zero before restoring the saved cursor. Older files
         # may originate from passage of a nonfinal guide (.50 radius).
-        result.begin(payload.get("start"), pass_through=True)
+        try:
+            result.begin(payload.get("start"), pass_through=True)
+        except ProgressError as exc:
+            raise ProgressError(f"route origin is inconsistent: {exc}") from exc
         result.next_index = index
         result.document = stored_route.document
         return result

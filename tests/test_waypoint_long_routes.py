@@ -375,14 +375,15 @@ class LongRouteTests(unittest.TestCase):
                 if action is not None and self.pulses >= 7:
                     raise app.WaypointError("test trip budget reached")
                 super().check(action)
-        def factory(started):
-            budget = TinyBudget(started)
+        def factory(started, *, resumed_alignment):
+            budget = TinyBudget(started, resumed_alignment=resumed_alignment)
             created.append(budget)
             return budget
         with patch.object(app, "TripBudget", side_effect=factory):
             with self.assertRaisesRegex(app.WaypointError, "test trip budget"):
                 app.run_route(sim, [("First", 2, 0), ("Second", 40, 0)], self.stop)
         self.assertEqual(1, len(created))
+        self.assertFalse(created[0].resumed_alignment)
         self.assertEqual(7, len(sim.calls))
 
     def test_trip_time_pulse_and_hold_limits_stop_before_next_action(self):
