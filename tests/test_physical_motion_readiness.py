@@ -234,6 +234,8 @@ class ReadinessTests(unittest.TestCase):
                          dict(stage="sample", attemptedSample=1, code="survival-wire-ring-changed"))
         private = ValueError("survival-wire-ring-changed-" + watch.NONCE)
         self.assertEqual(readiness._failure(private, "sample")["code"], "unclassified-source-failure")
+        span = ValueError("survival-wire-ring-private-span")
+        self.assertEqual(readiness._failure(span, "sample")["code"], str(span))
 
     def test_combined_sparse_and_recent_history_are_not_confirmed_death_or_new_damage(self):
         def change(f):

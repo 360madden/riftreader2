@@ -49,6 +49,9 @@ class Ring(Region):
         self.reads.append((address, length))
         return super().read(address, length)
 
+    def readable_private_span(self, address, length):
+        return not self.closed and START <= address < address+length <= START+len(self.data)
+
 
 class SurvivalRingTests(unittest.TestCase):
     def setUp(self):
@@ -116,10 +119,14 @@ class SurvivalRingTests(unittest.TestCase):
 
     def test_repeated_frame_waits_for_next_slot(self):
         def advance_and_publish(delta):
+            # Poll only the table until a slot changes. Never deliver a
+            # second snapshot of the old generation.
+            self.assertEqual(self.region.reads, [(START+TABLE, 64)])
             self.advance(delta)
             self.region.publish(11)
         with self.reader() as reader:
             reader.snapshot()
+            self.region.reads.clear()
             self.sleep.side_effect = advance_and_publish
             self.assertEqual(reader.snapshot()["sequence"], 11)
             self.sleep.assert_called_once()
@@ -163,6 +170,47 @@ class SurvivalRingTests(unittest.TestCase):
         with self.assertRaises(ValueError), self.reader() as reader:
             reader.snapshot()
         self.assertTrue(self.region.closed)
+
+    def test_two_slow_surveys_may_span_a_rotation_but_each_link_must_overlap(self):
+        original = scanner.locator.discover
+        for delay in (4, 7):
+            region = self.open.return_value = Ring()
+
+            def advancing(reader, **kwargs):
+                result = original(reader, **kwargs)
+                if kwargs["marker"] == scanner.MARKER:
+                    for seq in range(11, 15):
+                        reader.publish(seq)
+                else:
+                    for seq in range(15, 15+delay):
+                        reader.publish(seq)
+                return result
+
+            with self.subTest(delay=delay), patch.object(scanner.locator, "discover", advancing):
+                if delay == 7:
+                    with self.assertRaises(ValueError), self.reader():
+                        pass
+                else:
+                    with self.reader() as reader:
+                        baseline = reader.snapshot()
+                        self.assertEqual(baseline["sequence"], 18)
+                        self.assertTrue(baseline["baseline"])
+                        self.assertFalse(baseline["telemetryReady"])
+
+    def test_reader_never_follows_a_reference_outside_a_private_span(self):
+        for damage in ("table", "header", "wire"):
+            region = self.open.return_value = Ring()
+            with self.subTest(damage=damage), self.reader() as reader:
+                reader.snapshot()
+                region.publish(11)
+                ref = START+region.headers[11]
+                forbidden = dict(table=START+TABLE+63, header=ref+5, wire=ref+16+len(frame(11)))[damage]
+                region.reads.clear()
+                with patch.object(region, "readable_private_span",
+                                  side_effect=lambda a, n: not a <= forbidden < a+n):
+                    with self.assertRaises(ValueError):
+                        reader.snapshot()
+                self.assertFalse(any(a <= forbidden < a+n for a, n in region.reads))
 
     def test_discovery_does_not_replace_baseline_validation(self):
         with self.reader() as reader:

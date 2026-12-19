@@ -43,7 +43,7 @@ _FAILURES = {
     "survival-wire-incomplete-packed-survey", "survival-wire-incomplete-compact-survey",
     "survival-wire-ring-source-unavailable", "survival-wire-ring-ambiguous", "survival-wire-ring-layout",
     "survival-wire-ring-frame", "survival-wire-ring-sequence", "survival-wire-ring-changed",
-    "survival-wire-ring-unstable", "survival-wire-ring-discovery",
+    "survival-wire-ring-unstable", "survival-wire-ring-discovery", "survival-wire-ring-private-span",
     "survival-wire-lost-discovery-frame", "survival-wire-invalid-discovered-scope",
     "survival-wire-marker-budget-exceeded", "survival-wire-short-read",
     "survival-wire-marker-changed", "survival-wire-wire-changed",

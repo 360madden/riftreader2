@@ -262,7 +262,7 @@ class SurvivalWire:
     """Retain one read-only process handle. Failed reads invalidate the session."""
 
     def __init__(self, target, session_id, player_id, start_address=None, *, coverage_sha256=None,
-                 local_1182=False, compact=False, packed=False):
+                 local_1182=False, compact=False, packed=False, ring=False):
         _require(isinstance(target, dict)
                  and physical_rift.valid_host_name(target.get("hostName"))
                  and physical_rift.is_local_host(target["hostName"])
@@ -289,6 +289,9 @@ class SurvivalWire:
                  "invalid-compact-option")
         _require(type(packed) is bool and (not packed or not compact and start_address is None
                  and coverage_sha256 is None), "invalid-packed-option")
+        _require(type(ring) is bool and (not ring or not (compact or packed)
+                 and start_address is None and coverage_sha256 is None), "invalid-ring-option")
+        self._use_ring, self._ring = ring, None
         self._packed = packed
         self._compact = compact
         self._hint, self._observed_bands, self._discovered_bands = coverage_sha256, set(), set()
@@ -311,7 +314,7 @@ class SurvivalWire:
     def coverage_sha256(self):
         """Identify a four-band range visited by advancing generations in this binding."""
         seen = self._observed_bands
-        if (self._compact or self._packed or not self._active or self._start_address is not None
+        if (self._compact or self._packed or self._use_ring or not self._active or self._start_address is not None
                 or self._count < 3 or not seen):
             return None
         width = max(seen)-min(seen)
@@ -340,9 +343,15 @@ class SurvivalWire:
             # Recheck the PID after opening, before even the locator can read.
             # The retained kernel handle cannot follow PID reuse.
             self._pin()
-            self._spans = _locations(self._reader, self._session, self._player, self._start_address,
-                                     metrics=self._scope, target=self._target, hint=self._hint,
-                                     discovered=self._discovered_bands, compact=self._compact, packed=self._packed)
+            if self._use_ring:
+                from scripts.physical_survival_ring import PublisherRing
+                self._ring = PublisherRing(self._reader, lambda raw: _decode(raw, self._session, self._player))
+                self._scope = self._ring.locate()
+                self._pin()
+            else:
+                self._spans = _locations(self._reader, self._session, self._player, self._start_address,
+                                         metrics=self._scope, target=self._target, hint=self._hint,
+                                         discovered=self._discovered_bands, compact=self._compact, packed=self._packed)
             self._stack = stack.pop_all()
         self._active = True
         return self
@@ -368,8 +377,15 @@ class SurvivalWire:
         deadline = started + MAX_SECONDS
         metrics = {}
         for attempt in range(1, 33):
-            candidates = _scan(self._reader, self._spans, self._session, self._player, deadline,
-                               metrics=metrics, band_bytes=self._scope.get("bandBytes", BAND))
+            if self._use_ring:
+                candidates = self._ring.scan(deadline, metrics)
+                if candidates is None:
+                    _require(time.monotonic() + .020 <= deadline, "frame-not-advanced")
+                    time.sleep(.020)
+                    continue
+            else:
+                candidates = _scan(self._reader, self._spans, self._session, self._player, deadline,
+                                   metrics=metrics, band_bytes=self._scope.get("bandBytes", BAND))
             seq = max(candidates)
             wire, decoded, addr = candidates[seq]
             frame = decoded["frame"]
@@ -389,6 +405,8 @@ class SurvivalWire:
             break
         else:
             raise ValueError("survival-wire-frame-not-advanced")
+        if self._use_ring:
+            _require(self._reader.readable_private_span(addr, len(wire)), "ring-private-span")
         _require(self._reader.read(addr, len(wire)) == wire, "wire-changed")
         completed = zone.utc()
         finished = time.monotonic()
@@ -401,7 +419,7 @@ class SurvivalWire:
             skew = (finished - self._first_host) - (clock - self._first_clock)
             _require(abs(skew) <= MAX_SKEW, "relative-clock-drift")
         self._previous = epoch, seq, clock, wire
-        if previous is not None and not self._compact and not self._packed:
+        if previous is not None and not (self._compact or self._packed or self._use_ring):
             self._observed_bands.add(addr//BAND)
         self._last_end = tick(completed)
         self._last_host = finished
@@ -434,6 +452,8 @@ def main(argv=None):
                         help="Discover up to eight fixed 8 MiB bands with no saved scope hint")
     parser.add_argument("--packed-coverage", action="store_true",
                         help="Discover fragmented frames in up to 64 fixed 1 MiB bands")
+    parser.add_argument("--publisher-ring", dest="ring", action="store_true",
+                        help="Bind and verify the eight live RR2Casting publication slots")
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--survey-coverage", action="store_true",
                         help="Read up to 256 consecutive frames to observe a stable four-band layout")
@@ -455,7 +475,7 @@ def main(argv=None):
             session = raw.decode("ascii").strip()
         consumer = SurvivalWire(target, session, args.player_id, args.start_address,
                                 coverage_sha256=args.coverage_sha256, compact=args.compact_coverage,
-                                packed=args.packed_coverage)
+                                packed=args.packed_coverage, ring=args.ring)
         with consumer:
             for _ in range(args.samples):
                 report = consumer.snapshot()
