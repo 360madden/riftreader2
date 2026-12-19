@@ -16,7 +16,7 @@ from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import MovementAction, Position, planar_distance
 from scripts.replay_physical_defense import check, ticks
 from scripts.waypoint_grade_pulse import grade_pulse_limit
-from scripts.waypoint_heading import approach_plan, choose_turn, damp_lane_turn
+from scripts.waypoint_heading import approach_plan, choose_turn, damp_lane_turn, entry_target
 from scripts.waypoint_local_corridor import CATEGORIES
 from scripts import waypoint_seam_reference as seam, waypoint_watch_reference as watch
 from scripts import waypoint_watch_checkpoint as checkpoint
@@ -335,23 +335,27 @@ def _steering(start, poses, actions, rates):
     check(type(trim) is bool and (not trim or (enabled and "watchCheckpoint" in start
           and "approach" in start and start["approach"]["maximumForwardMs"] > 100)), "invalid entry trim")
     first = 1 if turn else 2
-    target = start["heading"]
+    target = refreshed = start["heading"]
+    paired = not turn and trim and start.get("watchReacquire") is True
     if not turn:
         # run_leg recomputes its target at the extra pose read after start.json.
         goal, origin = Position(**start["goal"]), poses[first].position
-        target = math.degrees(math.atan2(goal.x-origin.x, goal.z-origin.z))
+        refreshed = math.degrees(math.atan2(goal.x-origin.x, goal.z-origin.z))
+        # Keep one correction target through the entire alignment. Walking
+        # still checks the refreshed aim even if the reviewed aim drove a turn.
+        target = entry_target(poses[first].bearing, refreshed, start["heading"]) if paired else refreshed
     decisions = []
     for i, action in enumerate(actions):
         before, after = poses[first+i:first+i+2]
-        residual = abs(wp.heading_error(target, after.bearing))
         if action["keys"] == ["w"]:
             if trim and i == 0:
                 check(choose_turn(before.bearing, target, rates, trim=True) is None, "missed entry trim")
             if "approach" in start:
                 check(defense.integer(action["holdMilliseconds"], 20, start["approach"]["maximumForwardMs"]),
                       "forward request over grade cap")
-            check(not turn and abs(wp.heading_error(target, before.bearing)) <= 4
-                  and residual <= 4, "fresh forward heading")
+            check(not turn and abs(wp.heading_error(refreshed, before.bearing)) <= 4
+                  and (not paired or abs(wp.heading_error(start["heading"], before.bearing)) <= 4)
+                  and abs(wp.heading_error(refreshed, after.bearing)) <= 4, "fresh forward heading")
             continue
         if "approach" in start and not turn:
             check(start["approach"]["maximumForwardMs"] > 100, "unexpected inline turn at grade cap")
@@ -362,11 +366,15 @@ def _steering(start, poses, actions, rates):
         actual = action["holdMilliseconds"]
         check(action["keys"] == [expected.key] and defense.integer(actual, 20, 150)
               and actual == expected.hold_ms and 0 <= nominal.hold_ms-actual <= 8, "steering request mismatch")
+        if paired:
+            change = wp.heading_error(after.bearing, before.bearing)
+            check(change*rates[expected.key] > 0 and abs(change) >= .25, "unexpected turn response")
+        residual = abs(wp.heading_error(target, after.bearing))
         check(residual <= 4 or residual < abs(nominal.error_degrees)-.5, "steering did not improve")
         decisions.append(dict(key=expected.key, targetDegrees=target, errorDegrees=nominal.error_degrees,
                               nominalHoldMs=nominal.hold_ms, requestedHoldMs=actual,
                               shortenedMs=nominal.hold_ms-actual, remainingDegrees=residual))
-    check(abs(wp.heading_error(target, poses[-3].bearing)) <= 4, "fresh result heading")
+    check(abs(wp.heading_error(refreshed, poses[-3].bearing)) <= 4, "fresh result heading")
     return decisions
 
 

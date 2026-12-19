@@ -21,6 +21,84 @@ def goal(angle):
     return Position(2*math.sin(math.radians(angle)), 10., 2*math.cos(math.radians(angle)))
 
 
+class ReacquiredHeadingTests(unittest.TestCase):
+    """Two nearby starting observations can straddle the bearing wrap."""
+
+    def steering(self, current, actions, *, reviewed=-179.194331, refreshed=179.194331,
+                 reacquire=True, trim=True, final=None):
+        def position(angle):
+            return Position(-.32*math.sin(math.radians(angle)), 10., -.32*math.cos(math.radians(angle)))
+
+        start = dict(watchCheckpoint={}, approach={"maximumForwardMs": 125},
+                     heading=reviewed, goal=asdict(ZERO), laneTurnDamping=True,
+                     entryHeadingTrim=trim, terrain={"bearing": 180.})
+        if reacquire:
+            start["watchReacquire"] = True
+        anchor, fresh = position(reviewed), position(refreshed)
+        poses = [guard.wp.Snapshot(anchor, current, i, "mock") for i in (1., 2.)]
+        poses.append(guard.wp.Snapshot(fresh, current, 3., "mock"))
+        dispatches = []
+        for i, (key, duration, bearing) in enumerate(actions, 4):
+            dispatches.append(dict(keys=[key], holdMilliseconds=duration))
+            poses.append(guard.wp.Snapshot(fresh, bearing, i, "mock"))
+        if final is None:
+            final = poses[-1].bearing
+        for _ in range(3):
+            poses.append(guard.wp.Snapshot(ZERO, final, len(poses)+1., "mock"))
+        return replay._steering(start, poses, dispatches, RATES)
+
+    def test_wrapped_reviewed_target_corrects_both_directions_once(self):
+        for sign, key in ((1, "a"), (-1, "d")):
+            current = sign*176.536185
+            pair = dict(reviewed=-sign*179.194331, refreshed=sign*179.194331)
+            forward = ("w", 50, sign*179.9)
+            with self.subTest(key=key):
+                turn, = self.steering(current, [(key, 20, sign*179.9), forward], **pair)
+                self.assertEqual(turn["targetDegrees"], pair["reviewed"])
+                self.assertEqual(turn["requestedHoldMs"], 20)
+                self.assertAlmostEqual(turn["errorDegrees"], sign*4.269484)
+                with self.assertRaisesRegex(ValueError, "missed entry trim"):
+                    self.steering(current, [forward], **pair)
+                with self.assertRaisesRegex(ValueError, "request mismatch"):
+                    self.steering(current, [(key, 21, sign*179.9), forward], **pair)
+                for option in (dict(reacquire=False), dict(trim=False)):
+                    with self.assertRaisesRegex(ValueError, "unexpected steering"):
+                        self.steering(current, [(key, 20, sign*179.9), forward], **pair, **option)
+
+    def test_reviewed_target_persists_through_damping_and_second_correction(self):
+        pair = dict(reviewed=-177., refreshed=179.)
+        steps = [("a", 29, 178.4), ("a", 22, -178.), ("w", 50, -178.)]
+        turns = self.steering(176., steps, **pair)
+        self.assertEqual([t["targetDegrees"] for t in turns], [-177., -177.])
+        self.assertEqual([t["shortenedMs"] for t in turns], [8, 0])
+        for bad in ([("a", 37, 178.4), *steps[1:]], [steps[0], steps[-1]],
+                    [("a", 29, 176.4), *steps[1:]]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.steering(176., bad, **pair)
+
+    def test_both_headings_before_every_w_and_refreshed_feedback_afterwards(self):
+        turn, walk = ("a", 20, 179.9), ("w", 50, 179.9)
+        for bad in ([("a", 20, -176.), walk], [turn, ("w", 50, -176.)],
+                    [turn, ("w", 50, 176.536185), walk]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "forward heading"):
+                self.steering(176.536185, bad, final=179.9)
+        with self.assertRaisesRegex(ValueError, "result heading"):
+            self.steering(176.536185, [turn, walk], final=-176.)
+        with self.assertRaises(ValueError):
+            self.steering(176.536185, [walk], reviewed=-176.)
+
+    def test_fresh_target_keeps_trim_and_rejects_nonresponsive_or_wrong_turns(self):
+        # Both initial errors fit the walk limit. Only the refreshed aim calls for trim.
+        pair = dict(reviewed=179., refreshed=-179.1)
+        walk = ("w", 50, -179.9)
+        turn, = self.steering(177.3, [("a", 20, -179.9), walk], **pair)
+        self.assertAlmostEqual(turn["targetDegrees"], -179.1)
+        # Both end within four degrees, despite a tiny or backwards response.
+        for observed in (177.4, 177.):
+            with self.subTest(observed=observed), self.assertRaisesRegex(ValueError, "turn response"):
+                self.steering(177.3, [("a", 20, observed), walk], **pair)
+
+
 class ApproachTests(unittest.TestCase):
     def test_detour_separates_long_turns_before_spending_the_walking_budget(self):
         for key, sign in (("a", 1), ("d", -1)):
