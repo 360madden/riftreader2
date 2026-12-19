@@ -599,7 +599,8 @@ class PhysicalAdapter:
             raise WaypointError("Turn calibration direction or speed invalid")
         return rates
 
-    def pulse(self, action, *, focus):
+    def pulse(self, action, *, focus, measurement_path=None):
+        """Optionally retain helper XYZ on one foreground translation, never on turns."""
         command = [str(physical_rift._native_reader_path()), "move-key", "--pid", str(self.pid),
                    "--expect-start-ticks", self.target["processStartUtcTicks"],
                    "--expect-sha256", self.target["executableSha256"],
@@ -608,6 +609,16 @@ class PhysicalAdapter:
                    "--execute", "--json"]
         if not focus:
             command.append("--no-focus")
+        if measurement_path is not None:
+            if (focus is not False or action.key not in ("w", "s", "q", "e")
+                    or type(action.hold_ms) is not int or not 20 <= action.hold_ms <= 150):
+                raise WaypointError("Measurement requires a foreground translation of 20 to 150 ms")
+            measurement_path = Path(measurement_path)
+            if (not measurement_path.parent.is_dir() or measurement_path.exists()
+                    or measurement_path.is_symlink()):
+                raise WaypointError("Measurement requires a fresh receipt path")
+            command.extend(("--measure-xyz", "--xyz-settle-ms", "350"))
+            measurement_start = datetime.now(timezone.utc)
         # Do not kill the helper to implement STOP: its bounded executor owns
         # unconditional key release. STOP latches and prevents the next pulse.
         completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
@@ -616,6 +627,8 @@ class PhysicalAdapter:
             receipt = json.loads(completed.stdout.splitlines()[-1])
         except (ValueError, IndexError) as exc:
             raise WaypointError("Input receipt unavailable; no retry") from exc
+        if measurement_path is not None:
+            measurement_end = datetime.now(timezone.utc)
         # Retain failed/interrupted GUI receipts as well as successful pulses.
         # This is the evidence needed to distinguish a rejected input from a
         # released target-loss abort; a generic process exit code cannot do so.
@@ -642,6 +655,26 @@ class PhysicalAdapter:
                     != self.target["executableSha256"].casefold()):
             raise WaypointError(receipt.get("reason") or receipt.get("error")
                                 or "Input stopped or release unconfirmed; no retry")
+        if measurement_path is not None:
+            from scripts.physical_move_key_calibration import from_helper_receipt
+            from scripts.compare_physical_player_context_pair import load
+            try:
+                with measurement_path.open("x", encoding="utf-8") as output:
+                    output.write(completed.stdout)
+                measured = from_helper_receipt(measurement_path)
+                reopened, _ = load(measurement_path, measured["sourceReceiptSha256"])
+                fb = receipt["xyzFeedback"]
+                if (reopened != receipt or measured["unitKey"] != self.unit_key
+                        or measured["machine"].casefold() != self.host.casefold()
+                        or measured["key"] != action.key
+                        or receipt.get("xyzSettleApplied") is not True
+                        or receipt.get("xyzSettleMilliseconds") != 350
+                        or not receipt.get("keySendEvents")
+                        or not measurement_start <= datetime.fromisoformat(fb["beforeXYZ"]["startedAtUtc"])
+                        < datetime.fromisoformat(fb["afterXYZ"]["completedAtUtc"]) <= measurement_end):
+                    raise ValueError("Mismatched measurement")
+            except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise WaypointError("Missing or stale measured feedback after release; stopped") from exc
         return receipt
 
 
