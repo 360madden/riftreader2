@@ -2,7 +2,8 @@
 
 Unkeyed digests and replay can detect inconsistent records, not authenticate
 their producer. A terminal in-flight read may have no matching policy action.
-No game, movement receipts, review image or independent input proof is read.
+Guarded stages also replay saved movement receipts against native tick changes.
+No game, review image or independent input proof is read.
 """
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,7 @@ from scripts import physical_survival_wire as source
 from scripts import survival_live as live
 from scripts.physical_combat_watch import CombatWatch, WINDOW, _unit, sparse_observation
 from scripts.waypoint_defense import WaypointDefense, _npc_damage, _json, _ready
+from scripts.waypoint_motion_interlock import validate_release, validate_withheld
 
 T = window.TICKS_PER_SECOND
 BASE = datetime(1, 1, 1, tzinfo=timezone.utc)
@@ -183,6 +185,106 @@ def native(doc, rows, maximum):
     return calls, combat
 
 
+def movement(directory, read, doc, rows, hazards, maximum):
+    """Replay the stage's native idle -> delivery -> next native observation chain.
+
+    The owner does not record its validation time, process exit code or OS tick
+    recheck. Test timing feasibility at the earliest possible validation instant.
+    An interrupted last delivery may lack a subsequent native tick observation.
+    """
+    root = Path(directory)
+    names = {p.name for p in root.glob("delivery-*.json")}
+    if not names and not any((root/k).exists() for k in ("start.json", "result.json", "settled.json")):
+        return None
+    check(len(names) <= 5 and names == {f"delivery-{i+1}.json" for i in range(len(names))},
+          "missing-or-extra-delivery")
+    check(type(doc.get("defenseEnabled")) is bool and (not names or doc["defenseEnabled"]),
+          "unconfirmed-motion-mode")
+    start = json.loads(read("start.json", 2**20), object_pairs_hook=live._strict_object)
+    _json(start)
+    result = None
+    if (root/"result.json").exists():
+        result = json.loads(read("result.json", 2**20), object_pairs_hook=live._strict_object)
+        _json(result)
+        check(doc["defenseEnabled"] and result["status"] == ("facing" if start["goal"] is None else "arrived")
+              and result["allPulsesReleased"] is True and integer(result["pulses"], 0, 5)
+              and isinstance(result["actions"], list) and all(isinstance(a, dict) for a in result["actions"])
+              and result["pulses"] == len(names) == len(result["actions"]), "inconsistent-stage-result")
+    else:
+        check(not (root/"settled.json").exists() and (doc["stopped"] or not doc["defenseEnabled"]),
+              "missing-stage-result")
+    logs = [log["receipt"] for log in doc["inputs"]]
+    first = logs[0]
+    tick = first["reviewedInputTick"]
+    owner = first["owner"]
+    stop = PureWindowsPath(first["stopFile"]).with_name("motion.stop")
+    end = min(ticks(rows[-1]["acquisition"]["hostReadCompletedUtc"]),
+              first["reviewTicks"]+window.MAX_REVIEW*T)
+    hazard_at = next((ticks(row["acquisition"]["hostReadCompletedUtc"]) for row in rows
+                      if hazards and row["sequence"] == hazards[0]["sequence"]), None)
+    deliveries = []
+    # The startup and stage-start checks precede a distinct idle check per pulse.
+    check(len(logs) >= len(names)+2 or not names, "missing-motion-idle")
+    for i, native_row in enumerate(logs):
+        check(native_row["reviewedInputTick"] == tick, "unexplained-input-tick")
+        if not 2 <= i < len(names)+2:
+            continue
+        index = i-1
+        prior = ticks(native_row["sampledAtUtc"])
+        check(native_row["operation"] == "idle-check" and native_row["status"] == "ready"
+              and (hazard_at is None or prior <= hazard_at+SLACK), "motion-after-alert")
+        raw = read(f"delivery-{index}.json", 2**20)
+        r = json.loads(raw, object_pairs_hook=live._strict_object)
+        _json(r)
+        g = r["interlock"]
+        withheld = r.get("reason") == "interlock-idle-changed-before-admission"
+        halted = g["status"] == "halted"
+        if halted:
+            check(index == len(names) and result is None and doc["stopped"]
+                  and (root/"motion.stop").is_file()
+                  and all(q["operation"] == "defend-4" for q in logs[i+1:]), "motion-after-stop")
+        if r["status"] == "blocked":
+            done = ticks(g["checkedAtUtc"])
+            at = ticks(g["idleChange"]["sampledAtUtc"]) if withheld else done
+        else:
+            at = ticks(g["sampledAtUtc"])
+            done = ticks(r["inputCallTiming"]["completedAtUtc"])
+            if r["xyzSettleApplied"]:
+                done += 350*T//1000
+        after = logs[i+1] if i+1 < len(logs) else None
+        if halted and not withheld:
+            # A blocked or interrupted executor must already have observed the
+            # STOP. A completed hold can instead encounter it during settling.
+            latest = done if not r.get("boundedActionCompleted") else (
+                ticks(after["sampledAtUtc"]) if after else end)
+            check(hazard_at is not None and hazard_at <= latest, "missing-timely-motion-hazard")
+            done = max(done, hazard_at)
+        check(prior < at <= done <= end and (after is None or done < ticks(after["sampledAtUtc"]))
+              and (after is not None or doc["stopped"]), "invalid-motion-order")
+        key, = r["keys"]
+        check(key != "w" or start["goal"] is not None, "unexpected-translation")
+        pins = dict(target=doc["target"], unit_key=int(doc["playerId"][1:], 16), max_health=maximum,
+                    owner=(owner["processId"], owner["processStartUtcTicks"]), stop_file=stop,
+                    input_tick=tick, key=key, hold_ms=r["holdMilliseconds"], now=date(done+9))
+        try:
+            if withheld:
+                tick = validate_withheld(r, **pins)
+            else:
+                tick = validate_release(r, hazard=bool(hazards), **pins)
+        except ValueError as exc:
+            raise ReplayError(f"invalid-motion-interlock-{index}") from exc
+        if result is not None:
+            action = dict(result["actions"][index-1])
+            action.pop("seedFeedback", None)
+            check(_json(action) == _json(r), "stage-action-mismatch")
+        deliveries.append(dict(index=index, key=key, holdMs=r["holdMilliseconds"], status=r["status"],
+                               sha256=digest(raw), halted=halted, idleVeto=withheld,
+                               released=r["windowsInputInserted"], followingNativeTickObserved=after is not None))
+    return dict(deliveries=deliveries, stageResultRecorded=result is not None,
+                terminalInterlock=any(x["halted"] for x in deliveries),
+                timingScope="Earliest possible validation time only. No exit code or OS tick recheck recorded.")
+
+
 def strike_time(entry, rows, latest, offset):
     """Invert the two elapsed clocks and rounded UTC ticks logged at preflight.
 
@@ -293,6 +395,7 @@ def replay(directory):
     maximum = reports[0]["healthMax"]
     policy = WaypointDefense(target, session, player, maximum, allow_sparse=True)
     calls, combat = native(doc, rows, maximum)
+    motion = movement(directory, read, doc, rows, hazards, maximum)
     actions, consumed = decisions(doc, rows, observed, policy, combat, offset)
     hits = set(doc["hit"]["recipients"]) if doc["hit"] else set()
     alert = any(call["status"] == "guard-alert" for call in calls)
@@ -308,7 +411,8 @@ def replay(directory):
                 startupMs=calls[0]["roundTripMs"], nativeRoundTripMs=stats(
                     log["elapsedSeconds"] for log in doc["inputs"][1:]),
                 native=calls, actions=actions, hazards=hazards, ownerStopped=doc["stopped"],
-                nativeGuardAlert=alert, anyRecordedHazard=alert or bool(hazards) or bool(combat),
+                movement=motion, nativeGuardAlert=alert,
+                anyRecordedHazard=alert or bool(hazards) or bool(combat) or bool(motion and motion["terminalInterlock"]),
                 minimumNativeHealth=min(call["health"] for call in calls),
                 incoming=sum(r["incomingCount"] for r in reports), minimumHealth=min(r["health"] for r in reports),
                 maximumHealth=maximum, unknownCombat=sum(r["combat"] is None for r in reports),
@@ -317,7 +421,7 @@ def replay(directory):
                 preflights=sum(not r["inputSent"] for r in combat), strikeReleased=any(r["inputSent"] for r in combat),
                 hitCandidate=bool(hits), distinctHostileHitCandidates=len(hits),
                 distinctAttackingNpcHitCandidates=sum(npc[k] <= doc["hit"]["firstClock"] for k in hits & npc.keys()),
-                scope="Internal consistency only. Missing booleans remain unknown. No visual, movement, "
+                scope="Internal consistency only. Missing booleans remain unknown. No visual, displacement, "
                       "input continuity or absolute freshness proof. Hostile recipients are only counted "
                       "as NPC candidates when independently seen as lower-level NPC attackers.")
 

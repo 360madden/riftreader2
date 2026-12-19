@@ -1,6 +1,7 @@
 """Manufacture stopped DefenseWindow artifacts entirely from synthetic packets."""
 from contextlib import redirect_stdout
 from copy import deepcopy
+from datetime import datetime, timedelta
 from io import StringIO
 import json
 from pathlib import Path
@@ -9,6 +10,8 @@ import unittest
 
 from scripts import replay_physical_defense as replay
 from tests import test_waypoint_defense as data
+from tests.test_guarded_motion_handoff import withheld
+from tests.test_waypoint_motion_interlock import fixture
 
 
 class ReplayTests(unittest.TestCase):
@@ -134,6 +137,108 @@ class ReplayTests(unittest.TestCase):
         r = self.result()
         self.assertTrue(r["native"][-1]["inputTickChanged"])
         self.assertFalse(r["movementAuthorized"])
+        self.assertIsNone(r["movement"])
+
+    def stage(self, *, key="a", stop=False, veto=False):
+        """Insert a delivery between the second in-window idle and the next check."""
+        for delay in (.01, .08):
+            self.receipt(idle=True)["sampledAtUtc"] = self.source.utc(delay).isoformat()
+        unit = str(int(data.PLAYER[1:], 16))
+        first = self.doc["inputs"][0]["receipt"]
+        row, _ = withheld(key) if veto else fixture(key, stopped=stop, completed=not stop)
+        offset = timedelta(seconds=self.source.clock+.21)
+
+        def bind(value):
+            if isinstance(value, dict):
+                return {k: bind(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return list(map(bind, value))
+            if isinstance(value, str) and value.startswith("2026-"):
+                return (datetime.fromisoformat(value)+offset).isoformat()
+            return unit if value == "789" else 100 if value == 18208 else value
+
+        row = bind(row)
+        if stop:
+            row["inputCallTiming"].update(completedAtUtc=self.source.utc(.274).isoformat(),
+                                          monotonicElapsedMilliseconds=54, executorObservedMilliseconds=50)
+            row["observedMilliseconds"] = 50
+        row["interlock"].update(ownerPid=91, ownerStartTicks=first["owner"]["processStartUtcTicks"],
+                                stopFile=r"C:\mock\motion.stop", windowHandle="0x7")
+        (self.root/"start.json").write_text(json.dumps(dict(goal={} if key == "w" else None)))
+        (self.root/"delivery-1.json").write_text(json.dumps(row))
+        if stop or veto:
+            self.doc["stopped"] = True
+            (self.root/"motion.stop").touch()
+        else:
+            for _ in range(3 if key == "w" else 2):
+                self.push()
+            self.receipt(idle=True)["reviewedInputTick"] = 300
+            result = dict(status="arrived" if key == "w" else "facing", pulses=1,
+                          actions=[dict(row, seedFeedback={})], allPulsesReleased=True)
+            (self.root/"result.json").write_text(json.dumps(result))
+        if not stop:
+            self.push(tail=True)
+        return row
+
+    def test_motion_links_idle_tick_result_and_native_release(self):
+        row = self.stage()
+        r = self.result()
+        pulse, = r["movement"]["deliveries"]
+        self.assertTrue(pulse["released"] and pulse["followingNativeTickObserved"])
+        self.assertFalse(r["anyRecordedHazard"] or r["movementAuthorized"])
+        for index in (1, 2, 3):
+            self.rejected(self.doc["inputs"][index]["receipt"], reviewedInputTick=101)
+        path = self.root/"delivery-1.json"
+        for field, value in (("ownerPid", 92), ("stopFile", r"C:\else\motion.stop"),
+                             ("expectedInputTick", 99), ("upInputTick", 299)):
+            path.write_text(json.dumps(dict(row, interlock=dict(row["interlock"], **{field: value}))))
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "invalid-motion-interlock"):
+                self.result()
+        path.write_text(json.dumps(dict(row, holdMilliseconds=99)))
+        with self.assertRaisesRegex(ValueError, "stage-action-mismatch"):
+            self.result()
+        path.rename(self.root/"delivery-2.json")
+        with self.assertRaisesRegex(ValueError, "missing-or-extra-delivery"):
+            self.result()
+
+    def test_translation_must_settle_before_further_native_observation(self):
+        row = self.stage(key="w")
+        self.assertEqual(self.result()["movement"]["deliveries"][0]["key"], "w")
+        self.rejected(self.doc["inputs"][-1]["receipt"], sampledAtUtc=self.source.utc(-.35).isoformat())
+        self.rejected(self.doc, defenseEnabled=False)
+        row["xyzTrace"].update(status="unavailable", reason="Native pose payload changed: entity XYZ.", samples=[])
+        (self.root/"delivery-1.json").write_text(json.dumps(row))
+        with self.assertRaisesRegex(ValueError, "invalid-motion-interlock-1"):
+            self.result()
+
+    def test_future_hazard_cannot_explain_interrupted_delivery(self):
+        self.stage(stop=True)
+        self.push()
+        self.push(attack=True)
+        with self.assertRaisesRegex(ValueError, "missing-timely-motion-hazard"):
+            self.result()
+
+    def test_interrupted_delivery_tick_must_reach_defense_preflight(self):
+        self.stage(stop=True)
+        self.encounter()
+        with self.assertRaisesRegex(ValueError, "unexplained-input-tick"):
+            self.result()
+        for log in self.doc["inputs"][-2:]:
+            log["receipt"]["reviewedInputTick"] = 300
+        r = self.result()
+        self.assertTrue(r["movement"]["terminalInterlock"] and r["strikeReleased"])
+        (self.root/"motion.stop").unlink()
+        with self.assertRaisesRegex(ValueError, "motion-after-stop"):
+            self.result()
+
+    def test_idle_veto_is_hazard_without_release_or_following_tick(self):
+        self.stage(veto=True)
+        self.push(tail=True)
+        r = self.result()
+        pulse, = r["movement"]["deliveries"]
+        self.assertTrue(r["anyRecordedHazard"] and pulse["idleVeto"])
+        self.assertFalse(pulse["released"] or pulse["followingNativeTickObserved"] or r["hazards"])
+        self.rejected(self.doc, stopped=False)
 
     def test_native_health_alert_without_stream_hazard_prevents_further_idle(self):
         self.receipt(idle=True).update(status="guard-alert", reason="combat-or-health-changed", health=96)
