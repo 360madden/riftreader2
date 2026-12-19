@@ -101,3 +101,38 @@ Actual in-game examples are:
 There is currently no external OS-to-RIFT slash-command transport. External
 game actions continue to use the existing guarded action backend rather than
 injecting shell text or inventing a new command channel.
+
+## Passive player combat history
+
+After an explicit survival nonce bind, each `RR2SURV1` frame carries an
+additive `combatLatch` object with `schemaVersion=1`. Binding alone enables
+observation. No target, learned ability, slot setup, trial, or cast is needed.
+The existing selected-attacker `lastIncoming` receipt retains its own scope
+and two-second expiry. Older frames can lack the entire latch.
+
+The latch is scoped to the enclosing `sessionId`, `epoch`, and `playerId`.
+Check the latch's own `playerId` and `boundAt` against that generation.
+All clocks are in `Inspect.Time.Frame` seconds. Each counter starts at zero
+for a valid new binding. Changing selection, regaining full HP, or rolling
+over the eight retained frames does not reset the counters.
+
+| Fields | Meaning |
+| --- | --- |
+| `attackSequence`, `lastAttack` | Counts player-directed damage and avoidance callbacks including zero damage and unknown casters. Latest record has `kind`, `clock`, and optional `caster`. Several notifications may describe one attack. |
+| `latestAttacker`, `previousAttacker` | Two most recent distinct known non-self casters, each with `caster` and `clock`. An unknown caster never inherits a prior ID. |
+| `deathSequence`, `lastDeathClock` | Death notifications whose target is the player. |
+| `engagementSequence`, `lastEngagementClock` | Sampled transitions into combat, including an initial observed true value. |
+| `deadSequence`, `lastDeadClock` | Sampled transitions to dead, tracked separately from death callbacks. |
+| `playerCombatObserved`, `playerDeadObserved` | Availability of the corresponding `playerCombat` and `playerDead` booleans. Missing values remain unknown. |
+| `uncertainSequence` | Sticky count of observation failures such as missing state, invalid identity or clock, and callbacks with an unusable recipient. |
+| `eventHooksAttached`, `coverageConfirmed` | Registration outcome and event coverage are separate. Coverage remains false pending independent live validation. |
+
+Registration covers Damage, Miss, Immune, Resist, Dodge, Parry, and Death,
+plus Block and Absorb if exposed. The addon counts only callbacks it receives.
+It samples combat and death state during the readout, so short transitions
+between samples may escape observation. A missing latch, positive hazard or
+uncertainty count, failed hook, changed identity, stale or regressing stream,
+or unverified coverage must never provide movement clearance. Consumers must
+check source freshness independently. A clear, reload or clock reset breaks
+continuity and requires a fresh nonce. Repeating the current bind preserves
+the latch. The wire grants no input authority.

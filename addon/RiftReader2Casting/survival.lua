@@ -18,6 +18,7 @@ local EVENT_MAX_AGE = 2
 local POSITIVE_MAX_AGE = 5
 local DEATH_MAX_AGE = 5
 RiftReader2SurvivalFrames = bytes
+RiftReader2SurvivalWire = nil
 
 local function invoke(fn, ...)
     if type(fn) ~= "function" then return nil end
@@ -36,7 +37,103 @@ local function project(raw, nums, strings, bools)
     for key in string.gmatch(bools, "%S+") do if type(raw[key]) == "boolean" then out[key] = raw[key] end end
     return out
 end
+-- Passive, player-only history. Never depend on selection, an ability, a trial,
+-- or the short-lived, selected-attacker lastIncoming receipt.
+local latch, latchClock, hooksAttached
+local function unitId(value)
+    if type(value)=="string" and #value==17 and value:match("^u%x+$") then return value end
+end
+local function bindSession(value)
+    nonce, epoch = value, epoch+1
+    local p = unitId(invoke(api.Unit.Lookup,"player"))
+    local at = invoke(api.Time.Frame)
+    latchClock = finite(at) and at >= 0 and at or nil
+    latch = {schemaVersion=1, playerId=p, boundAt=latchClock,
+        attackSequence=0, deathSequence=0, engagementSequence=0, deadSequence=0,
+        uncertainSequence=(p and latchClock) and 0 or 1,
+        eventHooksAttached=hooksAttached==true, coverageConfirmed=false}
+end
+local function uncertain()
+    latch.uncertainSequence = latch.uncertainSequence+1
+end
+local function sameGeneration(p, clock)
+    if not latch.playerId or p~=latch.playerId or not latchClock or not finite(clock)
+            or clock<latchClock then
+        uncertain()
+        return false
+    end
+    latchClock = clock
+    return true
+end
+local function playerEvent(kind, event)
+    if not latch then return end
+    local p = unitId(invoke(api.Unit.Lookup,"player"))
+    local now = invoke(api.Time.Frame)
+    if not sameGeneration(p,now) then return end
+    local target = type(event)=="table" and unitId(event.target)
+    if not target then uncertain(); return end
+    if target:lower()~=p:lower() then return end
+    if kind=="death" then
+        latch.deathSequence = latch.deathSequence+1
+        latch.lastDeathClock = now
+        return
+    end
+    -- Absorbed, avoided, environmental and unattributed hits are all hazards.
+    -- This counts notifications, not distinct damage applications.
+    local caster = unitId(event.caster)
+    latch.attackSequence = latch.attackSequence+1
+    latch.lastAttack = {kind=kind,clock=now,caster=caster}
+    if caster and caster:lower()~=p:lower() then
+        if latch.latestAttacker and latch.latestAttacker.caster:lower()~=caster:lower() then
+            latch.previousAttacker = latch.latestAttacker
+        end
+        latch.latestAttacker = {caster=caster,clock=now}
+    end
+end
+local function attachPlayerEvents()
+    hooksAttached = true
+    -- Independent listeners leave the casting recorder and its filters intact.
+    for _,name in ipairs({"Damage","Miss","Immune","Resist","Dodge","Parry","Death","Block","Absorb"}) do
+        local kind = string.lower(name)
+        local event = Event.Combat and Event.Combat[name]
+        if event then
+            local ok, result = pcall(Command.Event.Attach,event,function(_,value)
+                if latch and not pcall(playerEvent,kind,value) then uncertain() end
+            end,"RR2 player hazard "..kind)
+            if not ok or result==false then hooksAttached=false end
+        elseif name~="Block" and name~="Absorb" then
+            hooksAttached=false
+        end
+    end
+end
+local function observePlayer(r)
+    local player = r.player
+    local owner = sameGeneration(r.playerId,r.clock)
+    if not owner or type(player)~="table"
+            or r.reason=="player-unavailable" or r.reason=="identity-changed"
+            or (player.id and player.id~=latch.playerId) then
+        if owner then uncertain() end
+        latch.playerCombat, latch.playerDead = nil, nil
+        latch.playerCombatObserved, latch.playerDeadObserved = false, false
+        return
+    end
+    if player.combat==true and latch.playerCombat~=true then
+        latch.engagementSequence = latch.engagementSequence+1
+        latch.lastEngagementClock = r.clock
+    end
+    if player.dead==true and latch.playerDead~=true then
+        latch.deadSequence = latch.deadSequence+1
+        latch.lastDeadClock = r.clock
+    end
+    latch.playerCombatObserved = type(player.combat)=="boolean"
+    latch.playerDeadObserved = type(player.dead)=="boolean"
+    latch.playerCombat, latch.playerDead = player.combat, player.dead
+    if not latch.playerCombatObserved then latch.playerCombat=nil end
+    if not latch.playerDeadObserved then latch.playerDead=nil end
+    if not latch.playerCombatObserved or not latch.playerDeadObserved then uncertain() end
+end
 local function clear()
+    latch, latchClock = nil, nil
     nonce, lastClock, nextPublish, cache, sequence, page = nil, nil, nil, nil, 0, 1
     lastEvent,lastPositiveEvent,eventSequence=nil,nil,0
     positives={}
@@ -182,8 +279,10 @@ local function writeFrame(frame)
     RiftReader2SurvivalWire = wire
 end
 function S.Publish(r)
-    if not nonce or type(r) ~= "table" or not finite(r.clock) or r.clock < 0 then return end
+    if not nonce then return end
+    if type(r) ~= "table" or not finite(r.clock) or r.clock < 0 then uncertain(); return end
     if lastClock and r.clock < lastClock then clear(); return end
+    observePlayer(r)
     if nextPublish and r.clock < nextPublish then return end
     lastClock, nextPublish, sequence = r.clock, r.clock+.2, sequence+1
     local p, t = text(r.playerId,128), text(r.targetId,128)
@@ -247,6 +346,8 @@ function S.Publish(r)
             end
         end
     end
+    if frame.status~="observed" then uncertain() end
+    frame.combatLatch = latch
     writeFrame(frame)
 end
 
@@ -283,7 +384,7 @@ local function setup(arg)
             return false,"slot "..i.." setup failed; unbound"
         end
     end
-    nonce=requested; epoch=epoch+1
+    bindSession(requested)
     return true,"bound "..nonce.." epoch="..epoch.." slots="..#ids
 end
 function S.Command(arg)
@@ -301,7 +402,7 @@ function S.Command(arg)
     local verb, value = string.match(arg or "", "^%s*(%w+)%s*(%S*)%s*$")
     if verb == "bind" and #value == 32 and not string.find(value,"[^0-9a-f]") then
         if setupCleanupPending then return false,"repeat setup out of combat to clear previous slots" end
-        if nonce ~= value then clear(); epoch=epoch+1; nonce=value end
+        if nonce ~= value then clear(); bindSession(value) end
         return true,"bound "..nonce.." epoch="..epoch
     elseif verb == "clear" and value == "" then clear(); return true,"cleared"
     elseif verb == "status" and value == "" then
@@ -323,6 +424,7 @@ function S.Command(arg)
 end
 function S.Start(inspect, casting, select, rects, slots, setupAllowed)
     api, model, selectAbility, controls, prepareSlot, canSetup = inspect, casting, select, rects, slots, setupAllowed
+    attachPlayerEvents()
     local list = Command.Slash.Register("rr2surv")
     table.insert(list, {function(a,b)
         local arg = type(b) == "string" and b or type(a) == "string" and a or ""

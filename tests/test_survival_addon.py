@@ -33,8 +33,11 @@ class SurvivalAddonTests(unittest.TestCase):
             "abilityList":{"A01":True}, "legacyAbilities":{}}, recursive=True)
         self.g.Inspect, _ = self.lua.execute(casting.API_FACTORY)(self.st)
         self.g.Event.Combat.Death = self.lua.table()
+        self.load_bundle()
+
+    def load_bundle(self, version="0.4.2"):
         self.private = self.lua.table()
-        metadata = self.lua.table(identifier="RiftReader2Casting", toc=self.lua.table(Version="0.4.2"))
+        metadata = self.lua.table(identifier="RiftReader2Casting", toc=self.lua.table(Version=version))
         for filename in ("model.lua","ability_reference.lua","survival.lua","main.lua"):
             self.lua.execute((PACKAGE / filename).read_text(encoding="utf-8"), metadata, self.private)
         self.lua.execute("""
@@ -58,6 +61,174 @@ class SurvivalAddonTests(unittest.TestCase):
         self.assertLessEqual(len(wire.encode()), 8192)
         self.assertTrue(wire.startswith("RR2SURV1|") and wire.endswith("|ENDRR2SURV1"))
         return json.loads(wire[len("RR2SURV1|"):-len("|ENDRR2SURV1")])
+
+    def hazard(self, kind, **event):
+        self.g.TEST_HANDLERS["RR2 player hazard " + kind](None, self.lua.table(**event))
+
+    def test_passive_hazard_survives_two_unselected_attackers_and_missing_caster(self):
+        from scripts.survival_live import decode_frame
+
+        self.load_bundle(version="0.5.1")
+        p, a, b = self.st.playerId, self.st.targetId, "u80000000000000B1"
+        self.st.targetId = None
+        self.st.listError = True
+        self.command("bind " + NONCE)
+        baseline = self.observe(22)["combatLatch"]
+        self.assertEqual((baseline["schemaVersion"], baseline["playerId"], baseline["boundAt"]), (1, p, 21))
+        self.assertTrue(baseline["eventHooksAttached"])
+        self.assertFalse(baseline["coverageConfirmed"])
+        self.assertTrue(baseline["playerCombatObserved"] and baseline["playerDeadObserved"])
+        self.assertFalse(baseline["playerCombat"] or baseline["playerDead"])
+        self.hazard("damage", target=p, caster=a, damage=0)
+        self.st.clock = 23
+        self.st.targetId = a
+        self.hazard("dodge", target=p, caster=b)
+        self.hazard("damage", target=p, caster=b, damage=15)
+        self.st.targetId = None
+        self.st.clock = 24
+        self.hazard("damage", target=p, damage=2)
+        # No HP loss, combat bit or ability configuration in any sampled frame.
+        for tick in range(25, 39):
+            frame = self.observe(tick)
+        self.assertEqual(frame["status"], "observed")
+        self.assertNotIn("targetId", frame)
+        self.assertNotIn("lastIncoming", frame)
+        self.assertEqual(frame["player"]["health"], 100)
+        latch = frame["combatLatch"]
+        self.assertEqual(latch["attackSequence"], 4)
+        self.assertEqual(latch["uncertainSequence"], 0)
+        self.assertEqual(latch["lastAttack"], {"kind": "damage", "clock": 24})
+        self.assertEqual(latch["latestAttacker"], {"caster": b, "clock": 23})
+        self.assertEqual(latch["previousAttacker"], {"caster": a, "clock": 22})
+        wire = self.g.RiftReader2SurvivalWire.encode()
+        self.assertEqual(decode_frame(wire, NONCE, p)["frame"]["combatLatch"], latch)
+
+    def test_mitigated_attempts_latch_but_unrelated_events_do_not(self):
+        p, t = self.st.playerId, self.st.targetId
+        self.command("bind " + NONCE)
+        self.hazard("damage", target=t, caster=p, damage=15)
+        self.hazard("death", target=t)
+        self.assertEqual(self.observe(22)["combatLatch"]["attackSequence"], 0)
+        for i, kind in enumerate(("miss", "immune", "resist", "dodge", "parry"), 1):
+            self.hazard(kind, target=p, caster=t)
+            latch = self.observe(22 + i)["combatLatch"]
+            self.assertEqual(latch["attackSequence"], i)
+            self.assertEqual(latch["lastAttack"]["kind"], kind)
+            self.assertEqual(latch["deathSequence"], 0)
+        self.hazard("damage", target=p, caster=p)
+        latch = self.observe(29)["combatLatch"]
+        self.assertEqual(latch["attackSequence"], 6)
+        self.assertEqual(latch["latestAttacker"]["caster"], t)
+        self.assertNotIn("previousAttacker", latch)
+
+    def test_combat_and_death_edges_remain_after_recovery(self):
+        self.command("bind " + NONCE)
+        self.observe(22)
+        unit = self.st.units[self.st.playerId]
+        unit.combat = True
+        self.observe(22.125)  # Readout advances before the next 200 ms wire publish.
+        unit.combat = False
+        self.assertEqual(self.observe(22.5)["combatLatch"]["engagementSequence"], 1)
+        unit.combat = True
+        self.observe(23)
+        self.hazard("death", target=self.st.playerId)
+        unit.dead = True
+        self.observe(24)
+        self.observe(25)
+        unit.combat = unit.dead = False
+        latch = self.observe(40)["combatLatch"]
+        self.assertEqual((latch["deathSequence"], latch["deadSequence"]), (1, 1))
+        self.assertEqual((latch["lastDeathClock"], latch["lastDeadClock"]), (23, 24))
+        self.assertEqual((latch["engagementSequence"], latch["lastEngagementClock"]), (2, 23))
+        self.assertFalse(latch["playerCombat"] or latch["playerDead"])
+
+    def test_missing_detail_and_unassignable_events_are_sticky_uncertainty(self):
+        self.command("bind " + NONCE)
+        p = self.st.playerId
+        self.hazard("damage", caster=self.st.targetId)
+        self.hazard("death", target="bad")
+        self.st.lookupError = True
+        self.hazard("damage", target=p)
+        self.st.lookupError = False
+        self.st.clockError = True
+        self.hazard("miss", target=p)
+        self.st.clockError = False
+        self.st.units[p].combat = self.st.units[p].dead = None
+        latch = self.observe(22)["combatLatch"]
+        self.assertFalse(latch["playerCombatObserved"] or latch["playerDeadObserved"])
+        self.assertNotIn("playerCombat", latch)
+        self.assertNotIn("playerDead", latch)
+        self.assertEqual(latch["uncertainSequence"], 5)
+        self.st.units[p].combat = self.st.units[p].dead = False
+        self.st.playerId = self.st.targetId
+        self.hazard("damage", target=self.st.playerId)
+        self.st.playerId = p
+        latch = self.observe(23)["combatLatch"]
+        self.assertEqual(latch["uncertainSequence"], 6)
+        self.assertEqual((latch["attackSequence"], latch["deathSequence"]), (0, 0))
+
+    def test_regressed_event_clock_and_failed_bind_identity_cannot_reset_to_clear(self):
+        self.command("bind " + NONCE)
+        p = self.st.playerId
+        self.observe(22)
+        self.st.clock = 21.5
+        self.hazard("damage", target=p)
+        latch = self.observe(23)["combatLatch"]
+        self.assertEqual((latch["attackSequence"], latch["uncertainSequence"]), (0, 1))
+        self.st.lookupError = True
+        self.command("bind " + "d" * 32)
+        self.st.lookupError = False
+        latch = self.observe(24)["combatLatch"]
+        self.assertNotIn("playerId", latch)
+        self.assertGreater(latch["uncertainSequence"], 0)
+        self.assertFalse(latch["playerCombatObserved"])
+        self.assertIsNone(self.observe(20))
+
+    def test_hazard_is_scoped_to_nonce_and_reload(self):
+        p = self.st.playerId
+        self.hazard("damage", target=p)
+        self.assertIsNone(self.observe(22))
+        self.command("bind " + NONCE)
+        self.hazard("damage", target=p)
+        self.command("bind " + NONCE)
+        self.assertEqual(self.observe(23)["combatLatch"]["attackSequence"], 1)
+        self.command("bind " + "a" * 32)
+        frame = self.observe(24)
+        self.assertEqual((frame["epoch"], frame["combatLatch"]["attackSequence"]), (2, 0))
+        self.hazard("death", target=p)
+        self.assertEqual(self.observe(25)["combatLatch"]["deathSequence"], 1)
+        self.load_bundle()
+        self.assertIsNone(self.observe(26))
+        self.command("bind " + "b" * 32)
+        frame = self.observe(27)
+        self.assertEqual((frame["sessionId"], frame["epoch"], frame["sequence"]), ("b" * 32, 1, 1))
+        self.assertEqual((frame["combatLatch"]["boundAt"], frame["combatLatch"]["deathSequence"]), (26, 0))
+
+    def test_missing_or_rejected_hooks_do_not_claim_coverage(self):
+        self.g.Event.Combat.Death = None
+        self.load_bundle()
+        self.command("bind " + NONCE)
+        latch = self.observe(22)["combatLatch"]
+        self.assertFalse(latch["eventHooksAttached"])
+        self.assertFalse(latch["coverageConfirmed"])
+        self.g.Event.Combat.Death = self.lua.table()
+        self.g.Event.Combat.Block = self.lua.table()
+        self.g.Event.Combat.Absorb = self.lua.table()
+        self.lua.execute("""
+            local attach=Command.Event.Attach
+            Command.Event.Attach=function(e,h,label)
+                if label=="RR2 player hazard damage" then error("test attachment failure") end
+                return attach(e,h,label)
+            end
+        """)
+        self.load_bundle()
+        self.command("bind " + "c" * 32)
+        self.hazard("block", target=self.st.playerId)
+        self.hazard("absorb", target=self.st.playerId)
+        latch = self.observe(23)["combatLatch"]
+        self.assertEqual(latch["attackSequence"], 2)
+        self.assertFalse(latch["eventHooksAttached"])
+        self.assertFalse(latch["coverageConfirmed"])
 
     def test_no_implicit_bind_or_cast_and_shared_secure_mapping(self):
         self.assertIsNone(self.observe(22))
