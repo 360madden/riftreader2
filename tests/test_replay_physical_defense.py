@@ -114,6 +114,12 @@ class ReplayTests(unittest.TestCase):
                 self.result()
             row[k] = old
 
+    def test_identity_method_is_optional_and_strictly_boolean(self):
+        self.assertIsNone(self.result()["localIdentity1182"])
+        self.doc["localIdentity1182"] = True
+        self.assertIs(self.result()["localIdentity1182"], True)
+        self.rejected(self.doc, localIdentity1182=1)
+
     def test_idle_legacy_tail_and_sparse_flags(self):
         del self.doc["defenseEnabled"], self.doc["releasedAtMonotonic"]
         self.push(tail=True)

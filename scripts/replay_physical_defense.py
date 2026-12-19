@@ -435,6 +435,7 @@ def replay(directory, *, expected_coverage_sha256=None):
     check(2 <= len(lines) <= 256 and 1 <= len(doc["inputs"]) <= 256
           and 2 <= len(doc["actions"]) <= 512 and doc["automaticResume"] is False
           and type(doc["stopped"]) is bool and doc["failure"] is None
+          and ("localIdentity1182" not in doc or type(doc["localIdentity1182"]) is bool)
           and ("defenseEnabled" in doc) == ("releasedAtMonotonic" in doc)
           and ("defenseEnabled" not in doc or type(doc["defenseEnabled"]) is bool), "incomplete-window")
     rows = [json.loads(s, object_pairs_hook=live._strict_object) for s in lines]
@@ -460,6 +461,7 @@ def replay(directory, *, expected_coverage_sha256=None):
                 coverageSha256=coverage, coveragePinMatched=expected_coverage_sha256 is not None,
                 sourceIdentitySha256=reports[0]["sourceIdentitySha256"], epoch=reports[0]["epoch"],
                 host=target["hostName"], samples=len(rows), unconsumedTail=len(rows)-consumed,
+                localIdentity1182=doc.get("localIdentity1182"),
                 durationSeconds=rows[-1]["sampledAt"]-rows[0]["startedAt"],
                 acquisitionMs=stats(x["acquisition"]["elapsedMilliseconds"]/1000 for x in rows),
                 hostCadenceMs=stats(b["sampledAt"]-a["sampledAt"] for a, b in pairs),

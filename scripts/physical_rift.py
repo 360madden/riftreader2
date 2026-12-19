@@ -192,6 +192,16 @@ def select_physical(expected_host=None, physical_pid=None):
                 "ownerHost": actual, "reason": str(exc)}
 
 
+def select_for_review(host, pid, *, local_1182):
+    """Choose one fresh selection method. Never retry with a different one."""
+    if type(local_1182) is not bool:
+        raise ValueError("invalid-identity-option")
+    if local_1182:
+        from scripts import physical_identity_1182
+        return physical_identity_1182.select_physical(host, pid)
+    return select_physical(host, pid)
+
+
 def inspect_movement_target(target, *, native_reader=None):
     """Read the native input helper's exact-target inspection without taking ownership."""
     if (not isinstance(target, dict) or not is_local_host(target.get("hostName"))

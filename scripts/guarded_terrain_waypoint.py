@@ -312,6 +312,8 @@ def main(argv=None):
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--session-file", type=Path, required=True)
     parser.add_argument("--coverage-sha256", help="Matched four-band survival scope hint")
+    parser.add_argument("--local-identity-1182", action="store_true",
+                        help="Require two fresh local Win32 identity checks per process selection on build 1182")
     parser.add_argument("--unit-key", type=int, required=True)
     parser.add_argument("--max-health", type=int, required=True)
     parser.add_argument("--zone-id", required=True)
@@ -352,12 +354,12 @@ def main(argv=None):
         target = data.get("target", data)
         session = args.session_file.read_text(encoding="ascii").strip()
         review = verified_review(args.review_dir.absolute(), target, args.reviewed_image_sha256)
-        adapter = GuardedAdapter(target["hostName"], target["processId"])
+        adapter = GuardedAdapter(target["hostName"], target["processId"], local_1182=args.local_identity_1182)
         _check(adapter.target == target and adapter.basis_sha == args.basis_sha256.upper()
                and adapter.unit_key == str(args.unit_key), "changed-calibration-or-target")
         with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
                            physical_rift._native_reader_path().absolute(), review, defend=args.defend,
-                           coverage_sha256=args.coverage_sha256) as window:
+                           coverage_sha256=args.coverage_sha256, local_1182=args.local_identity_1182) as window:
             result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to,
                                damp_lane=args.damp_lane_turn)
         _check(not window.stream.hazardous, "post-action-hazard")

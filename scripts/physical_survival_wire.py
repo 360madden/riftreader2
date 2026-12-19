@@ -207,7 +207,8 @@ def _scan(reader, spans, nonce, player, deadline, *, metrics=None):
 class SurvivalWire:
     """Retain one read-only process handle. Failed reads invalidate the session."""
 
-    def __init__(self, target, session_id, player_id, start_address=None, *, coverage_sha256=None):
+    def __init__(self, target, session_id, player_id, start_address=None, *, coverage_sha256=None,
+                 local_1182=False):
         _require(isinstance(target, dict)
                  and physical_rift.valid_host_name(target.get("hostName"))
                  and physical_rift.is_local_host(target["hostName"])
@@ -223,6 +224,8 @@ class SurvivalWire:
         _require(isinstance(session_id, str) and live.NONCE.fullmatch(session_id), "invalid-session")
         _require(isinstance(player_id, str) and live.UNIT.fullmatch(player_id)
                  and int(player_id[1:], 16), "invalid-player")
+        _require(type(local_1182) is bool, "invalid-identity-option")
+        self._local_1182 = local_1182
         self._target = dict(target)
         self._session, self._player = session_id, player_id
         _require(coverage_sha256 is None or start_address is None and type(coverage_sha256) is str
@@ -262,7 +265,8 @@ class SurvivalWire:
 
     def _pin(self):
         target = self._target
-        selected = physical_rift.select_physical(target["hostName"], target["processId"])
+        selected = physical_rift.select_for_review(target["hostName"], target["processId"],
+                                                   local_1182=self._local_1182)
         _require(selected.get("status") == "ready"
                  and selected.get("ownerHost") == target["hostName"]
                  and selected.get("target") == target, "target-changed")

@@ -515,9 +515,9 @@ def read_waypoints_basis(path):
 class PhysicalAdapter:
     """Fresh epoch-pinned input, with reusable numerical calibration seeds."""
 
-    def __init__(self, host, pid, basis_path=None):
+    def __init__(self, host, pid, basis_path=None, *, local_1182=False):
         self.host, self.pid = host, pid
-        self.selection = physical_rift.select_physical(host, pid)
+        self.selection = physical_rift.select_for_review(host, pid, local_1182=local_1182)
         if self.selection.get("status") != "ready":
             raise WaypointError(self.selection.get("reason", "RIFT unavailable"))
         self.target = self.selection["target"]

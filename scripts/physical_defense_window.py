@@ -257,7 +257,7 @@ class _NativeWindow:
 class DefenseWindow:
     """One foreground owner. Process movement synchronously through the same owner."""
     def __init__(self, target, session_id, key, maximum, root, reader, review, *, defend=False,
-                 coverage_sha256=None):
+                 coverage_sha256=None, local_1182=False):
         self.target, self.key, self.maximum = dict(target), key, maximum
         self.root, self.reader, self.review = root, Path(reader), review
         self.session_id = session_id
@@ -265,6 +265,7 @@ class DefenseWindow:
         _check(type(defend) is bool and type(key) is int and 0 < key < 2**64 and type(maximum) is int
                and maximum > 0 and self.reader.is_file(), "invalid-configuration")
         self.defend = defend
+        self.local_1182 = local_1182
         self.stop = StopSignal(root)
         self.policy = WaypointDefense(target, session_id, self.player_id, maximum, allow_sparse=True)
         self.native = None
@@ -273,7 +274,7 @@ class DefenseWindow:
         self._fresh = None
         self._used = False
         self.stream = SurvivalStream(target, session_id, self.player_id, allow_sparse=True,
-                                     coverage_sha256=coverage_sha256,
+                                     coverage_sha256=coverage_sha256, local_1182=local_1182,
                                      on_hazard=self.stop.release_motion, on_failure=self.stop.set)
 
     def _identify(self):
@@ -293,7 +294,7 @@ class DefenseWindow:
                                          executableSha256=target["executableSha256"].lower(),
                                          hwnd=int(target["windowHandle"], 16)))
         else:
-            selection = physical_rift.select_physical(host, pid)
+            selection = physical_rift.select_for_review(host, pid, local_1182=self.local_1182)
         _check(selection.get("target") == self.target, "changed-target")
         return selected_identity(selection, host, pid)
 
@@ -320,7 +321,7 @@ class DefenseWindow:
 
     def _save(self):
         with (self.root / "receipts.json").open("x", encoding="utf-8") as out:
-            json.dump(dict(target=self.target, playerId=self.player_id,
+            json.dump(dict(target=self.target, playerId=self.player_id, localIdentity1182=self.local_1182,
                            defenseEnabled=self.defend, releasedAtMonotonic=self.release,
                            stopped=self.stop.is_set(), hazardous=self.stream.hazardous,
                            failure=self.stream.failure, inputs=self.native.logs if self.native else [],
