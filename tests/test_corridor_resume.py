@@ -1,5 +1,6 @@
 """Interrupt and resume the entire Watch-to-plaza model. No live adapters or inputs."""
 from dataclasses import replace
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -7,10 +8,10 @@ from unittest.mock import patch
 
 from scripts import physical_waypoints as app
 from scripts.movement_controller import Position
-from scripts.waypoint_corridor import assemble
+from scripts.waypoint_corridor import assemble, substitute
 from scripts.waypoint_playback import play_route
 from scripts.waypoint_progress import ProgressError, RouteProgress
-from tests.test_waypoint_corridor import project, route
+from tests.test_waypoint_corridor import FIXTURE, project, route
 from tests.test_waypoint_long_routes import Clock, SimStop, WestModel
 
 
@@ -55,16 +56,20 @@ class CorridorModel(WestModel):
 
 
 class CorridorResumeTests(unittest.TestCase):
-    def exercise(self, direction):
+    def exercise(self, direction, *, east=False):
         clock = Clock()
         stop = SimStop(clock)
         self.enterContext(patch.object(app.time, "monotonic", clock.monotonic))
         self.enterContext(patch.object(app.time, "sleep", clock.sleep))
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "checkpoint.json"
 
-        review = assemble(route())
+        doc, bounds = route(), None
+        if east:
+            doc = substitute(doc, json.loads((FIXTURE.parent / "watch_east_detour.json").read_bytes()))
+            bounds = app.ArrivalBounds.independent_reads(horizontal_error=.010, height_error=.020326)
+        review = assemble(doc)
         points = review["pointsXYZ"]
-        self.assertEqual(209, len(points))
+        self.assertEqual(251 if east else 209, len(points))
         self.assertTrue(review["simulationOnly"])
         self.assertFalse(review["executionEligible"])
         reverse = direction == "reverse"
@@ -100,7 +105,7 @@ class CorridorResumeTests(unittest.TestCase):
         def play(resume):
             return play_route(sim, document, stop, emit, runner=app.run_route,
                               checkpoint=path, direction=direction, resume=resume,
-                              face_waypoints=True, height_aware=True)
+                              face_waypoints=True, height_aware=True, arrival_bounds=bounds)
 
         transitions = {
             "watch-exit": ("stop", app.Stopped, "current pulse released"),
@@ -172,6 +177,33 @@ class CorridorResumeTests(unittest.TestCase):
 
     def test_reverse_stop_feedback_failures_and_recovery(self):
         self.exercise("reverse")
+
+    def test_east_detour_recovers_in_both_directions_with_error_bounds(self):
+        for direction in ("forward", "reverse"):
+            with self.subTest(direction=direction):
+                self.exercise(direction, east=True)
+
+    def test_bounded_resume_realigns_before_moving_from_a_saved_pose(self):
+        clock = Clock()
+        self.enterContext(patch.object(app.time, "monotonic", clock.monotonic))
+        self.enterContext(patch.object(app.time, "sleep", clock.sleep))
+        stop = SimStop(clock)
+        sim = CorridorModel([[0, 10, 0], [0, 10, 1]], stop)
+        sim.bearing = 3.61
+        doc = dict(waypoints=[["Start", 0, 0], ["End", 0, 1]], heights=[10, 10])
+        cursor = RouteProgress(doc, identity=sim.binding["runtimeIdentity"])
+        cursor.begin(dict(x=0, y=10, z=0))
+        cursor.confirm_arrival(0, cursor.ordered_points[0])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "cursor.json"
+            cursor.save(path)
+            bounds = app.ArrivalBounds.independent_reads(horizontal_error=.01, height_error=.020326)
+            _, finished = play_route(sim, doc, stop, lambda _: None, runner=app.run_route,
+                                     checkpoint=path, resume=True, height_aware=True, arrival_bounds=bounds)
+            self.assertEqual(finished.next_index, 2)
+            self.assertEqual(sim.calls[0][0].key, "d")
+            self.assertEqual(sim.calls[1][0].key, "w")
+
 
 
 if __name__ == "__main__":

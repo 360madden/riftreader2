@@ -123,7 +123,15 @@ def validate_checkpoint_scope(document, cursor):
 
 def play_route(adapter, document, stop, emit, *, runner, checkpoint,
                direction="forward", resume=False, face_waypoints=True,
-               height_aware=False, approach_start=False, pass_through=False):
+               height_aware=False, approach_start=False, pass_through=False, arrival_bounds=None):
+    # Bounded pulse replay is opt-in. Native continuous passage has its own
+    # receipt protocol and cannot consume these per-pulse limits.
+    radial = vertical = 0.
+    if arrival_bounds is not None:
+        from scripts.physical_waypoints import ArrivalBounds
+        if not isinstance(arrival_bounds, ArrivalBounds) or not height_aware or pass_through:
+            raise ProgressError("Arrival bounds require height-aware pulse playback")
+        radial, vertical = arrival_bounds.horizontal_error, arrival_bounds.height_error
     identity = adapter.binding["runtimeIdentity"]
     validate_playback_document(document, identity)
     adopted = "candidateAdoption" in document
@@ -219,14 +227,15 @@ def play_route(adapter, document, stop, emit, *, runner, checkpoint,
             if (event.get("name"), goal["x"], goal["z"]) != expected:
                 raise ProgressError("Runner arrival does not match the route cursor")
             actual = _position(event.get("position"))
-            if math.hypot(actual["x"]-expected[1], actual["z"]-expected[2]) > (.50 if passed else .30) + 1e-9:
+            if math.hypot(actual["x"]-expected[1], actual["z"]-expected[2]) + radial > (.50 if passed else .30) + 1e-9:
                 raise ProgressError("Settled position is outside the waypoint arrival radius")
             heights = document.get("heights")
             if heights is not None:
                 original_index = (cursor.next_index if direction == "forward" else
                                   len(cursor.ordered_points)-1-cursor.next_index)
                 y = heights[original_index]
-                if y is not None and ("y" not in actual or abs(actual["y"]-y) > 1):
+                limit = .50 if arrival_bounds is not None else 1.
+                if y is not None and ("y" not in actual or abs(actual["y"]-y) + vertical > limit + 1e-9):
                     raise ProgressError("Settled waypoint is on a different height")
             # Pulse and continuous runners use different receipts. Every
             # supplied release claim must agree before saving any arrival.
@@ -253,6 +262,8 @@ def play_route(adapter, document, stop, emit, *, runner, checkpoint,
         emit(dict(event, nextWaypoint=cursor.next_index, waypointCount=len(cursor.ordered_points)))
 
     options = {"face_waypoints": face_waypoints, "entry_check": enter}
+    if arrival_bounds is not None:
+        options.update(arrival_bounds=arrival_bounds, resumed_alignment=bool(resume and face_waypoints))
     if pass_through:
         kinds = cursor.kinds if direction == "forward" else list(reversed(cursor.kinds))
         options["point_kinds"] = kinds[cursor.next_index:]

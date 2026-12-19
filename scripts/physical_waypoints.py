@@ -292,6 +292,7 @@ class TripBudget:
     pulses: int = 0
     hold_ms: int = 0
     walk_yaw_varied: bool = False
+    resumed_alignment: bool = False
 
     def check(self, action=None):
         if time.monotonic() - self.started > MAX_TRIP_SECONDS:
@@ -681,7 +682,7 @@ def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=
         if budget is not None:
             budget.check()
         action = choose_turn(current.bearing, target, rates,
-                             trim=budget is not None and budget.walk_yaw_varied)
+                             trim=budget is not None and (budget.walk_yaw_varied or budget.resumed_alignment))
         if action is None:
             return current, actions
         if stop.is_set():
@@ -930,7 +931,8 @@ def selected_route_heights(document, indices, selected):
 
 
 def run_route(adapter, points, stop, emit=lambda event: None, *, face_waypoints=False,
-              entry_check=None, goal_heights=None, arrival_bounds=ArrivalBounds()):
+              entry_check=None, goal_heights=None, arrival_bounds=ArrivalBounds(),
+              resumed_alignment=False):
     """Follow a bounded route using <=4-unit intermediate targets.
 
     The original controller's six-action, 900-ms, 12-second and corridor limits
@@ -952,7 +954,10 @@ def run_route(adapter, points, stop, emit=lambda event: None, *, face_waypoints=
         planned = route_length(current.position.x, current.position.z, points)
         if planned > MAX_ROUTE_DISTANCE:
             raise WaypointError(f"Route exceeds {MAX_ROUTE_DISTANCE:g} world units; choose a shorter route")
-        budget = TripBudget(time.monotonic())
+        # A restart has lost the previous trip's drift observations. During
+        # bounded recovery aim inside the existing four-degree stop limit
+        # even before a new walk pulse has supplied evidence of yaw drift.
+        budget = TripBudget(time.monotonic(), resumed_alignment=resumed_alignment)
         results = []
         movement_started = False
         for (label, px, pz), height in zip(points, heights):
