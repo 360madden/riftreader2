@@ -95,7 +95,7 @@ public sealed class MoveKeyXyzTraceTests
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var drain = trace.StopAsync();
         Assert.False(drain.IsCompleted);
-        pending.SetResult(Point(10));
+        pending.SetResult(Point(10) with { CaptureAttempts = 2 });
         await drain;
         Assert.Equal(2, count);
         var feedback = CompareXyz(first, Point(100));
@@ -108,6 +108,7 @@ public sealed class MoveKeyXyzTraceTests
         var encoded = JsonSerializer.SerializeToElement(receipt, JsonSerializerOptions.Web);
         Assert.Equal("rr2.move-key-xyz-trace/1", encoded.GetProperty("schema").GetString());
         Assert.Equal("42", encoded.GetProperty("samples")[0].GetProperty("unitKey").GetString());
+        Assert.Equal(2, encoded.GetProperty("samples")[0].GetProperty("captureAttempts").GetInt32());
         Assert.False(encoded.GetProperty("gameResponseVerified").GetBoolean());
     }
 

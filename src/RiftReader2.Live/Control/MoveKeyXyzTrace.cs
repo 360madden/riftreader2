@@ -10,7 +10,7 @@ namespace RiftReader2.Live.Control;
 internal sealed class MoveKeyXyzTrace : IAsyncDisposable
 {
     internal sealed record Sample(DateTimeOffset StartedAtUtc, DateTimeOffset CompletedAtUtc,
-        string UnitKey, float X, float Y, float Z, string Phase);
+        string UnitKey, float X, float Y, float Z, string Phase, int CaptureAttempts = 1);
     internal sealed record Receipt(string Status, string? Reason, Sample[] Samples)
     {
         public string Schema => "rr2.move-key-xyz-trace/1";
@@ -95,6 +95,7 @@ internal sealed class MoveKeyXyzTrace : IAsyncDisposable
             return new("unavailable", error ?? "No verified trace window.", []);
         return new("candidate", null, readings.Select(r => new Sample(
             r.Point.StartedAtUtc, r.Point.CompletedAtUtc, r.Point.UnitKey,
-            r.Point.X, r.Point.Y, r.Point.Z, Phase(r.Point, r.Begin, r.End, down, up))).ToArray());
+            r.Point.X, r.Point.Y, r.Point.Z, Phase(r.Point, r.Begin, r.End, down, up),
+            r.Point.CaptureAttempts)).ToArray());
     }
 }

@@ -155,7 +155,7 @@ internal static class MoveKeyCommand
 
     internal sealed record XyzSample(
         DateTimeOffset StartedAtUtc, DateTimeOffset CompletedAtUtc,
-        string UnitKey, float X, float Y, float Z);
+        string UnitKey, float X, float Y, float Z, int CaptureAttempts = 1);
 
     internal sealed record XyzDelta(double X, double Y, double Z);
 
@@ -614,7 +614,7 @@ internal static class MoveKeyCommand
         await using var session = sharedSession ? await WindowsNativeMemorySession.OpenAsync(
             options.Pid, startTicks, sha, pin, token) : null;
         await using var trace = !options.TraceXyz || session is null ? null : new MoveKeyXyzTrace(
-            () => ReadXyzAsync(session, token), token);
+            () => ReadXyzAsync(session, token, tracing: true), token);
         var before = trace is not null ? await trace.Before : options.MeasureXyz
             ? await CaptureXyzAsync(options.Pid, startTicks, sha, token) : null;
         var beforePose = options.MeasureActorPose
@@ -816,17 +816,19 @@ internal static class MoveKeyCommand
     }
 
     private static async Task<XyzSample> ReadXyzAsync(
-        IReadOnlyNativeMemorySession session, CancellationToken token)
+        IReadOnlyNativeMemorySession session, CancellationToken token, bool tracing = false)
     {
         token.ThrowIfCancellationRequested();
         var started = DateTimeOffset.UtcNow;
-        var owned = CurrentBuildPositionCandidateReader.ReadOwned(session);
+        var (owned, attempts) = tracing
+            ? CurrentBuildPositionCandidateReader.ReadStableTracePoint(session, token, TimeProvider.System)
+            : (CurrentBuildPositionCandidateReader.ReadOwned(session), 1);
         var invalidated = await session.RevalidateAsync(token);
         if (invalidated is not null)
             throw new InvalidDataException("Native XYZ process identity changed: " + invalidated);
         var completed = DateTimeOffset.UtcNow;
         return new XyzSample(started, completed, owned.UnitKeyText,
-            owned.Position.X, owned.Position.Y, owned.Position.Z);
+            owned.Position.X, owned.Position.Y, owned.Position.Z, attempts);
     }
 
     private static async Task<CurrentBuildActorPoseCandidate> CaptureActorPoseAsync(

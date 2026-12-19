@@ -206,13 +206,43 @@ internal static class CurrentBuildPositionCandidateReader
         ReadOwned(session, resolveOwner).Position;
 
     internal static CurrentBuildOwnedPosition ReadOwned(IReadOnlyNativeMemorySession session) =>
-        ReadOwned(session, source =>
+        ReadOwned(session, ResolveOwner);
+
+    private static CurrentBuildPositionOwnerSnapshot ResolveOwner(IReadOnlyNativeMemorySession source)
+    {
+        var owner = CurrentBuildPlayerLookup.Resolve(source);
+        return new(owner.PlayerKey, owner.EntityAddress,
+            owner.ResolveComponent(CurrentBuildPlayerLookup.PositionIndexRvaFor(source.Identity.ExecutableSha256)),
+            owner.VerifyUnchanged);
+    }
+
+    // During movement a simulation update can split a read. Discard that whole
+    // sample. Keep the same verified lookup and component for every attempt.
+    // Only the XYZ comparison may defer failure; never retry a key press.
+    internal static (CurrentBuildOwnedPosition Point, int Attempts) ReadStableTracePoint(
+        IReadOnlyNativeMemorySession session, CancellationToken token, TimeProvider clock)
+    {
+        var identity = session.Identity;
+        CurrentBuildPositionOwnerSnapshot? owner = null;
+        var start = clock.GetTimestamp();
+        var budget = TimeSpan.FromMilliseconds(20);
+        for (var attempt = 1; ; attempt++)
         {
-            var owner = CurrentBuildPlayerLookup.Resolve(source);
-            return new(owner.PlayerKey, owner.EntityAddress,
-                owner.ResolveComponent(CurrentBuildPlayerLookup.PositionIndexRvaFor(source.Identity.ExecutableSha256)),
-                owner.VerifyUnchanged);
-        });
+            token.ThrowIfCancellationRequested();
+            if (attempt > 1 && clock.GetElapsedTime(start) >= budget)
+                throw new InvalidDataException("Moving XYZ reacquisition exceeded 20 ms.");
+            var check = new PosePayloadCheck();
+            var point = ReadOwned(session, source => owner ??= ResolveOwner(source), check);
+            token.ThrowIfCancellationRequested();
+            if (session.Identity != identity) throw new InvalidDataException("Moving XYZ identity changed.");
+            var expired = clock.GetElapsedTime(start) >= budget;
+            if (attempt > 1 && expired)
+                throw new InvalidDataException("Moving XYZ reacquisition exceeded 20 ms.");
+            if (check.ChangedField is null) return (point, attempt);
+            if (check.ChangedField != "entity XYZ" || attempt >= 3 || expired)
+                throw new InvalidDataException($"Moving XYZ unstable after {attempt} attempt(s).");
+        }
+    }
 
     internal static CurrentBuildOwnedPosition ReadOwned(IReadOnlyNativeMemorySession session,
         Func<IReadOnlyNativeMemorySession, CurrentBuildPositionOwnerSnapshot> resolveOwner,
@@ -250,8 +280,12 @@ internal static class CurrentBuildPositionCandidateReader
         if (session.Identity != identity) throw new InvalidDataException("Position process identity changed.");
         CurrentBuildPlayerLookup.RequireSame(
             CurrentBuildPlayerLookup.Exact(session, component, 8), valueRaw.AsSpan(0, 8).ToArray());
-        PosePayloadCheck.Verify(
-            CurrentBuildPlayerLookup.Exact(session, checked(component + 0x48), 12), xyzBytes, "entity XYZ", check);
+        var repeated = CurrentBuildPlayerLookup.Exact(session, checked(component + 0x48), 12);
+        if (check is not null && (!float.IsFinite(BinaryPrimitives.ReadSingleLittleEndian(repeated))
+            || !float.IsFinite(BinaryPrimitives.ReadSingleLittleEndian(repeated.AsSpan(4)))
+            || !float.IsFinite(BinaryPrimitives.ReadSingleLittleEndian(repeated.AsSpan(8)))))
+            throw new InvalidDataException("Native position recheck is nonfinite.");
+        PosePayloadCheck.Verify(repeated, xyzBytes, "entity XYZ", check);
         CurrentBuildPlayerLookup.RequireSame(
             CurrentBuildPlayerLookup.Exact(session, checked(component + 0x10), 8),
             valueRaw.AsSpan(0x10, 8).ToArray());

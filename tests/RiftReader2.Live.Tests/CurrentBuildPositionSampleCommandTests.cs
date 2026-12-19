@@ -20,6 +20,50 @@ public sealed class CurrentBuildPositionSampleCommandTests
     private const ulong BucketCount = 681;
 
     [Fact]
+    public void MovingTraceDiscardsSplitXyzAndReportsOnlyRevalidatedPoint()
+    {
+        var session = Fixture();
+        var next = session.Get(Position, 0x110);
+        BinaryPrimitives.WriteSingleLittleEndian(next.AsSpan(0x48), 7181.84f);
+        session.Set(Position + 0x48, next.AsSpan(0x48, 12).ToArray());
+        session.ReplaceAfterFirstRead(Position, 0x110, next);
+        var (point, attempts) = CurrentBuildPositionCandidateReader.ReadStableTracePoint(
+            session, default, new TraceClock(1));
+        Assert.Equal(2, attempts);
+        Assert.Equal(7181.84f, point.Position.X);
+        Assert.Equal(Key, point.UnitKey);
+        Assert.Equal(2, session.FullPositions);
+    }
+
+    [Theory]
+    [InlineData("owner", 1)]
+    [InlineData("nonfinite", 1)]
+    [InlineData("deadline", 1)]
+    [InlineData("cancel", 0)]
+    [InlineData("unstable", 3)]
+    public void MovingTraceNeverRecoversOtherFailuresOrRepeatsIndefinitely(string reason, int reads)
+    {
+        var session = Fixture();
+        session.ChangeOwnerKeyOnFinalXyzRead = reason == "owner";
+        var second = new byte[12];
+        if (reason == "nonfinite") BinaryPrimitives.WriteSingleLittleEndian(second, float.NaN);
+        session.Set(Position + 0x48, second);
+        var token = new CancellationToken(reason == "cancel");
+        var clock = new TraceClock(reason == "deadline" ? 20 : 1);
+        void Read() => CurrentBuildPositionCandidateReader.ReadStableTracePoint(session, token, clock);
+        if (token.IsCancellationRequested) Assert.Throws<OperationCanceledException>(Read);
+        else Assert.Throws<InvalidDataException>(Read);
+        Assert.Equal(reads, session.FullPositions);
+    }
+
+    private sealed class TraceClock(int step) : TimeProvider
+    {
+        private long now;
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp() => now += step;
+    }
+
+    [Fact]
     public void ReadsExactBuildPlayerComponentAndFiniteXyz()
     {
         var session = Fixture();
@@ -612,6 +656,7 @@ public sealed class CurrentBuildPositionSampleCommandTests
             123, 456, @"C:\RIFT_TRANSFER\RIFT\rift_x64.exe",
             CurrentBuildPositionSampleCommand.GameSha256, ModuleBase, 64 * 1024 * 1024);
         public int Calls { get; private set; }
+        public int FullPositions { get; private set; }
         public bool Disposed { get; private set; }
         public bool ChangeOwnerKeyOnFinalXyzRead { get; set; }
 
@@ -624,6 +669,7 @@ public sealed class CurrentBuildPositionSampleCommandTests
         public NativeReadResult Read(ulong address, int length)
         {
             Calls++;
+            if (address == Position && length == 0x110) FullPositions++;
             var key = (address, length);
             var n = reads.TryGetValue(key, out var seen) ? seen : 0;
             reads[key] = n + 1;
