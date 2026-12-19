@@ -520,6 +520,52 @@ class ReplayTests(unittest.TestCase):
         self.rejected(self.rows[-1]["acquisition"]["scope"], coverageSha256="FA"*32, spanCount=True,
                       bytesPerScan=replay.source.MAX_SCOPE-1, mode="discovered")
 
+    def packed(self, **changes):
+        scope = dict(mode="packed", discoveredBands=39, readableBands=64, adjacentBands=25,
+                     discoveryExhausted=True, spanCount=11, bandBytes=1024*1024,
+                     bytesPerScan=64*1024*1024)
+        scope.update(changes)
+        for row in self.rows:
+            row["acquisition"]["scope"] = scope.copy()
+
+    def test_packed_large_scope_without_hint_keeps_motion_checks(self):
+        self.stage()
+        self.packed()
+        self.rows[0]["acquisition"]["matchingBands"] = 39
+        result = self.result()
+        self.assertEqual(result["status"], "consistent")
+        self.assertIsNone(result["coverageSha256"])
+        self.assertFalse(result["coveragePinMatched"] or result["movementAuthorized"])
+        self.assertTrue(result["movement"]["deliveries"][0]["followingNativeTickObserved"])
+        with self.assertRaises(ValueError):
+            replay.replay(self.root, expected_coverage_sha256="AF"*32)
+        self.rejected(self.rows[0]["acquisition"], matchingBands=65)
+        self.rejected(self.rows[-1]["acquisition"]["scope"], spanCount=10, mode="compact")
+        self.packed(readableBands=39, adjacentBands=0, bytesPerScan=39*1024*1024)
+        self.assertEqual(self.result()["status"], "consistent")
+        self.packed(discoveredBands=64, adjacentBands=0)
+        self.assertEqual(self.result()["status"], "consistent")
+
+    def test_packed_scope_rejects_relabeling_overbudget_and_invalid_metadata(self):
+        mib = 1024*1024
+        for change in (dict(mode="compact"), dict(mode="compact", bandBytes=8*mib),
+                       dict(mode="discovered"), dict(mode="rediscovered"), dict(bandBytes=8*mib),
+                       dict(bandBytes=float(mib)), dict(discoveredBands=0), dict(discoveredBands=True),
+                       dict(discoveredBands=65), dict(readableBands=65, adjacentBands=26),
+                       dict(readableBands=38, adjacentBands=0), dict(adjacentBands=24),
+                       dict(bytesPerScan=64*mib+1), dict(bytesPerScan=3),
+                       dict(readableBands=39, adjacentBands=0, bytesPerScan=39*mib+1),
+                       dict(spanCount=0), dict(spanCount=1025), dict(discoveryExhausted=1),
+                       dict(coverageSha256="AF"*32), dict(coverageSha256=None), dict(flankBytes=0)):
+            self.packed(**change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.result()
+        self.packed()
+        for row in self.rows:
+            del row["acquisition"]["scope"]["discoveryExhausted"]
+        with self.assertRaises(ValueError):
+            self.result()
+
     def test_rediscovered_requires_complete_consistent_bounded_scope(self):
         self.rediscovered(discoveredBands=1, readableBands=2, adjacentBands=1,
                           bytesPerScan=replay.source.BAND, spanCount=2)

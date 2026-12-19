@@ -76,15 +76,17 @@ def _coverage(scope, expected):
     mode = scope["mode"]
     seeds, bands = scope["discoveredBands"], scope["readableBands"]
     size = scope["bytesPerScan"]
-    if mode == "compact":
+    if mode in ("compact", "packed"):
+        width = source.PACKED_BAND if mode == "packed" else source.COMPACT_BAND
+        limit = source.MAX_SCOPE // width
         check(set(scope) == {"mode", "bandBytes", "discoveredBands", "discoveryExhausted",
                              "readableBands", "adjacentBands", "spanCount", "bytesPerScan"}
               and expected is None and type(scope["discoveryExhausted"]) is bool
-              and integer(scope["bandBytes"], source.COMPACT_BAND, source.COMPACT_BAND)
-              and integer(seeds, 1, 8) and integer(bands, seeds, 8)
-              and integer(size, 1, min(source.MAX_SCOPE, bands*source.COMPACT_BAND))
-              and integer(scope["adjacentBands"], 0, 7) and scope["adjacentBands"] == bands-seeds
-              and integer(scope["spanCount"], 1, min(1024, size)), "invalid-compact-scope")
+              and integer(scope["bandBytes"], width, width)
+              and integer(seeds, 1, limit) and integer(bands, seeds, limit)
+              and integer(size, 1, min(source.MAX_SCOPE, bands*width))
+              and integer(scope["adjacentBands"], 0, limit-1) and scope["adjacentBands"] == bands-seeds
+              and integer(scope["spanCount"], 1, min(1024, size)), f"invalid-{mode}-scope")
         return None
     check(mode in ("discovered", "rediscovered") and integer(scope["bandBytes"], source.BAND, source.BAND)
           and integer(seeds, 1, 4) and integer(bands, seeds, 4 if mode == "rediscovered" else 3*seeds)
