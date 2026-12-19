@@ -363,9 +363,8 @@ class DefenseWindow:
             self.hit = hit
 
     def _drain(self, *, preflight=False):
-        while self.stream.pending():
+        while not self.stream.caught_up(self.last):
             self._next(pending=preflight)
-        self.stream.require_current(self.last)
 
     def _pin(self, receipt, completed):
         self._fresh = (completed, receipt)

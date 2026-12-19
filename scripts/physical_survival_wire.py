@@ -97,6 +97,18 @@ def _locations(reader, nonce, player, start_address, *, metrics=None):
                 else:
                     spans.append((begin, end))
     total = sum(end-begin for begin, end in spans)
+    if total > MAX_SCOPE and count == 3 and max(seeds)-min(seeds) == 2:
+        # Long-lived bindings can fill three consecutive allocation bands.
+        # Keep every seed byte and split the remaining budget equally across
+        # the adjoining edges. Never cut between seeds or follow a moving frame.
+        flank = (MAX_SCOPE-count*BAND)//2
+        lo, hi = min(seeds)*BAND-flank, (max(seeds)+1)*BAND+flank
+        spans = [(max(begin, lo), min(end, hi)) for begin, end in spans
+                 if begin < hi and end > lo]
+        covered = {band for band in bands if any(begin < (band+1)*BAND and end > band*BAND
+                                                for begin, end in spans)}
+        total = sum(end-begin for begin, end in spans)
+        metrics.update(flankBytes=flank)
     metrics.update(readableBands=len(covered), adjacentBands=len(covered-seeds),
                    spanCount=len(spans), bytesPerScan=total)
     _require(seeds <= covered and 0 < len(spans) <= 1024, "invalid-discovered-scope")

@@ -192,6 +192,19 @@ class WireTests(unittest.TestCase):
                 self.assertEqual(reader.scope["bytesPerScan"], expected*scanner.BAND)
                 self.assertEqual(reader.scope["discoveredBands"], 2)
 
+    def test_three_contiguous_seeds_keep_every_seed_and_both_edges_under_budget(self):
+        region = self.open.return_value = Bands()
+        region.publish(1, sample(11, 40.2))
+        region.publish(2, sample(12, 40.4))
+        b = scanner.BAND
+        with patch.object(region, "readable_private_regions", side_effect=[
+                region.readable_private_regions(), [(START-b, START+4*b)]]):
+            with self.consumer() as reader:
+                self.assertEqual(reader._spans, [(START-b//2, START+3*b+b//2)])
+                self.assertEqual(reader.scope["bytesPerScan"], 64*1024*1024)
+                self.assertEqual(reader.scope["flankBytes"], b//2)
+                self.assertEqual(reader.scope["adjacentBands"], 2)
+
     def test_discovery_still_rejects_more_than_four_independent_seeds(self):
         region = self.open.return_value = Bands()
         region.slots[START+3*scanner.BAND] = bytearray(len(region.data))

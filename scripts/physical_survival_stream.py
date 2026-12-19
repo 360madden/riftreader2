@@ -248,6 +248,13 @@ class SurvivalStream:
             self._fresh(row)
             _require(self._count == len(self._rows) and not row.report["baseline"], "not-current")
 
+    def caught_up(self, row):
+        """Atomically check freshness and backlog while draining, before any dispatch."""
+        with self._guarded():
+            self._fresh(row)
+            _require(not row.report["baseline"], "not-current")
+            return self._count == len(self._rows)
+
     def mark_release(self, released_at, ability_id):
         """Use the observed release receipt time before consuming any buffered rows."""
         with self._guarded():
