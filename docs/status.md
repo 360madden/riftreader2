@@ -1,5 +1,32 @@
 # Current status
 
+**2026-12-19 · LEGION · Supervised Silverwood movement feedback on build 1182**
+
+After a logout the same process and window remained present. The player key disappeared while the window was minimized. Use the read-only motion readiness command below to inspect both states together. A missing key can also mean loading. After login, reacquire the player, window, input state and advancing publisher even if the PID is unchanged.
+
+The first measured experiment returned to the starting area in two separately reviewed steps. The outward S sample requested 210 ms. The local waypoint controller chose W for 111 ms from the new observation to the original measured XYZ. The controller reported arrival after a second released observation, with final XZ error **0.075120**. Each helper confirmed release. A separate readiness check found no held desktop input and three equal positions. This establishes changed endpoints on this short segment only.
+
+| Retained step | Native distance XZ | Lua distance XZ | Maximum horizontal disagreement | Intermediate Lua samples | Maximum modeled height error including 0.010 XZ disk |
+|---|---:|---:|---:|---:|---:|
+| out-03 | 0.652214 | 0.648099 | 0.003581 | 2 | 0.011070 |
+| return-01 | 0.727334 | 0.726398 | 0.003581 | 1 | 0.010222 |
+
+The 50 checked Lua frames include one on the shared terrain edge between faces 10485 and 10506. Both sides fit the historical 0.020327 height comparison. There are gaps between frames. The clocks are independent. Neither movement step has native intermediate samples. The stationary control did not pass the changed-state check. A simultaneous native position burst conflicted with the helper lease and sent no input. Preserve that lease and use separate native bursts bracketing the Telemetry scans.
+
+From the RR2 root on LEGION, substitute a freshly selected PID for the readiness check. The second command replays only saved local files. Repeat with return-01.
+
+```powershell
+$py = '.local/physical-python-link/core/Scripts/python.exe'
+$r = 'artifacts/patch-recovery/patch-20261219-01'
+& $py -B scripts/physical_motion_readiness.py --expected-host LEGION --physical-pid $selectedPID
+$p = "$r/feedback-live-01/out-03"
+& $py -B scripts/replay_physical_motion_feedback.py "$p/zone/summary.json" "$p/before.json" --after "$p/after.json" --pulse "$p/pulse.json" --floor "$r/livecheck-position-01/terrain-6912-3072.obj" --mesh-sha256 9A65B39F40C886AF3DEEF73C63AA68504D43F88FC8275777C0D2AE731E6D19DD
+```
+
+RiftWorld 3803851 recovered source bounds for the 14 spheres and the chair's cylinder and rotated box. The 56 simulated trips retained distinct obstacle clearance above 0.78999 with modeled scaled margins. A separate bridge test in 7432c8f found a possible 0.012317 overlap at placement 384, body 31472, face 283 under combined uncertainty if the serialized 0.05 margin acts as an outward support shell. This is a sensitivity test. Actual collision filters, support contact, and empty or missing components remain unverified. Keep the 0.30 obstacle requirement and STOP on modeled routes. Do not infer bridge or Plaza acceptance from local movement.
+
+The local archive folder is `$r/livecheck-archive-02`. Sources include typed-residual-bounds.json (SHA-256 6EC2518B7474F5234A868229EF695C0A2B15565C7F873FB200643E13FF44B432), bridge-shell-final-full.json (C566DFC9B5AED82942E1B8B3D95712FA4D34346DAB04AEBBCBC323F9DA5DBC47) and local-out.json (9E3E1E320AD69467296D78248C7B2FA0464720FE4C038B6AAD821B3585530068).
+
 **2026-12-19 · LEGION · Western approach to Watch, bridge and Plaza**
 
 The build 1182 position pair at 22:15:37 and 22:15:41 PHT replayed at (7126.477, 870.6081, 3088.1912). The single-face check on face 10506 gives Y residual +0.008713 and a worst absolute residual of 0.0092772 over a 0.010 XZ disk. This is within the conservative historical 0.020327 comparison. It does not measure horizontal accuracy. Three actor samples through 22:28:38 matched the position and player on the same client. Zone candidate `z0000000CB7B53FD7` matches the archived Silverwood mapping. Stationary cached observations cannot establish freshness under movement. No game input or focus change.
