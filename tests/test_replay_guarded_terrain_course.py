@@ -112,6 +112,25 @@ class CourseJoinTests(unittest.TestCase):
             with patch.object(audit, "_stage", side_effect=[first, second]), self.assertRaises(ValueError):
                 audit.replay(NAV, ["stage-leg01", "stage-leg02"])
 
+    def test_shared_watch_lanes_cannot_hide_a_change_of_seam(self):
+        names = ["stage-approach01", "stage-approach02"]
+        for first, second in ((False, True), (True, False), (True, True), (False, False)):
+            rows = [stage(1, 0, 2, 90, 90), stage(2, 2, 4, 90, 90)]
+            for index, (entry, alternate) in enumerate(zip(rows, (first, second)), 1):
+                selection = dict(mode="west", index=index)
+                if alternate:
+                    selection["seamDetour"] = True
+                entry[0]["watchCheckpoint"] = selection
+            with self.subTest(first=first, second=second), patch.object(audit, "_stage", side_effect=rows):
+                if first != second:
+                    with self.assertRaisesRegex(ValueError, "changed Watch course variant"):
+                        audit.replay(NAV, names)
+                else:
+                    report = audit.replay(NAV, names)
+                    self.assertTrue(report["STOP"])
+                    self.assertEqual(["seamDetour" in r["watchCheckpoint"] for r in report["stages"]],
+                                     [first, second])
+
     def test_no_empty_or_path_directed_stages(self):
         for names in ([], ["../stage-leg01"], ["stage-leg01/../other"], ["stage-dry01"]):
             with self.assertRaises(ValueError):

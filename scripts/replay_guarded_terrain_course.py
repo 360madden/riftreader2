@@ -214,7 +214,11 @@ def _interior_lua(folder, claim, doc, review, first_pose_at):
 def _checkpoint(root, start, position, guard, *, lua=None, preinput=()):
     """Independently match the stationary native pose to the selected guide."""
     check("approach" in start, "checkpoint requires approach")
-    rows = checkpoint.checkpoints(root)
+    recorded = start["watchCheckpoint"]
+    check(type(recorded) is dict and ("seamDetour" not in recorded or recorded["seamDetour"] is True),
+          "invalid Watch seam detour")
+    detour = "seamDetour" in recorded
+    rows = checkpoint.checkpoints(root, seam_detour=detour)
     if "watchInterior" in start:
         check(lua is not None and len(preinput) >= 2 and preinput[1] == position,
               "missing interior start evidence")
@@ -228,13 +232,15 @@ def _checkpoint(root, start, position, guard, *, lua=None, preinput=()):
               "changed interior projection")
     else:
         row = checkpoint.locate(rows, position)
-    selected = checkpoint.confirm(row, guard)
-    _same(start["watchCheckpoint"], selected, "changed Watch checkpoint")
+    selected = checkpoint.confirm(row, guard, seam_detour=detour)
+    _same(recorded, selected, "changed Watch checkpoint")
     trimmed = start["laneTurnDamping"] and start["goal"] is not None and selected["maximumForwardMs"] > 100
     check(start.get("entryHeadingTrim") is trimmed, "changed Watch entry trim")
 
 
 def _entry(folder, start, poses, guard, doc, review):
+    check("seamDetour" not in start and ("entryHeadingTrim" not in start or "watchCheckpoint" in start),
+          "missing or misplaced Watch checkpoint")
     anchor = poses[1].position
     if "watchInterior" in start:
         check("watchCheckpoint" in start and "approach" in start, "interior requires Watch approach")
@@ -466,10 +472,17 @@ def replay(directory, stages):
     check(pin == BASIS and isinstance(stages, (tuple, list)) and stages, "missing stages or changed calibration")
 
     rows, previous = [], None
+    watch_detour = None
     for name in stages:
         check(re.fullmatch(r"stage-(?:leg|turn|approach)[0-9]{2,}[a-z0-9-]*", name)
               and not (directory/name).is_symlink(), "invalid stage name")
         row, owner, poses, begin, end = _stage(directory/name, basis, lane)
+        if "watchCheckpoint" in row:
+            # Both variants share the West connectors and final Watch lanes.
+            # Station continuity alone would miss a switch on those stages.
+            detour = "seamDetour" in row["watchCheckpoint"]
+            check(watch_detour is None or watch_detour is detour, "changed Watch course variant")
+            watch_detour = detour
         if previous:
             check(owner == identity and last < begin, "stage identity or time discontinuity")
             drift, angle = _stationary(previous, poses[0])

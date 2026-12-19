@@ -70,6 +70,27 @@ class InteriorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "initial envelope"):
             audit._entry(self.folder, {}, self.poses, self.lane, {}, {})
 
+    def test_detour_binds_selection_and_confirmation_on_an_interior_walk_or_turn(self):
+        selected = dict(self.start["watchCheckpoint"], seamDetour=True)
+        with patch.object(cp, "confirm", return_value=selected) as confirm:
+            for goal in (None, self.start["goal"]):
+                self.enter(watchCheckpoint=selected, goal=goal)
+                self.rows.assert_called_with(self.folder.parent.parent, seam_detour=True)
+                confirm.assert_called_with(ROW, self.lane, seam_detour=True)
+            for edit in (dict(index=2), dict(modelSha256="F"*64), dict(maximumForwardMs=99)):
+                with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "changed Watch checkpoint"):
+                    self.enter(watchCheckpoint=dict(selected, **edit))
+
+    def test_only_literal_true_inside_the_checkpoint_selects_a_detour(self):
+        for bad in (None, False, 0, 1, 1., "true"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid Watch seam detour"):
+                self.enter(watchCheckpoint=dict(self.start["watchCheckpoint"], seamDetour=bad))
+        with self.assertRaisesRegex(ValueError, "misplaced"):
+            self.enter(seamDetour=True)
+        self.rows.assert_not_called()
+        self.enter()
+        self.rows.assert_called_once_with(self.folder.parent.parent, seam_detour=False)
+
     def test_no_edited_claims_or_rebinding(self):
         claim = self.start["watchInterior"]
         edits = [dict(luaSelectedAt=t) for t in (10.59, 10.81, 20., True, float("nan"))]
@@ -120,6 +141,25 @@ class InteriorTests(unittest.TestCase):
 
 
 class RetainedTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT/"seam-01/index.json").is_file(), "Seam archive unavailable")
+    def test_detour_only_seam_rebuilds_from_anchor_and_interior(self):
+        row = cp.checkpoints(ROOT, seam_detour=True)[6]
+        self.assertEqual((row["mode"], row["index"]), ("seam", 5))
+        anchor = Position(*row["origin"])
+        lane, selected = cp.select(ROOT, anchor, seam_detour=True)
+        self.assertIs(selected["seamDetour"], True)
+        self.assertEqual(selected["modelSha256"], "B20E577BFB053A1AE14F02AB0AF52D8EDF8B3BB3B40636411EAE0037065A8908")
+        start = dict(watchCheckpoint=selected, approach={}, goal=None, laneTurnDamping=False, entryHeadingTrim=False)
+        point = lane.goal(lane.length/2)
+        for pose in (anchor, point):
+            if pose == point:
+                start["watchInterior"] = dict(nativeProjection=cp.interior_projection(row, point))
+            audit._checkpoint(ROOT, start, pose, lane, lua=pose, preinput=[pose, pose])
+            stripped = {k: v for k, v in selected.items() if k != "seamDetour"}
+            with self.assertRaises(ValueError):
+                audit._checkpoint(ROOT, dict(start, watchCheckpoint=stripped), pose, lane,
+                                  lua=pose, preinput=[pose, pose])
+
     @unittest.skipUnless((ROOT/"watch-01/index.json").is_file(), "Watch archive unavailable")
     def test_stationary_probe_inside_archived_watch_lane(self):
         row = cp.checkpoints(ROOT)[13]
