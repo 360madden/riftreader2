@@ -2,8 +2,9 @@
 
 python -B -m scripts.waypoint_watch_checkpoint PATCH_DIR --at X Y Z [--interior] [--seam-detour | --west-bypass]
 
-The two West connectors start at the last surveyed leg 22 station. Matching a
-lane is spatial evidence only. Never infer prior progress or resume a run.
+The first West connector starts at the last surveyed leg 22 station. The
+western bypass turns directly from its end. Matching a lane is spatial
+evidence only. Never infer prior progress or resume a run.
 Use --interior only for a new review from strictly inside a single lane.
 """
 import argparse
@@ -64,14 +65,14 @@ DETOUR_MODELS = (
     "368B6D477246BB5E7460B4695B516617EC2EC8BAB935895D74C22BA6FDAEC25A",
     "E8DCA5B9FCF1E4A4CE1ED819DB79751108A4D12AD0566A9E1EB0A24B99878F42",
 )
-# The bypass replaces only the seam. Indices are scoped to their mode so
+# The bypass replaces West 2 and the seam. Indices are scoped to their mode so
 # Watch 12..30 retain their original identities, including the final fence.
-BYPASS_GEOMETRY = "CC2F7AA2F47CA14E9C3055BF242B7C8006427363ADFCD2FFD5C175029452B045"
+BYPASS_GEOMETRY = "A41A6B21A13C897B65E395800B6B5B1F91707881555B6BFA6D6AFBEA33FA6098"
 BYPASS_MODELS = (
-    "17D3FC1294E3C166E2DBCD01C1055AB2B66F65E7810C8DCD95106DEE82349EE3",
-    "98AE4C3B55FC0B388AFA924DD5F8A983332C157D42562AFE826868F52FF64E55",
-    "F44034E7416F742EC50DD3A02FEF613BD2F1C010270DDE1846012F79D0C34C7D",
-    "4997B45A99B2A594BFE7451601F7F5AB8E3AE2E25A5D8027709BB7C415A55173",
+    "84661FB55E28622061E4AC9DBBC9A10DF095D032E9D130260B409F20C61FF4CD",
+    "7D58F5AB80C12184771C7D8A15B294E33CF821ECFE97CCD71865022F39F9F321",
+    "46978A77BF0A1A04C4449F0F8CA15C2AFFDE8EE858D66981F74946AC8A9ED9A6",
+    "6AB7A9325FA9D7D875833AB612378C654F7378E7EC568799A72085ED75BBD657",
     "F8849FA9BFAF1C08CC79F1812873BD0D8F7D4A323F1ED43C6E5C59223E05148F",
     "6EA9174CE65B937B3B0881483CC6C6EA3668013337921A96B8DCD437548AAF93",
     "476AB9B246F49A085340E917461361FE389F9FA4D390334A26932AE7DB62CEB1",
@@ -118,16 +119,13 @@ def _bypass(root):
     mesh, _ = read_mesh(root/wide.FLOOR, route.seam.WIDE_FLOOR)
     sample = floor_sampler(mesh, offset=OFFSET, slope_adjusted=True)
     guides = []
-    origin = list(route.START)
-    for x, z, count in wide.LEGS:
-        a, b = origin[0], origin[2]
-        for i in range(1, count+1):
-            u, v = a+(x-a)*i/count, b+(z-b)*i/count
-            angle, length = _direction(origin, u, v, 1)
-            goal = [u, sample(u, v), v]
-            guides.append(dict(mode="seam", index=len(guides)+1, origin=origin, goalXYZ=goal,
-                               bearing=angle, distanceXZ=length))
-            origin = goal
+    origin = list(WEST[1])
+    for u, v in wide.targets():
+        angle, length = _direction(origin, u, v, 1)
+        goal = [u, sample(u, v), v]
+        guides.append(dict(mode="seam", index=len(guides)+1, origin=origin, goalXYZ=goal,
+                           bearing=angle, distanceXZ=length))
+        origin = goal
     if len(guides) != 16 or tuple(origin) != route.HANDOFF or route._digest(guides) != BYPASS_GEOMETRY:
         raise ValueError("changed West bypass geometry")
     return guides
@@ -161,15 +159,16 @@ def checkpoints(root, *, seam_detour=False, west_bypass=False):
                 origin = goal
     if route._digest(guides) != (DETOUR_GEOMETRY if seam_detour else GEOMETRY) or tuple(origin) != route.END:
         raise ValueError("changed Watch course geometry")
+    west_points = WEST[:2] if west_bypass else WEST
     if west_bypass:
         bypass = _bypass(root)
-        if bypass[0]["origin"] != list(WEST[-1]) or bypass[-1]["goalXYZ"] != guides[11]["origin"]:
+        if bypass[0]["origin"] != list(west_points[-1]) or bypass[-1]["goalXYZ"] != guides[11]["origin"]:
             raise ValueError("changed West bypass joins")
         guides[:11] = bypass
     # Only this additional flat guide refines the coarse approach box.
     guides.append(_last_flat())
     connectors = []
-    for index, (p, q) in enumerate(zip(WEST, WEST[1:]), 1):
+    for index, (p, q) in enumerate(zip(west_points, west_points[1:]), 1):
         angle, length = _direction(p, q[0], q[2], 1)
         connectors.append(dict(mode="west", index=index, origin=list(p), goalXYZ=list(q),
                                bearing=angle, distanceXZ=length))
@@ -256,7 +255,8 @@ def confirm(row, terrain, *, seam_detour=False, west_bypass=False):
     elif "wideSeamSha256" in model or model.get("meshSha256") == route.seam.WIDE_FLOOR:
         raise ValueError("unexpected West bypass floor")
     if seam_detour or west_bypass:
-        indices = {"west": range(1, 3), "seam": range(1, 17 if wide else 12), "watch": range(12, 31)}
+        indices = {"west": range(1, 2 if west_bypass else 3), "seam": range(1, 17 if wide else 12),
+                   "watch": range(12, 31)}
         models = WEST_MODELS if mode == "west" else DETOUR_MODELS + (FOOT_MODEL,)
         if wide:
             models = BYPASS_MODELS

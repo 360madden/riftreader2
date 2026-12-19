@@ -20,12 +20,13 @@ from scripts.verify_navigation_sweep import read_mesh
 from scripts.waypoint_grade_pulse import grade_pulse_limit
 from scripts.waypoint_local_course import LATERAL, LIMITS, PADDING
 from scripts.waypoint_terrain_feedback import TerrainFeedback
+from scripts.waypoint_watch_checkpoint import WEST
 
 
 ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
 FLOOR = Path("seam-wide-01/terrain.obj")
 SOUTHWEST = "8BA770CD14F871A10D611856C62ABFD2D26C85A0225E60699AAB33E77151AB08"
-MODELS = "BC19EF4E7491FF587250F4A523D1E30628B6790ACE48C4C6F9836070BE216803"
+MODELS = "29DA40DAFFD115ED1F2318EE9ECBDFC81412E94C8EB7F32B117BAE6DFFAAA140"
 LEGS = ((7155.5, 3070.8, 4), (7155.5, 3062.25, 3), (7159.5, 3053., 4), (7171.45, 3050., 5))
 
 
@@ -86,34 +87,40 @@ def restore(root):
     seam._verify(path, seam.WIDE_FLOOR)
 
 
-def _legs(root):
-    p = Position(*route.START)
-    refs = [(root/"livecheck-archive-02"/name, pin) for name, pin in seam.west.REFS]
+def targets():
+    """Interpolate from West 1 and each fixed bend without accumulating drift."""
+    a, _, b = WEST[1]
     for x, z, count in LEGS:
-        a, b = p.x, p.z
-        # Interpolate from the original endpoints to avoid accumulated drift.
         for i in range(1, count+1):
-            u, v = a+(x-a)*i/count, b+(z-b)*i/count
-            dx, dz = u-p.x, v-p.z
-            guard = TerrainFeedback(root/FLOOR, refs, p, math.degrees(math.atan2(dx, dz)),
-                                    math.hypot(dx, dz), lateral=LATERAL, padding=PADDING,
-                                    seam_root=root, wide_seam=True)
-            guard.forward_limit = grade_pulse_limit(guard.model)
-            guard.check = lru_cache(maxsize=4096)(guard.check)
-            guard.sample = lru_cache(maxsize=4096)(guard.sample)
-            q = guard.goal(guard.length)
-            _require((q.x, q.z) == (u, v) and q == Position(*guard.model["goalXYZ"])
-                     and guard.model["wideSeamSha256"] == guard.model["meshSha256"] == seam.WIDE_FLOOR
-                     and guard.model["directSeamSha256"] == seam.INDEX, "changed western guide")
-            guard.check(p)
-            guard.check(q)
-            yield p, q, guard
-            p = q
+            yield a+(x-a)*i/count, b+(z-b)*i/count
+        a, b = x, z
+
+
+def _legs(root):
+    p = Position(*WEST[1])
+    refs = [(root/"livecheck-archive-02"/name, pin) for name, pin in seam.west.REFS]
+    for u, v in targets():
+        dx, dz = u-p.x, v-p.z
+        guard = TerrainFeedback(root/FLOOR, refs, p, math.degrees(math.atan2(dx, dz)),
+                                math.hypot(dx, dz), lateral=LATERAL, padding=PADDING,
+                                seam_root=root, wide_seam=True)
+        guard.forward_limit = grade_pulse_limit(guard.model)
+        guard.check = lru_cache(maxsize=4096)(guard.check)
+        guard.sample = lru_cache(maxsize=4096)(guard.sample)
+        q = guard.goal(guard.length)
+        _require((q.x, q.z) == (u, v) and q == Position(*guard.model["goalXYZ"])
+                 and guard.model["wideSeamSha256"] == guard.model["meshSha256"] == seam.WIDE_FLOOR
+                 and guard.model["directSeamSha256"] == seam.INDEX, "changed western guide")
+        guard.check(p)
+        guard.check(q)
+        yield p, q, guard
+        p = q
 
 
 def build(root):
     legs = list(_legs(Path(root)))
-    _require(len(legs) == 16 and legs[-1][1] == Position(*route.HANDOFF), "changed western handoff")
+    _require(len(legs) == 16 and legs[0][0] == Position(*WEST[1])
+             and legs[-1][1] == Position(*route.HANDOFF), "changed western handoff")
     guides = [dict(route._summary(g.model, "seam", i, False), maximumForwardMs=g.forward_limit)
               for i, (_, _, g) in enumerate(legs, 1)]
     digest = route._digest([g["modelSha256"] for g in guides])
@@ -128,11 +135,11 @@ def build(root):
 
 
 def replace_seam(root, prefix):
-    """Replace 11 original seam legs with 16 surveyed offline guides."""
+    """Replace West 2 and the original seam with 16 surveyed offline guides."""
     original._original(Path(root), prefix)
     legs, report = build(root)
-    _require(prefix[1][1] == legs[0][0] and legs[-1][1] == prefix[13][0], "changed western joins")
-    return prefix[:2] + legs + prefix[13:], report
+    _require(prefix[0][1] == legs[0][0] and legs[-1][1] == prefix[13][0], "changed western joins")
+    return prefix[:1] + legs + prefix[13:], report
 
 
 def main(argv=None):

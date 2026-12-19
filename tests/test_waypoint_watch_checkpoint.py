@@ -50,6 +50,11 @@ class CheckpointTests(unittest.TestCase):
         for field in ("BYPASS_MODELS", "DETOUR_MODELS"):
             with patch.object(cp, field, getattr(cp, field)[::-1]), self.assertRaisesRegex(ValueError, "pins"):
                 cp.checkpoints(ROOT, west_bypass=True)
+        # The previous first wide guide started at West 2 and doubled back.
+        old = "17D3FC1294E3C166E2DBCD01C1055AB2B66F65E7810C8DCD95106DEE82349EE3"
+        with patch.object(cp, "BYPASS_MODELS", (old, *cp.BYPASS_MODELS[1:])), \
+                self.assertRaisesRegex(ValueError, "pins"):
+            cp.checkpoints(ROOT, west_bypass=True)
 
     def test_detour_requires_explicit_boolean_and_the_exact_selected_model(self):
         position = Position(*ROW["origin"])
@@ -193,10 +198,14 @@ class ArchiveTests(unittest.TestCase):
                 patch.object(cp, "TerrainFeedback", wraps=cp.TerrainFeedback) as build:
             rows = cp.checkpoints(ROOT, west_bypass=True)
             build.assert_not_called()
-            self.assertEqual(len(rows), 37)
-            self.assertEqual(rows[:2], original[:2])
-            self.assertEqual(rows[18:], original[13:])
-            self.assertEqual([r["index"] for r in rows[2:18]], list(range(1, 17)))
+            self.assertEqual(len(rows), 36)
+            self.assertEqual(rows[0], original[0])
+            self.assertEqual(rows[17:], original[13:])
+            self.assertEqual([r["index"] for r in rows[1:17]], list(range(1, 17)))
+            self.assertEqual(rows[1]["origin"], list(cp.WEST[1]))
+            self.assertLess(abs(cp.route.heading_error(rows[1]["bearing"], rows[0]["bearing"])), 70.)
+            with self.assertRaisesRegex(ValueError, "alternate"):
+                cp.confirm(original[1], prefix[1][2], west_bypass=True)
             self.assertTrue(all(a["goalXYZ"] == b["origin"] for a, b in zip(rows, rows[1:])))
             for i, (row, (p, goal, reference)) in enumerate(zip(rows, expected, strict=True)):
                 with self.subTest(i=i):
@@ -207,12 +216,6 @@ class ArchiveTests(unittest.TestCase):
                         modelSha256=cp.route.model_digest(reference.model), maximumForwardMs=reference.forward_limit))
                     self.assertEqual(lane.goal(lane.length), goal)
                     inside = lane.goal(lane.length/2)
-                    if i == 1:
-                        # West connector 2 doubles back into the first wide lane.
-                        # A midpoint observation alone cannot identify the lane.
-                        with self.assertRaisesRegex(ValueError, "one Watch lane interior"):
-                            cp.locate(rows, inside, interior=True)
-                        inside = lane.goal(.36)
                     self.assertIs(cp.locate(rows, inside, interior=True), row)
                     self.assertEqual(lane.floor, reference.floor)
                     if row["mode"] == "seam":
@@ -229,6 +232,20 @@ class ArchiveTests(unittest.TestCase):
         for interior in (False, True):
             with self.assertRaisesRegex(ValueError, "bridge"):
                 cp.select(ROOT, Position(*cp.TIP), west_bypass=True, interior=interior)
+
+    @unittest.skipUnless((ROOT/wide.FLOOR).is_file(), "LEGION wide terrain unavailable")
+    def test_bypass_restart_positions_near_the_interior_limits_are_unique(self):
+        rows = cp.checkpoints(ROOT, west_bypass=True)
+        for row in rows:
+            # Position matching uses only XZ. The caller still has to check Y.
+            x, y, z = row["origin"]
+            angle = math.radians(row["bearing"])
+            s, c = math.sin(angle), math.cos(angle)
+            length = row["distanceXZ"]
+            for along in (.311, length/2, length-.311):
+                for side in (-.289, 0., .289):
+                    point = Position(x+along*s+side*c, y, z+along*c-side*s)
+                    self.assertIs(cp.locate(rows, point, interior=True), row)
 
     @unittest.skipUnless((ROOT/wide.FLOOR).is_file(), "LEGION wide terrain unavailable")
     def test_bypass_interior_cli_and_geometry_veto(self):

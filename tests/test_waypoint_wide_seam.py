@@ -31,10 +31,10 @@ class WideSeamTests(unittest.TestCase):
         for edit in (dict(wide_seam=1), dict(wide_seam=False), dict(west_root=ROOT), dict(watch_root=ROOT),
                      dict(seam_root=None), dict(watch_facets=True), dict(padding=1.), dict(lateral=.99)):
             with self.subTest(edit=edit), self.assertRaises(ValueError):
-                wide.TerrainFeedback(ROOT/wide.FLOOR, [], Position(*wide.route.START), -110., 2.,
+                wide.TerrainFeedback(ROOT/wide.FLOOR, [], Position(*wide.WEST[1]), -110., 2.,
                                      **{**args, **edit})
         with self.assertRaisesRegex(ValueError, "terrain path"):
-            wide.TerrainFeedback(ROOT/"seam-01/terrain.obj", [], Position(*wide.route.START), -110., 2., **args)
+            wide.TerrainFeedback(ROOT/"seam-01/terrain.obj", [], Position(*wide.WEST[1]), -110., 2., **args)
         with self.assertRaisesRegex(ValueError, "full stopped"):
             wide.replace_seam(ROOT, [])
 
@@ -59,12 +59,12 @@ class ArchiveTests(unittest.TestCase):
     def test_rebuild_all_guides_with_exact_joins_and_original_limits(self):
         legs, report = wide.build(ROOT)
         self.assertEqual((len(legs), len(report["guides"])), (16, 16))
-        self.assertEqual(legs[0][0], Position(*wide.route.START))
+        self.assertEqual(legs[0][0], Position(*wide.WEST[1]))
         self.assertEqual(legs[-1][1], Position(*wide.route.HANDOFF))
         self.assertTrue(all(a[1] == b[0] for a, b in zip(legs, legs[1:])))
         self.assertTrue(all(report[k] is v for k, v in wide.LIMITS.items()))
-        self.assertAlmostEqual(report["distanceXZ"], 41.466054091048356)
-        self.assertAlmostEqual(report["minimumObstacleXZ"], .8479559237365256)
+        self.assertAlmostEqual(report["distanceXZ"], 40.37580771065557)
+        self.assertAlmostEqual(report["minimumObstacleXZ"], .563361673687988)
         self.assertAlmostEqual(report["maxDiskHeightChange"], .00692995046784924)
         self.assertEqual(report["modelsSha256"], wide.MODELS)
         for p, q, guard in legs:

@@ -158,22 +158,28 @@ class InteriorTests(unittest.TestCase):
 
 class RetainedTests(unittest.TestCase):
     @unittest.skipUnless((ROOT/"seam-wide-01/terrain.obj").is_file(), "Wide seam archive unavailable")
-    def test_shared_west_midpoint_becomes_ambiguous_only_on_the_bypass(self):
-        row = cp.checkpoints(ROOT, west_bypass=True)[1]
+    def test_west_two_cannot_replay_as_the_first_bypass_guide(self):
+        row = cp.checkpoints(ROOT)[1]
         self.assertEqual((row["mode"], row["index"]), ("west", 2))
         lane = audit._lane_reader(ROOT)(tuple(row["origin"]), row["bearing"], row["distanceXZ"], "west")
         point = lane.goal(lane.length/2)
         start = dict(watchCheckpoint=cp.confirm(row, lane), approach={}, goal=None, laneTurnDamping=False,
                      entryHeadingTrim=False, watchInterior=dict(nativeProjection=cp.interior_projection(row, point)))
         audit._checkpoint(ROOT, start, point, lane, lua=point, preinput=[point, point])
-        # The first bypass guide doubles back within .247 units of this midpoint.
-        start["watchCheckpoint"] = cp.confirm(row, lane, west_bypass=True)
+        start["watchCheckpoint"]["westBypass"] = True
         with self.assertRaisesRegex(ValueError, "one Watch lane interior"):
             audit._checkpoint(ROOT, start, point, lane, lua=point, preinput=[point, point])
+        row = cp.checkpoints(ROOT, west_bypass=True)[1]
+        self.assertEqual((row["mode"], row["index"]), ("seam", 1))
+        lane = audit._lane_reader(ROOT)(tuple(row["origin"]), row["bearing"], row["distanceXZ"], "seam-wide")
+        point = lane.goal(lane.length/2)
+        start["watchCheckpoint"] = cp.confirm(row, lane, west_bypass=True)
+        start["watchInterior"]["nativeProjection"] = cp.interior_projection(row, point)
+        audit._checkpoint(ROOT, start, point, lane, lua=point, preinput=[point, point])
 
     @unittest.skipUnless((ROOT/"seam-wide-01/terrain.obj").is_file(), "Wide seam archive unavailable")
     def test_west_bypass_rebuilds_the_interior_and_splits_long_turns(self):
-        row = cp.checkpoints(ROOT, west_bypass=True)[6]
+        row = cp.checkpoints(ROOT, west_bypass=True)[5]
         self.assertEqual((row["mode"], row["index"]), ("seam", 5))
         lane = audit._lane_reader(ROOT)(tuple(row["origin"]), row["bearing"], row["distanceXZ"], "seam-wide")
         point = lane.goal(lane.length/2)
