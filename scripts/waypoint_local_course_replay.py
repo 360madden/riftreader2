@@ -1,4 +1,4 @@
-"""Stopped replay of the two retained 19.1278-unit LEGION courses.
+"""Stopped replay of the retained LEGION courses and bounded one-way approaches.
 
 Use only in a standalone simulator. Synthetic poses, time and key receipts feed
 the ordinary controller. No game process or input adapter is instantiated.
@@ -21,7 +21,7 @@ if __package__ in (None, ""):
 
 from scripts import waypoint_turn_sweep as sim
 from scripts.movement_controller import MovementError, MovementHalted, Position, planar_distance
-from scripts.waypoint_heading import heading_error
+from scripts.waypoint_heading import approach_plan, heading_error
 from scripts.waypoint_local_course import LIMITS, LATERAL, PADDING, _heading
 from scripts.waypoint_navigation_candidate import _read_document, MAX_CANDIDATE_BYTES
 from scripts.waypoint_terrain_feedback import TerrainFeedback
@@ -207,6 +207,9 @@ class CourseModel(sim.LaneModel):
     def leg(self, goal):
         self.stage = "preflight"
         current = wp.read_stationary(self, self.clock)
+        return self.walk(current, goal)
+
+    def walk(self, current, goal, *, forward_limit=150, lane_bearing=None):
         self.anchor, self.goal = current.position, goal
         distance = planar_distance(self.anchor, goal)
         self.peak("startDistance", distance)
@@ -215,7 +218,7 @@ class CourseModel(sim.LaneModel):
         _require(abs(heading_error(target, current.bearing)) <= 35, "heading scope")
         row = wp.run_leg(self, goal.x, goal.z, self.clock, focus=False, reservation=self.clock,
                          budget=self.begin("leg", target), face_waypoints=True, goal_y=goal.y,
-                         arrival_bounds=sim.BOUNDS)
+                         arrival_bounds=sim.BOUNDS, maximum_pulse_ms=forward_limit, lane_bearing=lane_bearing)
         self.peak("legSeconds", row["elapsedSeconds"])
         self.settle()
         error = math.hypot(goal.x-self.x, goal.z-self.z)
@@ -223,6 +226,82 @@ class CourseModel(sim.LaneModel):
         _require(error <= .30 and row["allPulsesReleased"], "missed true arrival")
         return dict(actualError=error, reportedError=row["distance"], pulses=row["pulses"],
                     turnPulses=row["turnPulses"], endpointXYZ=astuple(self.point(self.x, self.z)))
+
+
+class _ApproachModel(CourseModel):
+    def __init__(self, origin, heading, stress):
+        super().__init__(origin, heading, stress)
+        self.maximum_pulses = 0
+
+    def read(self):
+        pose = super().read()
+        if self.stage == "turn":
+            _require(wp.spatial_distance(pose.position, self.anchor) < .020, "turn displacement")
+        return pose
+
+    def pulse(self, action, *, focus):
+        if action.key == "w":
+            _require(action.hold_ms <= self.forward_limit, "forward grade cap")
+        elif self.stage == "leg":
+            _require(self.forward_limit > 100, "separate turn required at grade")
+        try:
+            return super().pulse(action, focus=focus)
+        finally:
+            # Count the pulse even when its subsequent feedback fails.
+            self.maximum_pulses = max(self.maximum_pulses, len(self.keys)-self.initial)
+
+    def approach(self, origin, goal, index, turns):
+        self.stage = "preflight"
+        self.forward_limit = getattr(self.guard, "forward_limit", None)
+        lane = self.guard.model.get("bearing")
+        _require(type(lane) in (float, int) and -180 <= lane <= 180, "invalid lane bearing")
+        # Allow a reversal in two bounded stages. Each release requires a new
+        # stationary pair and decision before another turn or translation.
+        for attempt in range(3):
+            self.stage = "preflight"
+            current = wp.read_stationary(self, self.clock)
+            self.anchor = current.position
+            _require(planar_distance(self.anchor, origin) <= .30, "unexpected start")
+            plan = approach_plan(self.anchor, current.bearing, goal, self.turn_rates(),
+                                 forward_limit=self.forward_limit)
+            if plan["action"] == "walk":
+                return self.walk(current, goal, forward_limit=self.forward_limit, lane_bearing=lane)
+            _require(plan["action"] == "face" and attempt < 2, "standalone turn budget")
+            target = plan["heading"]
+            _require(abs(heading_error(target, current.bearing)) <= 100, "standalone heading limit")
+            budget = self.begin("turn", target)
+            wp.align_heading(self, target, current, self.clock, self.clock, budget,
+                             lambda _: None, focus=False)
+            self.settle()
+            turns.append(dict(leg=index, target=target, pulses=budget.pulses))
+
+
+def approach_trial(legs, heading, stress):
+    """Simulate supplied guarded legs once, with no return or automatic recovery.
+
+    The caller supplies a checked guard and explicit grade-derived forward_limit
+    for each leg. No course or physical timing qualification is inferred here.
+    """
+    _require(bool(legs) and all(a[1] == b[0] for a, b in zip(legs, legs[1:])), "broken course")
+    _require(type(heading) in (float, int) and -180 <= heading <= 180, "invalid heading")
+    stops, turns = [], []
+    reason = None
+    with patch.object(wp, "time", sim.Clock()):
+        model = _ApproachModel(legs[0][0], heading, stress)
+        for index, (origin, goal, guard) in enumerate(legs, 1):
+            model.guard = guard
+            try:
+                stops.append(model.approach(origin, goal, index, turns))
+            except (wp.WaypointError, MovementHalted, MovementError, ValueError) as exc:
+                reason = str(exc) or type(exc).__name__
+                break
+        keys = "".join(model.keys)
+        return dict(name=stress.name, completed=len(stops), legs=stops, turns=turns,
+                    stopReason=reason, stoppedLeg=index if reason else None,
+                    stoppedStage=model.stage if reason else None, keys=keys,
+                    maximumPulses=model.maximum_pulses, turnPulses=keys.count("a")+keys.count("d"),
+                    finalXYZ=None if reason else stops[-1]["endpointXYZ"],
+                    maxima=model.maxima, **LIMITS)
 
 
 def trial(legs, heading, stress):

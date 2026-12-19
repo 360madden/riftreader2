@@ -40,6 +40,68 @@ class CourseReplayTests(unittest.TestCase):
         self.assertLess(result["maxima"]["actualTravel"], result["maxima"]["predictedTravel"])
         self.assertEqual(result["legs"][-1]["endpointXYZ"], result["finalXYZ"])
 
+    def test_approach_plans_separate_turns_and_caps_every_forward_prediction(self):
+        for _, _, guard in self.legs:
+            guard.forward_limit = 100
+        first = self.legs[0][2]
+        clock = replay.wp.time
+        with patch.object(first, "predict", wraps=first.predict) as predict, \
+                patch.object(first, "trace", wraps=first.trace) as trace:
+            result = replay.approach_trial(self.legs, 178., replay.Stress("nominal"))
+        self.assertIs(replay.wp.time, clock)
+        self.assertIsNone(result["stopReason"])
+        self.assertEqual(result["completed"], 2)
+        self.assertEqual([row["leg"] for row in result["turns"]], [1, 1, 2])
+        self.assertTrue(all(leg["turnPulses"] == 0 for leg in result["legs"]))
+        self.assertEqual(result["turnPulses"], sum(t["pulses"] for t in result["turns"]))
+        self.assertEqual(result["maximumPulses"], 4)
+        self.assertEqual(predict.call_count, result["legs"][0]["pulses"])
+        self.assertEqual(predict.call_count, trace.call_count)
+        self.assertEqual(max(c.args[2].hold_ms for c in predict.call_args_list), 100)
+        self.assertLessEqual(result["maxima"]["heldEndpointXZ"], .29)
+        self.assertEqual(result["legs"][-1]["endpointXYZ"], result["finalXYZ"])
+        self.assertTrue(all(result[k] is v for k, v in replay.LIMITS.items()))
+
+    def test_approach_keeps_inline_turn_and_damping_on_shallow_bend(self):
+        for _, _, guard in self.legs:
+            guard.forward_limit = 150
+        with patch.object(replay.wp, "damp_lane_turn", wraps=replay.wp.damp_lane_turn) as damp:
+            result = replay.approach_trial(self.legs, 0., replay.Stress("nominal"))
+        self.assertEqual(result["completed"], 2)
+        self.assertEqual(result["turns"], [])
+        self.assertEqual(result["legs"][1]["turnPulses"], 1)
+        self.assertEqual(damp.call_args.args[3], self.legs[1][2].model["bearing"])
+
+    def test_approach_stops_on_first_displaced_turn_or_bad_forward_trace(self):
+        for _, _, guard in self.legs:
+            guard.forward_limit = 150
+        for heading, stress, key, reason in (
+                (178., replay.Stress("alternating", phase=1), "d", "turn displacement"),
+                (0., replay.Stress("fast", (12., 0., 0.)), "w", "sampled path exceeds modeled travel")):
+            with self.subTest(reason=reason):
+                result = replay.approach_trial(self.legs, heading, stress)
+                self.assertEqual(result["stopReason"], reason)
+                self.assertEqual(result["stoppedLeg"], 1)
+                self.assertEqual(result["completed"], 0)
+                self.assertEqual(result["keys"], key)
+                self.assertEqual(result["maximumPulses"], 1)
+                self.assertIsNone(result["finalXYZ"])
+
+    def test_approach_requires_connected_legs_and_never_defaults_to_uncapped(self):
+        with self.assertRaisesRegex(ValueError, "broken course"):
+            replay.approach_trial(self.legs[::-1], 0., replay.Stress("nominal"))
+        first = self.legs[0][2]
+        for cap in (None, True, 99, 101, 155):
+            if cap is not None:
+                first.forward_limit = cap
+            result = replay.approach_trial(self.legs, 0., replay.Stress("nominal"))
+            self.assertEqual(result["stopReason"], "invalid forward pulse limit")
+            self.assertEqual(result["keys"], "")
+        first.forward_limit = 150
+        result = replay.approach_trial(self.legs, 0., replay.Stress("nominal"))
+        self.assertEqual(result["stoppedLeg"], 2)
+        self.assertEqual(result["completed"], 1)
+
     def test_full_independent_y_is_not_the_remaining_budget_on_a_slope(self):
         result = replay.trial(self.legs, 178., replay.CHALLENGES[-1])
         self.assertIn("terrain height unresolved", result["stopReason"])
