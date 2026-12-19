@@ -1,5 +1,14 @@
 # RR2 roadmap
 
+**December 20, LEGION.** Continue local steering and terrain checks under one
+physical owner. Prioritize survival between pulses as well as during a hold.
+Require a current in-world player, paired advancing addon and native evidence,
+foreground and clean release. Keep movement stopped through any hazard. Only
+the operator-confirmed defensive 4 is in scope on fresh hostile NPC damage.
+Reacquire the pose after manual intervention. The historical bridge approach
+is fenced after goal 116. Resolve the inter-sample deck contact before enabling
+a crossing. See [current results](../status.md) for evidence limits.
+
 **November 27 navigation priority:** Resume functional local navigation ahead of
 additional player-stat discovery. The coordinate-driven local planner now
 queries the persisted Detour mesh without an LLM or authored destination catalog,
