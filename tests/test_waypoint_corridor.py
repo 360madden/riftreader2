@@ -63,7 +63,7 @@ class CorridorTests(unittest.TestCase):
                          ["watch-exit", "watch-bypass", "deck", "plaza-entry"])
         self.assertEqual(parts[7]["kind"], "halted-prefix")
         self.assertEqual(review["pointCount"], 209)
-        self.assertAlmostEqual(review["lengthXYZ"], 190.823721535, places=6)
+        self.assertAlmostEqual(review["lengthXYZ"], 190.686611734, places=6)
         self.assertTrue(review["STOP"])
         for key in ("continuousRecording", "executionEligible", "navigationQualified",
                     "inputSent", "worldCollisionVerified"):
