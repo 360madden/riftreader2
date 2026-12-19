@@ -9,7 +9,7 @@ from unittest.mock import patch
 from scripts import physical_waypoints as app
 from scripts.verify_navigation_sweep import sweep
 from scripts.movement_controller import Position
-from scripts.waypoint_surface_profile import _point, _span
+from scripts.waypoint_surface_profile import _point, _span, floor_sampler, profile
 from scripts.waypoint_corridor import assemble, compare_surfaces, substitute
 from scripts.waypoint_heading import heading_error
 from tests.test_waypoint_long_routes import Clock, SimStop, WestModel
@@ -37,10 +37,13 @@ def replay(path, bearing, floor_y=None, *, fast=False, response=None, bounds=app
            observation_id=None, turn_walk=0., yaw=0.):
     """Use one controller, one initial pose and one trip budget across every seam."""
     model = WestModel()
-    model.position = Position(*path[0])
+    x, y, z = path[0]
+    if floor_y is not None:
+        y = floor_y(x, z)
+    model.position = Position(x, y, z)
     model.bearing = bearing
     clock = Clock()
-    trace = [path[0]]
+    trace = [[x, y, z]]
     pulse = model.pulse
 
     rng = random.Random(123)
@@ -117,14 +120,26 @@ PROFILES = {
 }
 
 
-def joint_replay(points, name, index, bounds):
+def joint_replay(points, name, index, bounds, *, floor_y=None):
     speed, left, right, jitter, drift, yaw = PROFILES[name]
     path = points if index < 4 else points[::-1]
     bearing = (55.27219619177515 + 90*(index % 4) + 180) % 360 - 180
-    return replay(path, bearing, response=(speed, left, right, jitter),
+    return replay(path, bearing, floor_y=floor_y, response=(speed, left, right, jitter),
                   bounds=bounds, observation_id=123000 + 10*list(PROFILES).index(name) + index,
                   turn_walk=drift, yaw=yaw)
 
+
+def terrain_replay(points, name, index, bounds, floor, *, offset):
+    """Return controller samples and a separate continuous terrain reconstruction.
+
+    Feedback follows the actual simulated XZ, including the initial pose.
+    For clearance, keep every support transition between pulses. A straight
+    line between sampled heights may cut through the terrain or miss a gap.
+    """
+    sample = floor_sampler(floor, offset=offset, slope_adjusted=True)
+    legs, calls, trace = joint_replay(points, name, index, bounds, floor_y=sample)
+    surface = profile(trace, floor, offset=offset, slope_adjusted=True)
+    return legs, calls, trace, surface
 
 
 class CorridorTests(unittest.TestCase):
@@ -230,6 +245,22 @@ class CorridorTests(unittest.TestCase):
                         for a, b in zip(trace, trace[1:]):
                             if min(a[0], b[0]) <= 7236 and max(a[0], b[0]) >= 7234:
                                 self.assertIsNone(_span(_point(a), _point(b), steep, 2130))
+
+
+    def test_terrain_replay_queries_start_and_all_pulses_without_changing_goals(self):
+        # The synthetic waypoints sit .1 above the modeled foot height.
+        # The readings must come from the floor even at the first goal.
+        points = [[0, .16, 0], [0, .16, 1.5]]
+        floor = [[(-4, 0, -4), (4, 0, -4), (0, 0, 6)]]
+        bounds = app.ArrivalBounds.independent_reads(horizontal_error=.01, height_error=.020326)
+        legs, calls, trace, terrain = terrain_replay(points, "ideal", 0, bounds, floor, offset=.06)
+        self.assertEqual(len(legs), 2)
+        self.assertGreater(len(calls), 0)
+        self.assertGreater(len(trace), 1)
+        self.assertTrue(all(p[1] == .06 for p in trace))
+        self.assertTrue(all(leg["goal"]["y"] == .16 for leg in legs))
+        self.assertTrue(terrain["STOP"])
+        self.assertFalse(terrain["executionEligible"])
 
 
     def test_full_radial_and_signed_height_error_on_every_observation(self):

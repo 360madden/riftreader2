@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.waypoint_surface_profile import main, profile
+from scripts.waypoint_surface_profile import floor_sampler, main, profile
 
 
 def strip(left, right, y=0):
@@ -45,6 +45,27 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "continuous support"):
             profile([[0, 0, .5], [2, 0, .5]], strip(0, 1)+strip(1, 2, .01),
                     offset=.06, slope_adjusted=True)
+
+
+    def test_feedback_samples_upper_floor_with_deterministic_seam_height(self):
+        flat = [(0, 0, 0), (2, 0, 0), (0, 0, 2)]
+        ramp = [(0, -.5, 0), (2, 1.5, 0), (0, -.5, 2)]
+        for faces in ([flat, ramp], [ramp, flat]):
+            sample = floor_sampler(faces, offset=.06, slope_adjusted=True)
+            self.assertAlmostEqual(sample(.49, .25), .06)
+            self.assertAlmostEqual(sample(.5, .25), .06 + .5*(math.sqrt(2)-1))
+            self.assertAlmostEqual(sample(.75, .25), .31 + .5*(math.sqrt(2)-1))
+            with self.assertRaisesRegex(ValueError, "unsupported floor"):
+                sample(1.5, 1.5)
+            with self.assertRaises(ValueError):
+                sample(math.nan, .25)
+
+    def test_supported_feedback_points_do_not_bridge_a_gap(self):
+        mesh = strip(0, .4) + strip(.6, 1)
+        sample = floor_sampler(mesh, offset=.06, slope_adjusted=True)
+        trace = [[x, sample(x, .5), .5] for x in (.2, .8)]
+        with self.assertRaisesRegex(ValueError, "unsupported floor"):
+            profile(trace, mesh, offset=.06, slope_adjusted=True)
 
 
     def test_subsample_hole_and_projected_wall_do_not_support_a_path(self):

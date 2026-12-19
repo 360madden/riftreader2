@@ -116,6 +116,57 @@ def _slope_degrees(gradient2):
     return math.degrees(math.atan(math.sqrt(gradient2)))
 
 
+def _prepare_floor(triangles, offset):
+    if not triangles or len(triangles) > 2_000_000:
+        raise ValueError("expected a bounded floor mesh")
+    if type(offset) not in (float, int) or not 0 <= offset <= 1:
+        raise ValueError("expected foot offset in [0, 1]")
+    faces = []
+    for i, triangle in enumerate(triangles):
+        if len(triangle) != 3:
+            raise ValueError("expected triangle")
+        face = [_point(p) for p in triangle]
+        x, _, z = zip(*triangle)
+        faces.append((min(x), max(x), min(z), max(z), i, face))
+    return faces
+
+
+def _foot_height(base, offset, gradient2, slope_adjusted):
+    y = float(base + Fraction(offset))
+    if slope_adjusted:
+        y += .5 * (math.sqrt(1 + gradient2) - 1)
+        if not -1e7 <= y <= 1e7:
+            raise ValueError("slope model exceeds coordinate bounds")
+    return y
+
+
+def floor_sampler(triangles, *, offset, slope_adjusted=False):
+    """Prepare a point query for offline controller feedback on a single level.
+
+    Choose the upper surface before applying any lift. At shared heights,
+    use the steeper face, as in the interval profile. Never extrapolate
+    across missing terrain. This query alone cannot validate travel
+    between reads. Use profile() on the full XZ trace for that.
+    """
+    faces = _prepare_floor(triangles, offset)
+
+    def sample(x, z):
+        point = _point((x, 0, z))
+        top = None
+        for left, right, near, far, index, face in faces:
+            if left <= x <= right and near <= z <= far:
+                span = _span(point, point, face, index)
+                if span is not None:
+                    candidate = (span[2], span[5])
+                    if top is None or candidate > top:
+                        top = candidate
+        if top is None:
+            raise ValueError("unsupported floor at feedback position")
+        return _foot_height(top[0], offset, top[1], slope_adjusted)
+
+    return sample
+
+
 def profile(points, triangles, *, offset, slope_adjusted=False):
     """Report original Y residuals separately from a simulated foot path.
 
@@ -127,16 +178,8 @@ def profile(points, triangles, *, offset, slope_adjusted=False):
     if (not isinstance(points, (tuple, list)) or len(points) < 2 or not triangles
             or (len(points)-1)*len(triangles) > 2_000_000):
         raise ValueError("expected 1..2000000 segment/face pairs")
-    if type(offset) not in (float, int) or not 0 <= offset <= 1:
-        raise ValueError("expected foot offset in [0, 1]")
     pts = [_point(p) for p in points]
-    faces = []
-    for i, triangle in enumerate(triangles):
-        if len(triangle) != 3:
-            raise ValueError("expected triangle")
-        face = [_point(p) for p in triangle]
-        x, _, z = zip(*triangle)
-        faces.append((min(x), max(x), min(z), max(z), i, face))
+    faces = _prepare_floor(triangles, offset)
 
     out, sections = [], []
     residual_min, residual_max = math.inf, -math.inf
@@ -163,21 +206,15 @@ def profile(points, triangles, *, offset, slope_adjusted=False):
             worst_slope = max(worst_slope, gradient2)
             sections.append(dict(segment=leg, face=i, start=float(lo), end=float(hi),
                                  jump=float(jump)))
-            lift = 0.
-            if slope_adjusted:
-                if jump:
-                    raise ValueError("slope model requires continuous support")
-                lift = .5 * (math.sqrt(1 + gradient2) - 1)
+            if slope_adjusted and jump:
+                raise ValueError("slope model requires continuous support")
             for t in (lo, hi):
                 x, y, z = (s+t*(e-s) for s, e in zip(a, b))
                 previous = base+rise*t
                 residual_min = min(residual_min, y-previous)
                 residual_max = max(residual_max, y-previous)
-                foot = [float(x), float(previous+Fraction(offset)), float(z)]
+                foot = [float(x), _foot_height(previous, offset, gradient2, slope_adjusted), float(z)]
                 if slope_adjusted:
-                    foot[1] += lift
-                    if not -1e7 <= foot[1] <= 1e7:
-                        raise ValueError("slope model exceeds coordinate bounds")
                     # Only an exact shared boundary can coalesce. A short
                     # exposed interval still contributes both endpoints.
                     if last_xz == (x, z):
