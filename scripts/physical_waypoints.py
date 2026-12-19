@@ -599,7 +599,7 @@ class PhysicalAdapter:
             raise WaypointError("Turn calibration direction or speed invalid")
         return rates
 
-    def pulse(self, action, *, focus, measurement_path=None):
+    def pulse(self, action, *, focus, measurement_path=None, trace_xyz=False):
         """Optionally retain helper XYZ on one foreground translation, never on turns."""
         command = [str(physical_rift._native_reader_path()), "move-key", "--pid", str(self.pid),
                    "--expect-start-ticks", self.target["processStartUtcTicks"],
@@ -609,6 +609,8 @@ class PhysicalAdapter:
                    "--execute", "--json"]
         if not focus:
             command.append("--no-focus")
+        if type(trace_xyz) is not bool or (trace_xyz and measurement_path is None):
+            raise WaypointError("A trace requires a separate measurement receipt")
         if measurement_path is not None:
             if (focus is not False or action.key not in ("w", "s", "q", "e")
                     or type(action.hold_ms) is not int or not 20 <= action.hold_ms <= 150):
@@ -618,6 +620,8 @@ class PhysicalAdapter:
                     or measurement_path.is_symlink()):
                 raise WaypointError("Measurement requires a fresh receipt path")
             command.extend(("--measure-xyz", "--xyz-settle-ms", "350"))
+            if trace_xyz:
+                command.append("--trace-xyz")
             measurement_start = datetime.now(timezone.utc)
         # Do not kill the helper to implement STOP: its bounded executor owns
         # unconditional key release. STOP latches and prevents the next pulse.
@@ -673,6 +677,15 @@ class PhysicalAdapter:
                         or not measurement_start <= datetime.fromisoformat(fb["beforeXYZ"]["startedAtUtc"])
                         < datetime.fromisoformat(fb["afterXYZ"]["completedAtUtc"]) <= measurement_end):
                     raise ValueError("Mismatched measurement")
+                if trace_xyz:
+                    from scripts.physical_motion_terrain import _trace_rows
+                    rows = _trace_rows(receipt, measured)
+                    points = [fb["beforeXYZ"], *rows, fb["afterXYZ"]]
+                    tick = physical_rift._utc_tick_order_key
+                    if any(tick(a["completedAtUtc"]) >= tick(b["startedAtUtc"])
+                           or tick(b["startedAtUtc"]) >= tick(b["completedAtUtc"])
+                           for a, b in zip(points, points[1:])):
+                        raise ValueError("Trace observations overlap or reorder")
             except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise WaypointError("Missing or stale measured feedback after release; stopped") from exc
         return receipt

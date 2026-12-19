@@ -93,3 +93,42 @@ class MeasuredPulseTests(unittest.TestCase):
             self.send()
         self.run_helper.assert_called_once()
         self.assertFalse(json.loads(self.adapter.input_receipt_path.read_text())["releaseSucceeded"])
+
+    def test_trace_requires_measurement_path(self):
+        with self.assertRaises(wp.WaypointError):
+            self.adapter.pulse(self.action, focus=False, trace_xyz=True)
+        self.run_helper.assert_not_called()
+
+    def test_trace_refuses_endpoint_only_receipt(self):
+        self.run_helper.return_value = CompletedProcess([], 0, json.dumps(self.receipt))
+        with self.assertRaisesRegex(wp.WaypointError, "measured feedback"):
+            self.adapter.pulse(self.action, focus=False, measurement_path=self.path, trace_xyz=True)
+        self.run_helper.assert_called_once()
+        self.assertIn("--trace-xyz", self.run_helper.call_args.args[0])
+        self.assertTrue(self.adapter.last_input_receipt["releaseSucceeded"])
+
+    def traced(self):
+        from scripts.physical_motion_terrain import BUILD_1182
+        self.receipt["executableSha256"] = self.adapter.target["executableSha256"] = BUILD_1182
+        row = dict(startedAtUtc="2026-11-11T14:54:05.240Z",
+                   completedAtUtc="2026-11-11T14:54:05.260Z",
+                   unitKey="42", phase="held", x=9.75, y=3., z=20.)
+        self.receipt["xyzTrace"] = dict(schema="rr2.move-key-xyz-trace/1",
+                                        status="candidate", reason=None,
+                                        gameResponseVerified=False, samples=[row])
+
+    def trace(self):
+        self.run_helper.return_value = CompletedProcess([], 0, json.dumps(self.receipt))
+        return self.adapter.pulse(self.action, focus=False, measurement_path=self.path, trace_xyz=True)
+
+    def test_preserve_valid_trace(self):
+        self.traced()
+        self.assertEqual(self.trace(), self.receipt)
+        self.assertEqual(json.loads(self.path.read_text()), self.receipt)
+
+    def test_reject_repeated_observation(self):
+        self.traced()
+        self.receipt["xyzTrace"]["samples"] *= 2
+        with self.assertRaisesRegex(wp.WaypointError, "measured feedback"):
+            self.trace()
+        self.run_helper.assert_called_once()
