@@ -118,7 +118,10 @@ class GeometryTests(unittest.TestCase):
 
     def test_lane_checks_height_edge_and_pulse_scope(self):
         start = Position(0., 10., 0.)
-        lane = course._Lane(start, Position(2., 10., 0.), lambda x, z: 10., .146)
+        def mixed(x, z):
+            return 10.-course.OFFSET, 0., .5*(math.hypot(1., .146)-1), .146
+        lane = course._Lane(start, Position(2., 10., 0.), lambda x, z: 10., .146,
+                            faces=[], disk=mixed)
         self.assertEqual(lane.forward_limit, 125)
         self.assertEqual(lane.goal(2.), Position(2., 10., 0.))
         self.assertTrue(lane.model["STOP"])
@@ -133,6 +136,40 @@ class GeometryTests(unittest.TestCase):
         for slope in (False, math.inf, -1., "0"):
             with self.assertRaises(ValueError):
                 slope_pulse_limit(slope)
+
+    def test_local_height_keeps_the_full_disk_without_charging_slope_lift_twice(self):
+        x, z = 0., 0.
+        start, end = Position(x, 10., z), Position(2., 10., z)
+        lift = .5*(math.hypot(1., .146)-1)
+        lane = course._Lane(start, end, lambda x, z: 10., .146, faces=[],
+                            disk=lambda x, z: (10.-course.OFFSET-lift, lift, lift, .146))
+        point = Position(x, 9.982, z)
+        self.assertGreater(.018+lane.variation, course.REFERENCE)
+        self.assertAlmostEqual(lane.check(point)["heightBound"], .018+.146*course.RADIAL+course.GUARD)
+        with self.assertRaisesRegex(ValueError, "height"):
+            lane.check(Position(x, 9.981, z))
+        # A crossing of two slopes must include both possible lifts.
+        lane.disk = lambda x, z: (10.-course.OFFSET-lift, 0., lift, .146)
+        with self.assertRaisesRegex(ValueError, "height"):
+            lane.check(Position(x, 10.018, z))
+        lane.disk = lambda x, z: (12., 0., lift, .146)
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            lane.check(start)
+
+    def test_finite_sphere_feedback_uses_admitted_centers_and_leaves_planner_intact(self):
+        for gap in (False, None, math.nan, math.inf, .06, -.06):
+            with self.subTest(gap=gap), self.assertRaisesRegex(ValueError, "invalid tangent gap"):
+                course._tangent_feedback(gap)
+        face = ((-3., 10., -3.), (5., 10., -3.), (-3., 10., 5.))
+        lane = course._Lane(Position(0., 10.06, 0.), Position(2., 10.06, 0.),
+                            lambda x, z: 10.06, .146, faces=[face], disk=lambda x, z: (10., 0., 0., 0.))
+        y = course._tangent_feedback(.003)
+        self.assertAlmostEqual(y(lane, 0., 0.), 10.+course.CONTACT_MARGIN+.003)
+        self.assertEqual(lane.sample(0., 0.), 10.06)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            y(lane, 0., -.99)
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            y(lane, 2.25, 0.)
 
     def test_bounds_check_height_over_entire_width(self):
         line = [(0., 0., 0.), (4., 0., 0.)]
@@ -160,6 +197,11 @@ class GeometryTests(unittest.TestCase):
         self.assertFalse(result["inputSent"] or result["executionEligible"])
         self.assertNotIn("results", result)
 
+    def test_invalid_tangent_gap_cli_never_enters_replay(self):
+        with patch.object(course, "prepare", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+            self.assertEqual(course.main([".", "--tangent-gap-y", "nan"]), 2)
+        self.assertEqual(json.loads(out.getvalue())["reason"], "invalid tangent gap")
+
     def test_west_requires_exact_settled_bytes_pass_and_station(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -182,7 +224,8 @@ class GeometryTests(unittest.TestCase):
         leg = (tip, tip, None)
         held = course.replay.CASES[0]
 
-        def trial(legs, heading, case):
+        def trial(legs, heading, case, *, foot_height):
+            self.assertIsNone(foot_height)
             self.assertEqual((len(legs), heading), (80, 179.))
             halted = abs(case.phase) == 1 or case in course.replay.CHALLENGES
             # A stop flag takes precedence even if a result counted the last leg.
@@ -272,6 +315,23 @@ class RetainedTests(unittest.TestCase):
         self.assertIn("overshoot", stress[7]["stopReason"])
         self.assertIn("overshoot", stress[8]["stopReason"])
         self.assertIn("terrain height unresolved", stress[9]["stopReason"])
+
+    @unittest.skipUnless((ROOT/"navigation-live-02/stage-leg22/settled.json").is_file(),
+                         "LEGION stopped approach sample unavailable")
+    def test_finite_tangency_removes_spurious_bridge_halts_but_preserves_seam_vetoes(self):
+        r = course.review(ROOT, from_west=True, tangent_gap_y=0.)
+        self.assertTrue(r["STOP"] and r["simulationOnly"])
+        self.assertFalse(r["contactResponseVerified"] or r["inputSent"] or r["executionEligible"])
+        self.assertEqual((r["completeCases"], r["stoppedCases"], r["stressStoppedCases"]), (10, 2, 10))
+        self.assertEqual((r["tangentModel"]["radius"], r["tangentModel"]["gapY"]), (.25, 0.))
+        self.assertAlmostEqual(r["start"]["recordedXYZ"]["y"]-r["start"]["simulatedStartY"], .00471960607)
+        failures = [case for case in r["results"] if not case["finished"]]
+        self.assertEqual([f["name"] for f in failures], ["recent-d-fast", "recent-d-low-delay"])
+        for f in failures:
+            self.assertEqual(f["stoppedLeg"], 6)
+            self.assertIn("terrain height unresolved", f["stopReason"])
+        for strip in r["strips"]:
+            self.assertFalse(strip["stressedCenterlineShellClear"])
 
     def test_both_ramps_and_all_stations_replay_under_original_limits(self):
         legs, strips = course.prepare(ROOT)

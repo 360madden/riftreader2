@@ -1,6 +1,6 @@
 """Stopped controller replay from the last flat Watch checkpoint across the bridge.
 
-python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH]
+python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH] [--tangent-gap-y N]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -18,7 +18,8 @@ from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import Position, planar_distance
 from scripts.physical_position_terrain import OFFSET, REFERENCE
 from scripts.verify_navigation_sweep import _cross, _sub, read_mesh, player_support_sweep
-from scripts.waypoint_bridge_floor import strip_grade
+from scripts.waypoint_bridge_contact_calibration import FloorContact, MARGIN as CONTACT_MARGIN
+from scripts.waypoint_bridge_floor import strip_projection
 from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL
 from scripts.waypoint_grade_pulse import slope_pulse_limit
 from scripts.waypoint_local_corridor import GUARD, RADIAL, MARGIN
@@ -245,11 +246,12 @@ def _obstacles(line, corners, slope, rows, meshes, obstacles, boxes):
 
 class _Lane(TerrainFeedback):
     """Reuse prediction and trace checks strictly in simulation, never a live corridor."""
-    def __init__(self, start, end, sample, slope):
+    def __init__(self, start, end, sample, slope, *, faces, disk):
         self.origin, self.length = start, planar_distance(start, end)
         self.s, self.c = (end.x-start.x)/self.length, (end.z-start.z)/self.length
         self.low, self.high = -PADDING, self.length+PADDING
         self.lateral, self.sample = LATERAL, sample
+        self.faces, self.disk = faces, disk
         self.forward_limit = slope_pulse_limit(slope)
         self.model = dict(schema="rr2.simulated-bridge-strip/1", bearing=math.degrees(math.atan2(self.s, self.c)),
                           **LIMITS)
@@ -260,15 +262,23 @@ class _Lane(TerrainFeedback):
         x, y, z = _point(position)
         along, lateral = self._project(x, z)
         predicted = self.sample(x, z)
-        bound = abs(y-predicted)+self.variation
+        # The strip-wide estimate can charge a steep plane's slope lift
+        # twice, even on a single flat. Bound the *unlifted* floor change
+        # separately from the possible lifts of faces meeting this disk.
+        raw, low, high, slope = self.disk(x, z)
+        base = raw + OFFSET
+        _require(0 <= low <= high and 0 <= slope and
+                 base+low-GUARD <= predicted <= base+high+GUARD, "inconsistent bridge disk")
+        local = max(abs(y-(base+low)), abs(y-(base+high)))+slope*RADIAL+GUARD
+        bound = min(abs(y-predicted)+self.variation, local)
         _require(bound <= REFERENCE, "bridge height outside reference")
         return dict(along=along, lateral=lateral, heightBound=bound, predictedY=predicted)
 
 
 def _strip(sources, start, end, count):
     floor = sources["floors"]
-    grade = strip_grade(floor, sources["deck_indices"], start, end,
-                        width=WIDTH+REACH, padding=PAD+REACH)
+    grade, disk = strip_projection(floor, sources["deck_indices"], start, end,
+                                   width=WIDTH+REACH, padding=PAD+REACH, radial=RADIAL)
     slope = grade["maximumSlope"]
     x, z = start
     dx, dz = end[0]-x, end[1]-z
@@ -309,7 +319,7 @@ def _strip(sources, start, end, count):
     positions = [point(*start)]+[point(*station(length*i/count)) for i in range(1, count)]+[point(*end)]
     legs = []
     for p, q in zip(positions, positions[1:]):
-        lane = _Lane(p, q, sample, slope)
+        lane = _Lane(p, q, sample, slope, faces=selected, disk=disk)
         lane.check(p)
         lane.check(q)
         legs.append((p, q, lane))
@@ -368,10 +378,32 @@ def _west(root):
                                approachStages=len(legs), automaticResume=False)
 
 
-def _results(legs, heading, cases):
+def _tangent_feedback(gap):
+    """Simulate a measured-size lower sphere on the finite floor triangles.
+
+    Each admitted center is at least .55 inside the source coverage for
+    both terrain and bridge lanes. The sphere needs only .25 + the margin.
+    An added vertical residual is a sensitivity test, never a clearance.
+    """
+    _require(type(gap) in (int, float) and abs(gap) <= SHELL, "invalid tangent gap")
+
+    @lru_cache(maxsize=80)
+    def floor(guard):
+        return FloorContact(guard.faces)
+
+    @lru_cache(maxsize=8192)
+    def height(guard, x, z):
+        guard._project(x, z)
+        y, _, _ = floor(guard)(x, z, radius=.25, margin=CONTACT_MARGIN)
+        return y + gap
+
+    return height
+
+
+def _results(legs, heading, cases, *, foot_height=None):
     results = []
     for case in cases:
-        trial = replay.approach_trial(legs, heading, case)
+        trial = replay.approach_trial(legs, heading, case, foot_height=foot_height)
         row = {k: trial[k] for k in ("name", "completed", "turns", "maximumPulses", "stopReason",
                                      "stoppedLeg", "stoppedStage", "maxima", "turnPulses")}
         row.update(phase=case.phase, finished=trial["completed"] == len(legs)
@@ -380,7 +412,8 @@ def _results(legs, heading, cases):
     return results
 
 
-def review(root, *, from_west=False, motion_367=None):
+def review(root, *, from_west=False, motion_367=None, tangent_gap_y=None):
+    height = None if tangent_gap_y is None else _tangent_feedback(tangent_gap_y)
     legs, strips = prepare(root, motion_367=motion_367)
     heading = 90.
     cases = replay.CASES + replay.CHALLENGES
@@ -408,13 +441,20 @@ def review(root, *, from_west=False, motion_367=None):
         # turn rates and limits, and replay the original stress cases separately.
         cases = tuple(replace(c, phase=c.phase*.45) if c.phase else c for c in replay.CASES)
         controls = tuple(c for c in replay.CASES if c.phase) + replay.CHALLENGES
-        stress = _results(legs, heading, controls)
+        if height is not None:
+            p, _, guard = legs[0]
+            start["simulatedStartY"] = height(guard, p.x, p.z)
+        stress = _results(legs, heading, controls, foot_height=height)
         count = sum(r["finished"] for r in stress)
         extra.update(start=start, phaseScale=.45, stressResults=stress, stressCompleteCases=count,
                      stressStoppedCases=len(stress)-count,
                      startScope="Recorded XZ and bearing only. Simulated Y follows the model. "
                                 "No continuity with a live session is inferred.")
-    results = _results(legs, heading, cases)
+    if height is not None:
+        extra["tangentModel"] = dict(radius=.25, margin=CONTACT_MARGIN, gapY=tangent_gap_y,
+                                     scope="Simulated vertical gap above finite floor tangency before "
+                                           "read errors. No measured response or clearance inferred.")
+    results = _results(legs, heading, cases, foot_height=height)
     count = sum(r["finished"] for r in results)
     return dict(schema="rr2.stopped-bridge-course/1", host="LEGION", **LIMITS, **extra,
                 modelSha256=pins.MODEL, playerSha256=player.REPORT, meshSha256=pins.MESH,
@@ -432,9 +472,12 @@ def main(argv=None):
     parser.add_argument("--from-west", action="store_true",
                         help="prepend 32 stopped approach legs and run separate full-drift controls")
     parser.add_argument("--motion-367", type=Path, help="test the pinned Watch 367 motion envelope")
+    parser.add_argument("--tangent-gap-y", type=float,
+                        help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
     try:
         args = parser.parse_args(argv)
-        report = review(args.root, from_west=args.from_west, motion_367=args.motion_367)
+        report = review(args.root, from_west=args.from_west, motion_367=args.motion_367,
+                        tangent_gap_y=args.tangent_gap_y)
         print(json.dumps(report, allow_nan=False))
         if report.get("status") == "blocked":
             return 2
