@@ -56,15 +56,16 @@ class PlayerTerrainTests(unittest.TestCase):
     def test_bridge_guards_and_source_legs_are_untouched(self):
         leg = self.planner.origin, self.planner.goal(2.), self.planner
         tail = [(None, None, object()) for _ in range(48)]
-        original = [leg]*32+tail
-        comparison = trial.terrain_trial(original)
-        self.assertEqual(comparison[-48:], tail)
-        self.assertTrue(all(g is self.planner for _, _, g in original[:32]))
-        self.assertTrue(all(type(g) is trial.PlayerTerrainTrial for _, _, g in comparison[:32]))
-        with self.assertRaisesRegex(ValueError, "complete"):
-            trial.terrain_trial(original[:-1])
-        with self.assertRaisesRegex(ValueError, "original terrain"):
-            trial.terrain_trial(comparison)
+        for count in (32, 37):
+            original = [leg]*count+tail
+            comparison = trial.terrain_trial(original)
+            self.assertEqual(comparison[-48:], tail)
+            self.assertTrue(all(g is self.planner for _, _, g in original[:count]))
+            self.assertTrue(all(type(g) is trial.PlayerTerrainTrial for _, _, g in comparison[:count]))
+            with self.assertRaisesRegex(ValueError, "complete"):
+                trial.terrain_trial(original[:-1])
+            with self.assertRaisesRegex(ValueError, "original terrain"):
+                trial.terrain_trial(comparison)
 
     def test_alternative_cannot_replace_primary_veto(self):
         with patch.object(course, "prepare", side_effect=AssertionError), redirect_stdout(StringIO()) as out:

@@ -172,6 +172,32 @@ class MotionTests(unittest.TestCase):
         self.assertEqual(report["motion368"]["minimumGap"], .30)
         self.assertNotIn("results", report)
 
+    def test_west_bypass_requires_the_full_paired_route(self):
+        for opts in ([], ["--detour"], ["--from-west"], ["--from-west", "--detour", "--motion-367", "a"]):
+            with self.subTest(args=opts), patch.object(course, "_west", side_effect=AssertionError), \
+                    patch.object(course, "_motion_boxes", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+                self.assertEqual(course.main([".", "--west-bypass", *opts]), 2)
+            report = json.loads(out.getvalue())
+            self.assertTrue(report["STOP"] and report["simulationOnly"])
+            self.assertFalse(report["executionEligible"] or report["inputSent"])
+            self.assertIn("requires", report["reason"])
+        for option in (1, "true", None):
+            with self.assertRaisesRegex(ValueError, "western bypass"):
+                course.review(ROOT, west_bypass=option, detour=True, from_west=True)
+
+    def test_west_bypass_refuses_a_short_or_disconnected_approach(self):
+        tip = Position(*course.TIP)
+        bridge = [(tip, tip, None)]*48
+        from types import SimpleNamespace
+        for length, finish, message in ((32, tip, "stage count"), (37, Position(0., 1., 2.), "handoff")):
+            prefix = [(tip, finish, SimpleNamespace()) for _ in range(length)]
+            with patch.object(course, "prepare", return_value=(bridge, [])), \
+                    patch.object(course, "_west", return_value=([], 77., {})), \
+                    patch("scripts.waypoint_wide_seam.replace_seam", return_value=(prefix, {})), \
+                    patch.object(course, "_results", side_effect=AssertionError), \
+                    self.assertRaisesRegex(ValueError, message):
+                course.review(ROOT, from_west=True, west_bypass=True, detour=True)
+
 
 class ResponseTests(unittest.TestCase):
     def test_each_cycle_pairs_delay_rate_and_signed_lateral_and_restarts_per_phase(self):
@@ -383,6 +409,25 @@ class GeometryTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/course.player.OWNER/"report.json").is_file(), "LEGION archive unavailable")
 class RetainedTests(unittest.TestCase):
+    @unittest.skipUnless(all((ROOT/f"bridge-variant/motion-{n}-01.json").is_file() for n in (367, 368))
+                         and (ROOT/"navigation-live-02/stage-leg22/settled.json").is_file()
+                         and (ROOT/"seam-wide-01/terrain.obj").is_file(), "western bypass archive unavailable")
+    def test_west_bypass_preserves_the_bridge_vetoes_and_turn_budget(self):
+        a, b = (ROOT/f"bridge-variant/motion-{n}-01.json" for n in (367, 368))
+        r = course.review(ROOT, motion_367=a, motion_368=b, from_west=True, detour=True,
+                          west_bypass=True, tangent_gap_y=0.)
+        self.assertTrue(r["westBypass"] and r["detour"] and r["STOP"] and r["simulationOnly"])
+        self.assertFalse(r["inputSent"] or r["executionEligible"] or r["contactResponseVerified"]
+                         or r["anchorExtentsVerified"] or r["worldCollisionVerified"])
+        self.assertEqual((r["start"]["approachStages"], r["stages"]), (37, 85))
+        self.assertEqual(len(r["seamDetour"]["guides"]), 16)
+        self.assertEqual(r["liveStopXYZ"], course.TIP)
+        self.assertEqual([s["stages"] for s in r["strips"]], [4, 4, 40])
+        self.assertTrue(all(not s["stressedCenterlineShellClear"] for s in r["strips"]))
+        self.assertTrue(r["motion367"]["marginProved"] and r["motion368"]["marginProved"])
+        self.assertEqual((r["completeCases"], r["stressStoppedCases"]), (12, 10))
+        self.assertTrue(all(t["completed"] == 85 and t["maximumPulses"] <= 5 for t in r["results"]))
+
     @unittest.skipUnless(all((ROOT/f"bridge-variant/motion-{n}-01.json").is_file() for n in (367, 368))
                          and (ROOT/"navigation-live-02/stage-leg22/settled.json").is_file(),
                          "paired motion and West archives unavailable")

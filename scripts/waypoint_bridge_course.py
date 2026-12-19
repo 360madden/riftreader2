@@ -1,7 +1,7 @@
 """Stopped controller replay from the last flat Watch checkpoint across the bridge.
 
 python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH] [--motion-368 PATH]
-    [--detour] [--tangent-gap-y N] [--west-responses] [--compare-player-height]
+    [--detour] [--west-bypass] [--tangent-gap-y N] [--west-responses] [--compare-player-height]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -505,7 +505,9 @@ def _compare_player(legs, heading, cases, controls, height, root, groups):
 
 
 def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False,
-           west_responses=False, compare_player_height=False):
+           west_responses=False, compare_player_height=False, west_bypass=False):
+    _require(type(west_bypass) is bool and (not west_bypass or (from_west is True and detour is True)),
+             "western bypass requires --from-west and --detour")
     _require(type(compare_player_height) is bool and (not compare_player_height or (from_west and detour)),
              "player height comparison requires the complete West detour")
     height = None if tangent_gap_y is None else _tangent_feedback(tangent_gap_y)
@@ -513,7 +515,7 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
     heading = 90.
     cases = replay.CASES + replay.CHALLENGES
     distance = sum(s["distanceXZ"] for s in strips)
-    extra = dict(detour=detour)
+    extra = dict(detour=detour, westBypass=west_bypass)
     unresolved = []
     for ordinal, path in ((367, motion_367), (368, motion_368)):
         if path is None:
@@ -537,8 +539,13 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
     if from_west:
         prefix, heading, start = _west(Path(root))
         if detour:
-            from scripts.waypoint_seam_detour import replace_seam
+            if west_bypass:
+                from scripts.waypoint_wide_seam import replace_seam
+            else:
+                from scripts.waypoint_seam_detour import replace_seam
             prefix, extra["seamDetour"] = replace_seam(root, prefix)
+            _require(len(prefix) == (37 if west_bypass else 32), "invalid detour stage count")
+            start["approachStages"] = len(prefix)
             for _, _, guard in prefix:
                 guard.split_long_turns = True
         _require(len(legs) == 48 and prefix[-1][1] == legs[0][0], "invalid bridge handoff")
@@ -584,12 +591,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--from-west", action="store_true",
-                        help="prepend 32 stopped approach legs and run separate full-drift controls")
+                        help="prepend the stopped approach and run separate full-drift controls")
     parser.add_argument("--motion-367", type=Path, help="test the pinned Watch 367 motion envelope")
     parser.add_argument("--motion-368", type=Path, help="test the pinned Watch 368 motion envelope")
     parser.add_argument("--detour", action="store_true",
                         help="test two bends around the tracks and, with --from-west, skirt the steep seam. "
                              "Requires --motion-367 and --motion-368.")
+    parser.add_argument("--west-bypass", action="store_true",
+                        help="take 37 approach legs west of boulder 106 instead of 32. "
+                             "Requires --from-west and --detour.")
     parser.add_argument("--tangent-gap-y", type=float,
                         help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
     parser.add_argument("--west-responses", action="store_true",
@@ -601,7 +611,8 @@ def main(argv=None):
         args = parser.parse_args(argv)
         report = review(args.root, from_west=args.from_west, motion_367=args.motion_367,
                         motion_368=args.motion_368, tangent_gap_y=args.tangent_gap_y, detour=args.detour,
-                        west_responses=args.west_responses, compare_player_height=args.compare_player_height)
+                        west_responses=args.west_responses, compare_player_height=args.compare_player_height,
+                        west_bypass=args.west_bypass)
         print(json.dumps(report, allow_nan=False))
         if report.get("status") == "blocked":
             return 2

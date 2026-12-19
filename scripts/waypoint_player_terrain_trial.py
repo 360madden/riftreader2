@@ -1,4 +1,4 @@
-"""Offline height comparison on the 32 terrain legs before the Watch ramp.
+"""Offline height comparison on terrain legs before the Watch ramp.
 
 Only the slope correction in the observation check uses the measured .25
 lower sphere. Keep the .060 offset, planner XYZ, full observation disk,
@@ -45,6 +45,6 @@ class PlayerTerrainTrial(TerrainFeedback):
 
 
 def terrain_trial(legs):
-    if len(legs) != 80:
+    if len(legs) not in (80, 85):
         raise ValueError("expected complete stopped terrain and bridge course")
-    return [(p, q, PlayerTerrainTrial(guard)) for p, q, guard in legs[:32]] + legs[32:]
+    return [(p, q, PlayerTerrainTrial(guard)) for p, q, guard in legs[:-48]] + legs[-48:]
