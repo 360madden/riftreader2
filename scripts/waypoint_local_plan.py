@@ -5,6 +5,8 @@ current-position mode uses an existing read-only pose session. A calculated
 route is not a Waypoints playback route.
 Supply alternative approach coordinates for the same objective; choose the
 shortest complete, bounded-snap path rather than the closest straight-line goal.
+Repeat --source-review for saved-mesh alternatives to exclude unreviewed paths,
+represented intersections and unresolved faces. This cannot establish clearance.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ if str(ROOT) not in sys.path:
 
 from scripts import waypoint_destination_plan as shared
 from scripts.waypoint_candidate_adoption import _valid_bounds
-from scripts.waypoint_navigation_candidate import inspect_candidate, _finite_number
+from scripts.waypoint_navigation_candidate import MAX_CASTS_BYTES, inspect_candidate, _finite_number, _read_document
 from scripts.waypoint_progress import write_json_atomic
 from scripts.observe_physical import valid_host_name
 from scripts.physical_rift import _utc_tick_order_key
@@ -204,11 +206,37 @@ def _scoped_pose(patch_document, observation):
     return xyz
 
 
+def _apply_source_reviews(rows, references):
+    """Match only complete candidates, independently of review order or goal index."""
+    pending = {row["candidateId"]: row for row in rows if row["status"] == "complete-candidate"}
+    index_id = None
+    for ref in references:
+        review, digest = _read_document(ref["path"], MAX_CASTS_BYTES)
+        if digest != ref["sha256"]:
+            raise ValueError("local-planning-input-changed")
+        subject = review.get("subjectId") if isinstance(review, dict) else None
+        if not isinstance(subject, str) or subject not in pending:
+            raise ValueError("source-review-duplicate-or-unmatched-candidate")
+        row = pending.pop(subject)
+        candidate, candidate_sha = _read_document(row["candidate"]["path"], 32 * 1024 * 1024)
+        if candidate_sha != row["candidate"]["sha256"]:
+            raise ValueError("local-candidate-changed-before-selection")
+        evidence = inspect_candidate(candidate, source_review=review)["sourceReview"]
+        if index_id is not None and evidence["indexId"] != index_id:
+            raise ValueError("source-review-index-mismatch")
+        index_id = evidence["indexId"]
+        row["sourceReview"] = dict(evidence, evidenceFileSha256=digest)
+        if evidence["status"] != "no-represented-intersections":
+            row.update(status="unavailable", reason=evidence["status"])
+    for row in pending.values():
+        row.update(status="unavailable", reason="source-review-required")
+
+
 def plan_local(*, expected_host, start=None, goals, output_directory, patch=None, build=None,
                obstacles=None, area=None, search_extent=.55, max_horizontal_snap=.30,
                max_vertical_snap=.50, timeout_seconds=120, riftworld_root=None,
                riftworld_python=None, riftworld_upstream=None, from_current=False,
-               session=None, runner=subprocess.run):
+               session=None, source_reviews=None, runner=subprocess.run):
     """Choose one local geometry candidate; never authorize movement or edit a route."""
     host = platform.node()
     if not valid_host_name(host) or not valid_host_name(expected_host) or host.casefold() != expected_host.casefold():
@@ -237,6 +265,16 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
             or (obstacles is not None and (patch is not None or build is not None
                                           or not isinstance(area, str) or not area.strip()))):
         raise ValueError("choose patch+build or obstacles+area")
+    review_refs = []
+    if source_reviews is not None:
+        if obstacles is not None:
+            raise ValueError("source-reviews-require-saved-mesh")
+        if not isinstance(source_reviews, (tuple, list)) or not 1 <= len(source_reviews) <= len(goals):
+            raise ValueError("provide one source review per reviewed goal")
+        for path in map(Path, source_reviews):
+            if not path.is_file() or not 0 < path.stat().st_size <= MAX_CASTS_BYTES:
+                raise ValueError("invalid-source-review-file")
+            review_refs.append(shared._reference(path))
     registered = shared._registered_riftworld(riftworld_root, riftworld_python, riftworld_upstream)
     root, _, python = shared._riftworld_tools(riftworld_root, riftworld_python, registered)
     upstream = shared._configured_riftworld_upstream(riftworld_upstream, registered)
@@ -280,6 +318,8 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
             layer /= "obstacles.json"
         inputs = {"obstacles": shared._reference(layer)}
         output.mkdir(exist_ok=False)
+
+    inputs.update({f"sourceReview{i}": ref for i, ref in enumerate(review_refs)})
 
     def unchanged():
         if any(shared._hash(ref["path"]) != ref["sha256"] for ref in inputs.values()):
@@ -334,10 +374,15 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
                 if completed.returncode != 0:
                     raise ValueError("planner-exit-contradicts-complete-path")
                 row.update(status="complete-candidate", pathLength3d=metric[0], score=metric[1])
+                if obstacles is None:
+                    row["candidateId"] = candidate["candidateId"]
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             row.update(status="unavailable", reason=str(error)[:400])
         unchanged()
         rows.append(row)
+
+    if review_refs:
+        _apply_source_reviews(rows, review_refs)
 
     # Deterministic tie-break: caller's alternative order. Recheck every
     # candidate byte pin before selecting, including the ones not selected.
@@ -370,6 +415,7 @@ def plan_local(*, expected_host, start=None, goals, output_directory, patch=None
               "status": "planned-candidate" if selected else "unavailable",
               "backend": "decoded-obstacle" if obstacles is not None else "saved-detour",
               "startXYZ": start, "inputs": inputs, "alternatives": rows, "selected": selected,
+              "sourceReviewRequired": bool(review_refs),
               **({"startSource": "current-native-candidate", "startObservation": observation,
                   "postPlanningObservation": after, "observationAdmission": admission,
                   "observationBlocker": blocker} if from_current else {}),
@@ -392,6 +438,8 @@ def main(argv=None):
     parser.add_argument("--out-dir", dest="output_directory", type=Path, required=True)
     parser.add_argument("--patch", type=Path)
     parser.add_argument("--build", type=Path)
+    parser.add_argument("--source-review", dest="source_reviews", type=Path, action="append",
+                        help="repeat for saved-mesh candidates to require matching RiftWorld source reviews")
     parser.add_argument("--obstacles", type=Path)
     parser.add_argument("--area")
     parser.add_argument("--search-extent", type=float, default=.55)

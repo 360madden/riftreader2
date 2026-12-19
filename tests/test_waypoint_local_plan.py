@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from scripts import waypoint_local_plan as local
 from scripts.waypoint_candidate_adoption import reject_review_route
-from tests.test_waypoint_navigation_candidate import sample, sign
+from tests.test_waypoint_navigation_candidate import content_id, sample, sign, source_evidence
 
 
 def candidate(start, goal, points, *, status="complete"):
@@ -44,13 +44,16 @@ class LocalPlanTests(unittest.TestCase):
         self.calls = 0
         self.change = None
 
+    def alternative(self, index):
+        goal = self.goals[index]
+        # The nearer goal has a longer obstacle detour; the farther one wins.
+        points = [self.start, [0, 1, 5], [2, 1, 5], goal] if not index else [self.start, goal]
+        return candidate(self.start, goal, points)
+
     def runner(self, args, **kwargs):
         self.assertEqual(args[2:5], ["-m", "riftworld", "query"])
         self.assertEqual(kwargs["timeout"], 120)
-        goal = self.goals[self.calls]
-        # The nearer goal has a longer obstacle detour; the farther one wins.
-        points = [self.start, [0, 1, 5], [2, 1, 5], goal] if not self.calls else [self.start, goal]
-        value = candidate(self.start, goal, points)
+        value = self.alternative(self.calls)
         if self.change:
             self.change(self.calls, value)
         path = Path(args[args.index("--out")+1])
@@ -68,11 +71,87 @@ class LocalPlanTests(unittest.TestCase):
         result = self.plan()
         self.assertEqual(1, result["selected"]["index"])
         self.assertEqual(3.0, result["selected"]["pathLength3d"])
+        self.assertFalse(result["sourceReviewRequired"])
         self.assertFalse(result["movementEligible"])
         self.assertFalse(result["inputSent"])
         self.assertNotIn("waypoints", result)
         self.assertEqual(2, self.calls)
         self.assertEqual(result, json.loads((self.output/"plan.json").read_text()))
+
+    def review(self, index, *, finding=None, index_id="b"*64):
+        value = self.alternative(index)
+        doc = source_evidence(value)
+        points = [[float(x) for x in p["xyz"]] for p in value["points"]]
+        rows = [dict(segment=i, startXYZ=a, endXYZ=b, bodyResults=[])
+                for i, (a, b) in enumerate(zip(points, points[1:]))]
+        if finding == "hit":
+            rows[0]["bodyResults"] = [{"surfaceHits": [{"face": 201}]}]
+            doc.update(status="source-intersections", intersectionSegments=[0])
+        elif finding == "unresolved":
+            rows[0]["bodyResults"] = [{"degenerateUnresolvedFaces": [3]}]
+            doc.update(status="unresolved-faces", unresolvedSegments=[0])
+        doc.update(pointsXYZ=points, indexId=index_id)
+        doc["query"].update(pointsXYZ=points, indexId=index_id, segments=rows, segmentCount=len(rows),
+                            pathId=content_id(dict(schema="riftworld.source-path/1", frame="rift-source-xyz",
+                                                   pointsXYZ=points)))
+        path = self.root/f"review-{index}.json"
+        path.write_text(json.dumps(dict(doc, reviewId=content_id(doc))), encoding="utf-8")
+        return path
+
+    def test_reviewed_set_excludes_shorter_hit_by_id_and_preserves_limits(self):
+        reviews = [self.review(1, finding="hit"), self.review(0)]
+        result = self.plan(source_reviews=reviews)
+        self.assertTrue(result["sourceReviewRequired"])
+        self.assertEqual(0, result["selected"]["index"])
+        blocked = result["alternatives"][1]
+        self.assertEqual("source-intersections", blocked["reason"])
+        self.assertEqual(0, blocked["sourceReview"]["firstAffectedSegment"])
+        self.assertEqual(self.alternative(1)["candidateId"], blocked["candidateId"])
+        evidence = result["selected"]["sourceReview"]
+        self.assertEqual(local.shared._hash(reviews[1]), evidence["evidenceFileSha256"])
+        self.assertEqual(1, evidence["unknownBodyCount"])
+        self.assertEqual(2, evidence["unmatchedPlacementCounts"]["placement-unresolved"])
+        self.assertTrue(evidence["STOP"])
+        self.assertFalse(evidence["navigationQualified"] or evidence["worldCollisionVerified"])
+        self.assertFalse(result["movementEligible"] or result["inputSent"] or result["currentRouteChanged"])
+
+    def test_unresolved_and_unreviewed_cannot_win_when_no_alternative_remains(self):
+        result = self.plan(source_reviews=[self.review(0, finding="unresolved")])
+        self.assertIsNone(result["selected"])
+        self.assertEqual("unavailable", result["status"])
+        self.assertEqual(["unresolved-faces", "source-review-required"],
+                         [row["reason"] for row in result["alternatives"]])
+
+    def test_reviews_reject_duplicate_wrong_subject_bad_digest_and_mixed_index(self):
+        for case in ("duplicate", "unmatched", "digest", "index"):
+            with self.subTest(case=case):
+                self.calls = 0
+                first = self.review(0)
+                second = self.review(1, index_id="c"*64 if case == "index" else "b"*64)
+                if case == "duplicate":
+                    second = first
+                elif case in ("unmatched", "digest"):
+                    data = json.loads(second.read_text())
+                    data["subjectId" if case == "unmatched" else "reviewId"] = "f"*64
+                    second.write_text(json.dumps(data))
+                output = self.root/case
+                with self.assertRaisesRegex(ValueError, "source.review"):
+                    self.plan(source_reviews=[first, second], output_directory=output)
+                self.assertFalse((output/"plan.json").exists())
+
+    def test_review_changed_during_query_aborts_before_selection(self):
+        review = self.review(0)
+        self.change = lambda *_: review.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "local-planning-input-changed"):
+            self.plan(source_reviews=[review])
+        self.assertFalse((self.output/"plan.json").exists())
+
+    def test_empty_review_set_and_obstacle_mode_have_no_diagnostic_fallback(self):
+        with self.assertRaisesRegex(ValueError, "one source review"):
+            self.plan(source_reviews=[])
+        with self.assertRaisesRegex(ValueError, "require-saved-mesh"):
+            self.plan(patch=None, build=None, obstacles=self.patch, area="A", source_reviews=[self.review(0)])
+        self.assertEqual(0, self.calls)
 
     def watch_patch(self, bounds=(0, 0, 2, 3, 2, 5)):
         coordinates = sample()["coordinates"]
