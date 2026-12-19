@@ -33,7 +33,8 @@ def project(path, x, z):
             yield math.hypot(x-ax-dx*t, z-az-dz*t), ay+(by-ay)*t
 
 
-def replay(path, bearing, floor_y=None, *, fast=False, response=None):
+def replay(path, bearing, floor_y=None, *, fast=False, response=None, bounds=app.ArrivalBounds(),
+           observation_id=None, turn_walk=0., yaw=0.):
     """Use one controller, one initial pose and one trip budget across every seam."""
     model = WestModel()
     model.position = Position(*path[0])
@@ -45,6 +46,31 @@ def replay(path, bearing, floor_y=None, *, fast=False, response=None):
     rng = random.Random(123)
     if fast:
         response = (1.12, .96, 1.04, 5)
+
+    if observation_id is not None:
+        # Separate streams keep signed height errors independent of the
+        # radial XZ direction, heading jitter and pulse timing.
+        read = model.read
+        feedback = random.Random(222)
+        heights = random.Random(7100000 + observation_id)
+        angles = random.Random(9400000 + observation_id)
+
+        def observe():
+            snap = read()
+            position = model.position
+            theta = angles.uniform(0., math.tau)
+            delta = bounds.height_error if heights.getrandbits(1) else -bounds.height_error
+            reported = Position(position.x + bounds.horizontal_error * math.cos(theta),
+                                position.y + delta,
+                                position.z + bounds.horizontal_error * math.sin(theta))
+            # Keep yaw on the same draw as the historical XYZ noise model.
+            feedback.random()
+            feedback.random()
+            heading = heading_error(model.bearing + feedback.uniform(-yaw, yaw), 0)
+            return app.Snapshot(reported, heading, snap.acquired, snap.source)
+
+        model.read = observe
+
 
     def follow(action, *, focus):
         before, heading = model.position, model.bearing
@@ -60,6 +86,7 @@ def replay(path, bearing, floor_y=None, *, fast=False, response=None):
                 speed = model.calibrations(None)["w"]
                 model.position = Position(before.x + elapsed*speed.dx_per_ms, before.y,
                                           before.z + elapsed*speed.dz_per_ms)
+                model.bearing = heading_error(heading + turn_walk, 0)
             else:
                 model.bearing = heading_error(heading + model.turn_rates()[action.key]*elapsed, 0)
         if action.key == "w":
@@ -72,8 +99,32 @@ def replay(path, bearing, floor_y=None, *, fast=False, response=None):
     model.pulse = follow
     with patch.object(app.time, "monotonic", clock.monotonic), patch.object(app.time, "sleep", clock.sleep):
         legs = app.run_route(model, [(str(i), x, z) for i, (x, _, z) in enumerate(path)],
-                             SimStop(clock), face_waypoints=True, goal_heights=[p[1] for p in path])
+                             SimStop(clock), face_waypoints=True, goal_heights=[p[1] for p in path],
+                             arrival_bounds=bounds)
     return legs, model.calls, trace
+
+
+# Forward speed, left/right turn scale, timing jitter (ms), walking drift
+# and observed yaw jitter (degrees). The ordinal fixes the feedback seed.
+PROFILES = {
+    "ideal": (1, 1, 1, 0, 0, 0),
+    "slow": (.87, 1.05, .95, 4, 0, 0),
+    "fast": (1.12, .96, 1.04, 5, 0, 0),
+    "jitter": (1, 1, 1, 8, 0, 0),
+    "drift": (1, 1, 1, 0, .08, 0),
+    "noise": (1, 1, 1, 0, 0, .1),
+    "combined": (1.06, .97, 1.03, 3, 0, .05),
+}
+
+
+def joint_replay(points, name, index, bounds):
+    speed, left, right, jitter, drift, yaw = PROFILES[name]
+    path = points if index < 4 else points[::-1]
+    bearing = (55.27219619177515 + 90*(index % 4) + 180) % 360 - 180
+    return replay(path, bearing, response=(speed, left, right, jitter),
+                  bounds=bounds, observation_id=123000 + 10*list(PROFILES).index(name) + index,
+                  turn_walk=drift, yaw=yaw)
+
 
 
 class CorridorTests(unittest.TestCase):
@@ -179,6 +230,23 @@ class CorridorTests(unittest.TestCase):
                         for a, b in zip(trace, trace[1:]):
                             if min(a[0], b[0]) <= 7236 and max(a[0], b[0]) >= 7234:
                                 self.assertIsNone(_span(_point(a), _point(b), steep, 2130))
+
+
+    def test_full_radial_and_signed_height_error_on_every_observation(self):
+        east = json.loads((FIXTURE.parent / "watch_east_detour.json").read_bytes())
+        points = assemble(substitute(route(), east))["pointsXYZ"]
+        bounds = app.ArrivalBounds.independent_reads(horizontal_error=.01, height_error=.020326)
+        self.assertEqual(bounds.approach_reserve, .02)
+        for name in PROFILES:
+            for index in range(8):
+                with self.subTest(profile=name, index=index):
+                    legs, _, _ = joint_replay(points, name, index, bounds)
+                    self.assertEqual(len(legs), 251)
+                    for leg in legs:
+                        self.assertEqual(leg["status"], "arrived")
+                        self.assertLessEqual(leg["distance"] + bounds.horizontal_error, .30)
+                        dy = abs(leg["position"]["y"] - leg["goal"]["y"])
+                        self.assertLessEqual(dy + bounds.height_error, .50)
 
 
     def test_connected_round_trip_directions_and_entry_headings(self):

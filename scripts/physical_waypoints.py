@@ -759,6 +759,19 @@ class ArrivalBounds:
     height_error: float = 0.
     approach_reserve: float = 0.
 
+    @classmethod
+    def independent_reads(cls, *, horizontal_error, height_error):
+        """Plan for opposite errors on two stationary observations.
+
+        A sample inside R - 3h can move by up to 2h on the next read and
+        still satisfy R - h. Real movement or a larger error can still
+        stop the leg. The released confirmation is always mandatory.
+        """
+        if type(horizontal_error) not in (int, float):
+            raise WaypointError("Expected a numeric horizontal error")
+        return cls(horizontal_error, height_error, 2 * horizontal_error)
+
+
     def __post_init__(self):
         for value in (self.horizontal_error, self.height_error, self.approach_reserve):
             if type(value) not in (int, float) or not 0 <= value < .5:
