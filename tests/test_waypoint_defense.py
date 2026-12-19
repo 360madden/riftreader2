@@ -42,7 +42,7 @@ class DefenseTests(unittest.TestCase):
         return UTC + timedelta(seconds=self.clock + delay)
 
     def read(self, *, combat=True, incoming=False, hit=False, hp=100, delay=.25, edit=None,
-             forge=None, age=0., change_hit=None, host_lag=0., read_time=.01, pending=False):
+             forge=None, age=0., change_hit=None, host_lag=0., read_time=.01, pending=False, awaiting=False):
         self.clock += delay
         self.sequence += 1
         if incoming:
@@ -83,7 +83,7 @@ class DefenseTests(unittest.TestCase):
         if forge:
             forge(report)
         answer = self.p.update(report, frame, sampled_at=sampled, started_at=started,
-                               now=sampled+age, hit=evidence, preflight_pending=pending)
+                               now=sampled+age, hit=evidence, preflight_pending=pending, awaiting_release=awaiting)
         if answer["action"] != "wait-hit":
             self.marker = None
         self.assertFalse(answer["inputSent"] or answer["executionEligible"] or answer["automaticResume"])
@@ -148,9 +148,10 @@ class DefenseTests(unittest.TestCase):
     def test_sparse_flags_cannot_imply_recovery_or_combat(self):
         self.sparse_setup()
         self.onset(combat=False)
-        self.assertEqual(self.release()["action"], "wait")
         for _ in range(7):
-            self.assertEqual(self.read(combat=False), "wait")
+            self.assertEqual(self.read(combat=False, awaiting=True), "release-motion")
+            self.assertFalse(self.p.directed_attack)
+        self.assertEqual(self.release()["action"], "halt")
         self.assertEqual(self.p.attempts, 0)
         self.sparse_setup()
         self.onset()
@@ -170,7 +171,8 @@ class DefenseTests(unittest.TestCase):
                        dict(casterType="bad", casterPlayer=False), dict(damage=None)):
             self.sparse_setup()
             self.onset(edit=lambda f: f["combatLatch"]["lastAttack"].update(change))
-            self.assertEqual(self.release()["action"], "wait", change)
+            self.assertFalse(self.p.directed_attack, change)
+            self.assertEqual(self.release()["action"], "halt", change)
         for nonplayer in (True, False):
             self.sparse_setup()
             def no_template(f):
@@ -179,7 +181,7 @@ class DefenseTests(unittest.TestCase):
                 if nonplayer:
                     last["casterPlayer"] = False
             self.onset(edit=no_template)
-            self.assertEqual(self.release()["action"], "strike" if nonplayer else "wait")
+            self.assertEqual(self.release()["action"], "strike" if nonplayer else "halt")
 
     def test_sparse_requires_matching_native_and_caster_selection(self):
         for target_id, native_id, expected in ((A, A, "strike"), (B, B, "halt"), (A, B, "halt")):
@@ -203,7 +205,34 @@ class DefenseTests(unittest.TestCase):
         self.onset()
         self.assertEqual(self.read(pending=True, incoming=True, edit=lambda f:
                          f["combatLatch"]["lastAttack"].update(casterPlayer=True)), "release-motion")
-        self.assertEqual(self.release()["action"], "wait")
+        self.assertEqual(self.release()["reason"], "spent-ready-no-directed-incoming-damage")
+        self.assertEqual(self.read(incoming=True), "halt")
+
+    def test_sparse_hit_and_incoming_share_a_frame_without_rearming(self):
+        self.sparse_setup()
+        self.onset()
+        self.strike()
+        self.assertEqual(self.read(), "wait-hit")
+        self.assertEqual(self.read(hit=True, incoming=True), "wait")
+        self.assertEqual(self.p.reason, "post-release-hit-candidate-with-incoming")
+        self.assertFalse(self.p.directed_attack)
+        self.assertEqual(self.read(incoming=True), "halt")
+        self.assertEqual(self.p.attempts, 1)
+
+    def test_spent_ready_cannot_be_replaced_after_cooldown_change(self):
+        self.sparse_setup()
+        self.onset()
+        blocked = lambda f: f["sweepingStrike"].update(readiness="blocked", currentCooldownRemaining=.1)
+        self.assertEqual(self.read(pending=True, edit=blocked), "release-motion")
+        decision = self.release()
+        self.assertEqual((decision["action"], decision["reason"]), ("halt", "spent-ready-ability-blocked"))
+        self.assertEqual(self.read(incoming=True), "halt")
+        self.assertEqual(self.release()["action"], "halt")
+        self.assertEqual(self.p.attempts, 0)
+        self.sparse_setup()
+        self.onset(edit=blocked)
+        self.assertEqual(self.read(incoming=True, awaiting=True), "release-motion")
+        self.assertEqual(self.release()["action"], "strike")
 
     def test_sparse_nothing_overrides_blockers_or_uncertain_learning(self):
         for change in (dict(abilityId=ABILITY), dict(costPower=0), dict(power=41),
@@ -223,7 +252,7 @@ class DefenseTests(unittest.TestCase):
         self.assertEqual(self.release()["action"], "halt")
         self.sparse_setup()
         self.onset(edit=lambda f: f["sweepingStrike"].update(readiness="blocked"))
-        self.assertEqual(self.release()["action"], "wait")
+        self.assertEqual(self.release()["reason"], "spent-ready-ability-blocked")
 
     def test_historical_attack_or_only_hp_or_combat_never_initiates(self):
         self.assertEqual(self.read(incoming=True), "release-motion")

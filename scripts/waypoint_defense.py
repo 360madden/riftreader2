@@ -240,6 +240,11 @@ class WaypointDefense:
             if hit is None or not observed["candidate"]:
                 return self._decision("wait-hit", "no-new-matching-hit")
             self._hit_marker = None
+            if self._sparse and report["incoming"]:
+                # Preserve the verified group even when hit and damage share a
+                # frame. Never turn that damage into a second strike request.
+                self._attack = None
+                return self._decision("wait", "post-release-hit-candidate-with-incoming")
         else:
             _require(hit is None, "unexpected-hit")
         if report["incoming"]:
@@ -290,10 +295,17 @@ class WaypointDefense:
 
     def _preflight(self, receipt, utc):
         _require(self.action in ("release-motion", "preflight", "wait"), "unexpected-preflight")
+        _require(not (self._sparse and self._released), "standby-ready-already-spent")
         self._native(receipt, False, utc)
         self._pending_at = None
         self._released = True
-        return self._consider(preflight=True)
+        candidate = self._consider(preflight=True)
+        if self._sparse and candidate["action"] == "wait":
+            # Standby accepts only strike or close after its one ready receipt.
+            # No replacement preflight on later combat, cooldown or damage.
+            self._attack = None
+            return self._decision("halt", "spent-ready-"+candidate["reason"])
+        return candidate
 
     def _consider(self, *, preflight):
         _require(self._released, "motion-release-required")

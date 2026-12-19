@@ -175,6 +175,8 @@ def native(doc, rows, maximum):
                 check(combat and combat[-1] is logs[i-1]["receipt"]
                       and combat[-1]["reviewedInputTick"] == r["reviewedInputTick"],
                       "changed-input-before-strike")
+            else:
+                check(not combat, "standby-ready-already-spent")
             combat.append(r)
         previous = done
         calls.append(dict(operation=operation, status=r["status"], health=r["health"], combat=r["combat"],
@@ -336,6 +338,7 @@ def decisions(doc, rows, observations, policy, combat, offset):
     release = doc.get("releasedAtMonotonic")
     pending_ready = False
     for entry in doc["actions"]:
+        spent = False
         seq, now = entry["sequence"], number(entry["now"])
         check(integer(seq) and previous <= now and seq >= rows[0]["sequence"], "invalid-decision-clock")
         previous = now
@@ -382,7 +385,10 @@ def decisions(doc, rows, observations, policy, combat, offset):
                 when, utc = (strike_time(entry, rows, row, offset) if entry["action"] == "strike"
                              else (now, date(max(logged, at))))
                 expected = policy.released(receipt, now=when, utc_now=utc)
-        check(expected["action"] != "halt" and _json(dict(expected, sequence=seq, now=now)) == _json(entry),
+                spent = (expected["reason"].startswith("spent-ready-") and doc["stopped"]
+                         and entry is doc["actions"][-1] and used == len(combat))
+        check((expected["action"] != "halt" or spent)
+              and _json(dict(expected, sequence=seq, now=now)) == _json(entry),
               "decision-mismatch")
         activity.append(dict(sequence=seq, action=entry["action"], reason=entry["reason"],
                              sinceSampleMs=1000*(now-row["sampledAt"]),

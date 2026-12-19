@@ -86,7 +86,7 @@ class ReplayTests(unittest.TestCase):
         self.log(s.p.update(report, f, now=t, started_at=t-.02, sampled_at=t, hit=self.doc["hit"],
                             preflight_pending=pending_loss))
 
-    def encounter(self):
+    def encounter(self, *, simultaneous=False):
         self.push(attack=True)
         s = self.source
         ready = s.p.released(self.receipt(), now=s.clock+.08, utc_now=s.utc(.08))
@@ -97,7 +97,7 @@ class ReplayTests(unittest.TestCase):
         self.log(s.p.receipt(self.receipt(sent=True), now=s.clock+.15, utc_now=s.utc(.15)), .15)
         self.push()
         s.marker = s.w.mark()
-        self.push(hit=True)
+        self.push(hit=True, attack=simultaneous)
 
     def write(self):
         (self.root/"observations.jsonl").write_text("".join(json.dumps(r)+"\n" for r in self.rows))
@@ -295,9 +295,25 @@ class ReplayTests(unittest.TestCase):
         self.push(pending_loss=True)
         s = self.source
         self.log(s.p.released(ready, now=s.clock+.08, utc_now=s.utc(.08)), .08)
+        self.doc["stopped"] = True
         r = self.result()
         self.assertEqual(r["preflights"], 1)
         self.assertFalse(r["strikeReleased"] or r["hitCandidate"])
+        self.assertEqual(r["actions"][-1]["action"], "halt")
+        self.rejected(self.doc, stopped=False)
+        self.receipt()
+        self.push(tail=True, pending_loss=True)
+        with self.assertRaisesRegex(ValueError, "standby-ready-already-spent"):
+            self.result()
+
+    def test_hit_candidate_preserved_when_further_damage_arrives_together(self):
+        self.encounter(simultaneous=True)
+        r = self.result()
+        self.assertTrue(r["hitCandidate"] and r["strikeReleased"] and r["anyRecordedHazard"])
+        self.assertEqual((r["preflights"], r["incoming"]), (1, 2))
+        self.assertEqual(r["actions"][-1]["reason"], "post-release-hit-candidate-with-incoming")
+        self.assertFalse(r["automaticResume"] or r["keyCausalityVerified"])
+        self.rejected(self.doc, hit=None)
 
     def test_post_release_group_is_not_key_causality_or_npc_classification(self):
         self.encounter()
