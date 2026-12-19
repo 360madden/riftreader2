@@ -180,17 +180,58 @@ internal sealed class MoveKeyInterlock(
             target.WindowHandle, target.ExecutablePath);
     }
 
-    // No player observation or executor call has taken place at this point.
+    // No executor call or key-down attempt has taken place at this point.
     internal static object BlockedByStop(MoveKeyCommand.Options options, DesktopTarget ready,
-        uint tick, string[] held, DateTimeOffset checkedAtUtc)
+        uint tick, string[] held, DateTimeOffset checkedAtUtc) =>
+        Withheld(options, ready, tick, held, checkedAtUtc, true, null);
+
+    internal static object Withheld(MoveKeyCommand.Options options, DesktopTarget ready,
+        uint tick, string[] held, DateTimeOffset checkedAtUtc, bool stopped, PlayerActionObservation? changed)
     {
         var pins = options.Interlock!;
-        if (!ready.IsForeground || tick != pins.ExpectedInputTick || held.Length != 0)
+        if (!ready.IsForeground || tick != pins.ExpectedInputTick || held.Length != 0
+            || !stopped && changed is null)
             throw new InvalidOperationException("Intervention before movement admission.");
+        if (changed is not null && (changed.PlayerKey != pins.PlayerKey || changed.TargetKey != 0
+            || changed.MaximumHealth != pins.MaximumHealth || changed.Health <= 0
+            || changed.Health > pins.MaximumHealth || !changed.Combat && changed.Health == pins.MaximumHealth
+            || changed.SampledAtUtc.UtcTicks <= Math.Max(ready.ProcessStartUtcTicks, pins.OwnerStartTicks)
+            || changed.SampledAtUtc > checkedAtUtc
+            || checkedAtUtc - changed.SampledAtUtc > TimeSpan.FromMilliseconds(250)))
+            throw new InvalidDataException("Invalid idle-change observation.");
+        var gate = new Dictionary<string, object>
+        {
+            ["schema"] = "rr2.move-key-interlock/1",
+            ["status"] = "halted",
+            ["reason"] = stopped ? "stop-requested" : "player-idle-changed",
+            ["stopRequested"] = stopped,
+            ["externalInput"] = false,
+            ["expectedInputTick"] = pins.ExpectedInputTick,
+            ["lastInputTick"] = tick,
+            ["checkedAtUtc"] = checkedAtUtc,
+            ["expectedPlayerKey"] = pins.PlayerKey.ToString(CultureInfo.InvariantCulture),
+            ["expectedMaximumHealth"] = pins.MaximumHealth,
+            ["ownerPid"] = pins.OwnerPid,
+            ["ownerStartTicks"] = pins.OwnerStartTicks,
+            ["stopFile"] = pins.StopFile,
+            ["desktopInputsDown"] = held,
+            ["windowHandle"] = ready.WindowHandle,
+            ["executablePath"] = ready.ExecutablePath
+        };
+        if (!stopped && changed is not null)
+            gate["idleChange"] = new
+            {
+                playerKey = changed.PlayerKey.ToString(CultureInfo.InvariantCulture),
+                selectedTargetKey = changed.TargetKey.ToString(CultureInfo.InvariantCulture),
+                changed.Health,
+                changed.MaximumHealth,
+                changed.Combat,
+                changed.SampledAtUtc
+            };
         return new
         {
             status = "blocked",
-            reason = "interlock-stop-before-admission",
+            reason = stopped ? "interlock-stop-before-admission" : "interlock-idle-changed-before-admission",
             inputSent = false,
             machine = ready.MachineName,
             ready.ProcessId,
@@ -205,25 +246,7 @@ internal sealed class MoveKeyInterlock(
             keyDownInsertions = 0,
             keySendEvents = Array.Empty<object>(),
             keyReleaseFallbacks = Array.Empty<object>(),
-            interlock = new
-            {
-                schema = "rr2.move-key-interlock/1",
-                status = "halted",
-                reason = "stop-requested",
-                stopRequested = true,
-                externalInput = false,
-                pins.ExpectedInputTick,
-                lastInputTick = tick,
-                checkedAtUtc,
-                expectedPlayerKey = pins.PlayerKey.ToString(CultureInfo.InvariantCulture),
-                expectedMaximumHealth = pins.MaximumHealth,
-                pins.OwnerPid,
-                pins.OwnerStartTicks,
-                pins.StopFile,
-                desktopInputsDown = held,
-                ready.WindowHandle,
-                ready.ExecutablePath
-            }
+            interlock = gate
         };
     }
 }

@@ -160,6 +160,70 @@ def _no_down(row, gate, tick, early):
     return tick
 
 
+def _validate_pins(r, g, target, unit_key, max_health, owner, stop_file, input_tick, key, hold_ms, now):
+    _require(isinstance(now, datetime) and now.utcoffset() == timedelta(0)
+             and key in ("a", "d", "w") and type(owner) is tuple,
+             "arguments")
+    now = _ticks(now.isoformat())
+    _int(input_tick)
+    _int(hold_ms, 20, 150)
+    _int(unit_key, 1, 2**64-1)
+    _int(max_health, 1, 2**31-1)
+    pid, epoch, sha = _identity(target)
+    supervisor, started = owner
+    _int(supervisor, 1, 2**31-1)
+    _int(started, 1, now)
+    _require(valid_host_name(target["hostName"]) and pid != supervisor and sha == BUILD_1182
+             and r["executableSha256"].upper() == sha
+             and re.fullmatch(r"0[xX][0-9a-fA-F]+", g["windowHandle"])
+             and int(g["windowHandle"], 16) == _int(target["hwnd"], 1, 2**63-1)
+             and _path(g["executablePath"]) == _path(target["executablePath"])
+             and ntpath.basename(g["executablePath"]).casefold() == "rift_x64.exe"
+             and _path(g["stopFile"]) == _path(os.fspath(stop_file)), "identity")
+    _fields(r, machine=target["hostName"], processId=pid, processStartUtcTicks=epoch,
+            keys=[key], holdMilliseconds=hold_ms, xyzSettleMilliseconds=350 if key == "w" else 0)
+    _fields(g, schema="rr2.move-key-interlock/1", ownerPid=supervisor, ownerStartTicks=started,
+            externalInput=False, desktopInputsDown=[], expectedInputTick=input_tick)
+    return now, max(started, epoch)
+
+
+def validate_withheld(receipt, *, target, unit_key, max_health, owner, stop_file, input_tick,
+                      key, hold_ms, now):
+    """A fresh idle veto before any movement attempt. Never a release or strike permit.
+
+    The owner must stop motion, verify last input again and demand independent
+    directed attack evidence. No missing, out-of-order or generic veto qualifies.
+    """
+    try:
+        r, g = receipt, receipt["interlock"]
+        now, epoch = _validate_pins(r, g, target, unit_key, max_health, owner, stop_file,
+                                    input_tick, key, hold_ms, now)
+        sample = g["idleChange"]
+        _require(set(r) == set("status reason inputSent machine processId processStartUtcTicks "
+                                "executableSha256 keys holdMilliseconds xyzSettleMilliseconds "
+                                "windowsInputAttempted windowsInputInserted keyDownAttempts keyDownInsertions "
+                                "keySendEvents keyReleaseFallbacks interlock".split())
+                 and set(g) == set("schema status reason stopRequested externalInput expectedInputTick "
+                                   "lastInputTick checkedAtUtc expectedPlayerKey expectedMaximumHealth "
+                                   "ownerPid ownerStartTicks stopFile desktopInputsDown windowHandle "
+                                   "executablePath idleChange".split())
+                 and set(sample) == set("playerKey selectedTargetKey health maximumHealth combat sampledAtUtc".split()),
+                 "mixed-withheld-receipt")
+        _fields(r, status="blocked", reason="interlock-idle-changed-before-admission", inputSent=False,
+                windowsInputAttempted=False, windowsInputInserted=False, keyDownAttempts=0,
+                keyDownInsertions=0, keySendEvents=[], keyReleaseFallbacks=[])
+        _fields(g, status="halted", reason="player-idle-changed", stopRequested=False,
+                lastInputTick=input_tick, expectedPlayerKey=str(unit_key), expectedMaximumHealth=max_health)
+        _fields(sample, playerKey=str(unit_key), selectedTargetKey="0", maximumHealth=max_health)
+        hp = _int(sample["health"], 1, max_health)
+        _require(type(sample["combat"]) is bool and (sample["combat"] or hp < max_health), "no-idle-change")
+        at, checked = _ticks(sample["sampledAtUtc"]), _ticks(g["checkedAtUtc"])
+        _require(epoch < at <= checked <= now and now-at <= 250*_MS, "stale-idle-change")
+        return input_tick
+    except (AttributeError, KeyError, IndexError, TypeError, OverflowError, OSError) as exc:
+        raise ValueError("motion-interlock-invalid-withheld-receipt") from exc
+
+
 def validate_release(receipt, *, target, unit_key, max_health, owner, stop_file, input_tick,
                      key, hold_ms, now, hazard=False):
     """Return the next expected Windows tick, unchanged on a proven no-down STOP.
@@ -170,36 +234,16 @@ def validate_release(receipt, *, target, unit_key, max_health, owner, stop_file,
     """
     try:
         r, g = receipt, receipt["interlock"]
-        _require(isinstance(now, datetime) and now.utcoffset() == timedelta(0)
-                 and type(hazard) is bool and key in ("a", "d", "w") and type(owner) is tuple,
-                 "arguments")
-        now = _ticks(now.isoformat())
-        _int(input_tick)
-        _int(hold_ms, 20, 150)
-        _int(unit_key, 1, 2**64-1)
-        _int(max_health, 1, 2**31-1)
-        pid, epoch, sha = _identity(target)
-        supervisor, started = owner
-        _int(supervisor, 1, 2**31-1)
-        _int(started, 1, now)
-        _require(valid_host_name(target["hostName"]) and pid != supervisor and sha == BUILD_1182
-                 and r["executableSha256"].upper() == sha
-                 and re.fullmatch(r"0[xX][0-9a-fA-F]+", g["windowHandle"])
-                 and int(g["windowHandle"], 16) == _int(target["hwnd"], 1, 2**63-1)
-                 and _path(g["executablePath"]) == _path(target["executablePath"])
-                 and ntpath.basename(g["executablePath"]).casefold() == "rift_x64.exe"
-                 and _path(g["stopFile"]) == _path(os.fspath(stop_file)), "identity")
-        _fields(r, machine=target["hostName"], processId=pid, processStartUtcTicks=epoch,
-                keys=[key], holdMilliseconds=hold_ms, xyzSettleMilliseconds=350 if key == "w" else 0)
-        _fields(g, schema="rr2.move-key-interlock/1", ownerPid=supervisor, ownerStartTicks=started,
-                externalInput=False, desktopInputsDown=[], expectedInputTick=input_tick)
+        _require(type(hazard) is bool and "idleChange" not in g, "invalid-hazard")
+        now, epoch = _validate_pins(r, g, target, unit_key, max_health, owner, stop_file,
+                                    input_tick, key, hold_ms, now)
         stopped = g["status"] == "halted"
         _require(not stopped or hazard, "unexpected-stop")
         _fields(g, status="halted" if stopped else "completed", stopRequested=stopped,
                 reason=_STOP if stopped else None)
         if r["status"] == "blocked":
             at = _ticks(g["checkedAtUtc"])
-            _require(stopped and max(started, epoch) < at <= now and now-at <= _TTL, "early-stop")
+            _require(stopped and epoch < at <= now and now-at <= _TTL, "early-stop")
             _fields(g, expectedPlayerKey=str(unit_key), expectedMaximumHealth=max_health)
             return _no_down(r, g, input_tick, True)
         _fields(r, status="input-uncertain" if stopped else "input-inserted-game-response-unverified",
@@ -209,7 +253,7 @@ def validate_release(receipt, *, target, unit_key, max_health, owner, stop_file,
         _fields(g, playerKey=str(unit_key), selectedTargetKey="0", combat=False,
                 health=max_health, maximumHealth=max_health)
         sample = _ticks(g["sampledAtUtc"])
-        _require(max(started, epoch) < sample, "expired-owner")
+        _require(epoch < sample, "expired-owner")
         timing = _timing(r, sample, now, hold_ms)
         _feedback(r, key, str(unit_key), stopped)
         if r["xyzSettleApplied"]:

@@ -445,6 +445,25 @@ internal static class MoveKeyCommand
             "Native XYZ/actor-pose measurement is unavailable for this RIFT build or request; no game input sent.");
     }
 
+    // No executor or key-down attempt exists at this boundary. Distinguish
+    // positive idle loss from all unavailable, stale or inconsistent reads.
+    internal static async Task<(PlayerActionObservation? Idle, PlayerActionObservation? Changed)>
+        CheckIdleBeforeMotionAsync(Func<bool> stopped, Func<Task<PlayerActionObservation>> read,
+            CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (stopped()) return (null, null);
+        PlayerActionObservation idle;
+        try { idle = await read(); }
+        catch (PlayerIdleChangedException changed)
+        {
+            token.ThrowIfCancellationRequested();
+            return (null, changed.Observation);
+        }
+        token.ThrowIfCancellationRequested();
+        return stopped() ? (null, null) : (idle, null);
+    }
+
     private static async Task<int> ExecuteAsync(Options options, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -562,21 +581,26 @@ internal static class MoveKeyCommand
         token.ThrowIfCancellationRequested();
         using var supervisor = options.Interlock is { } ownerPins
             ? CombatClickCommand.ExactProcess(ownerPins.OwnerPid, ownerPins.OwnerStartTicks, null) : null;
+        int Withhold(PlayerActionObservation? changed)
+        {
+            token.ThrowIfCancellationRequested();
+            if (Inspect() != ready || supervisor!.HasExited)
+                throw new InvalidOperationException("Window or owner lost before admission.");
+            var stopped = MoveKeyInterlock.IsStopped(options.Interlock!.StopFile);
+            var held = WindowsControlDesktop.ReadPlayerActionInputs();
+            var tick = WindowsControlDesktop.LastInputTick();
+            token.ThrowIfCancellationRequested();
+            Report(true, MoveKeyInterlock.Withheld(options, ready, tick, held,
+                DateTimeOffset.UtcNow, stopped, changed));
+            return 2;
+        }
         if (options.Interlock is { } pins)
         {
             if (pins.OwnerPid == Environment.ProcessId
                 || new DriveInfo(Path.GetPathRoot(pins.StopFile)!).DriveType != DriveType.Fixed)
                 throw new InvalidOperationException("Invalid interlock owner or STOP path.");
             _ = supervisor!.SafeHandle; // Retain this exact process for the whole pulse.
-            if (MoveKeyInterlock.IsStopped(pins.StopFile))
-            {
-                if (Inspect() != ready || supervisor.HasExited)
-                    throw new InvalidOperationException("Window or owner lost before admission.");
-                var held = WindowsControlDesktop.ReadPlayerActionInputs();
-                Report(true, MoveKeyInterlock.BlockedByStop(options, ready,
-                    WindowsControlDesktop.LastInputTick(), held, DateTimeOffset.UtcNow));
-                return 2;
-            }
+            if (MoveKeyInterlock.IsStopped(pins.StopFile)) return Withhold(null);
         }
         // An unavailable BEFORE capture blocks the pulse; an unavailable AFTER
         // capture never conceals a completed action or causes it to be repeated.
@@ -608,8 +632,11 @@ internal static class MoveKeyCommand
         {
             if (before is not null && before.UnitKey != request.PlayerKey.ToString(CultureInfo.InvariantCulture))
                 throw new InvalidDataException("XYZ before-sample player mismatch.");
-            var idle = await PlayerActionGuard.ReadIdleInSessionAsync(session!, options.Pid,
-                startTicks, request.PlayerKey, request.MaximumHealth, token);
+            var (idle, changed) = await CheckIdleBeforeMotionAsync(
+                () => MoveKeyInterlock.IsStopped(request.StopFile),
+                () => PlayerActionGuard.ReadIdleInSessionAsync(session!, options.Pid,
+                    startTicks, request.PlayerKey, request.MaximumHealth, token), token);
+            if (idle is null) return Withhold(changed);
             interlock = new(request, ready, options.Keys[0], idle, () => !supervisor!.HasExited,
                 () => MoveKeyInterlock.IsStopped(request.StopFile), WindowsControlDesktop.ReadPlayerActionInputs,
                 WindowsControlDesktop.LastInputTick, () => DateTimeOffset.UtcNow);
