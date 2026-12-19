@@ -1,6 +1,6 @@
-"""Offline geometry check of the pinned LEGION 1182 West stationary sample.
+"""Offline geometry check of a pinned LEGION 1182 stationary sample.
 
-python -B -m scripts.waypoint_player_support_1182 PATCH_DIR [--sample-dir DIR --sample-sha256 HASH]
+python -B -m scripts.waypoint_player_support_1182 PATCH_DIR [--sample-dir DIR --sample-sha256 HASH [--seam]]
 
 The optional pin covers DIR/report.json. The two mesh projections share a
 source. No fresh, simultaneous, source-joined or bridge contact is asserted.
@@ -8,13 +8,14 @@ A completed diagnostic (including a prediction mismatch) always leaves STOP.
 """
 import argparse
 import base64
+from collections import Counter
 import hashlib
 import json
 import math
 from pathlib import Path
 import struct
 
-from scripts import waypoint_seam_reference as seam, waypoint_west_reference as west
+from scripts import waypoint_seam_reference as seam_reference, waypoint_west_reference as west
 from scripts.compare_physical_player_context_pair import _unique_pairs, load
 from scripts.physical_rift import _utc_tick_order_key as tick
 from scripts.summarize_native_vitals_burst import BUILD_1182
@@ -24,6 +25,8 @@ from scripts.waypoint_surface_profile import _foot_height, _point, _span
 
 REPORT = "E624742D693AEBE632FEA71E7F5A0E90D55F292DF7F33A50293B4B2C4932D74D"
 OWNER = Path("bridge-variant/player-1182-02")
+DIAGNOSTIC = Path("offline-terrain-west-01/terrain-diagnostic.nav-input.obj")
+DIAGNOSTIC_SHA = "6BAE27B1B8EFE5CAF88DB96AA8BE0776CEC76FDA415B83FCF1BE7575E7751352"
 FLAGS = dict(STOP=True, inputSent=False, executionEligible=False, navigationQualified=False,
              currentFrameContactQualified=False, physicalBlockingQualified=False,
              manifoldFreshnessVerified=False, storedScalarMeaningVerified=False,
@@ -235,7 +238,18 @@ def _support(mesh, point):
     return hits[0]
 
 
-def _measure(root, point, radius, west_mesh, seam_mesh):
+def _seam_projection(patch, seam_mesh):
+    """Restore the six-decimal export to source singles before exact face comparisons."""
+    source, _ = read_mesh(patch/DIAGNOSTIC, DIAGNOSTIC_SHA)
+    projected = [[struct.unpack("<3f", struct.pack("<3f", *p)) for p in face] for face in source]
+    shared = [tuple(face) for face in seam_mesh if max(p[2] for p in face) <= 3072]
+    counts = Counter(map(tuple, projected))
+    _require(len(shared) == len(set(shared)) == 280 and all(counts[f] == 1 for f in shared),
+             "seam-overlap")
+    return projected, len(shared)
+
+
+def _measure(root, point, radius, reference_mesh, seam_mesh, *, diagnostic=False):
     """Compare one upright foot and one stored point. Round only the final XYZ."""
     p, n = point["pointXYZ"], point["normalXYZ"]
     distance = point["storedDistanceOrCastFraction"]
@@ -243,9 +257,9 @@ def _measure(root, point, radius, west_mesh, seam_mesh):
                  for x in (*root, *p, *n, radius, distance))
              and 0 < radius < 10 and len(p) == len(n) == len(root) == 3
              and abs(math.hypot(*n)-1) <= .001 and n[1] > 0, "invalid-support")
-    west_id, face, floor, gradient2 = _support(west_mesh, root)
+    reference_id, face, floor, gradient2 = _support(reference_mesh, root)
     seam_id, other, _, _ = _support(seam_mesh, root)
-    _require(other == face == _support(west_mesh, p)[1] == _support(seam_mesh, p)[1], "different-faces")
+    _require(other == face == _support(reference_mesh, p)[1] == _support(seam_mesh, p)[1], "different-faces")
     a, b, c = face
     axis = _cross(_sub(b, a), _sub(c, a))
     unit = [v/math.copysign(math.hypot(*axis), axis[1]) for v in axis]
@@ -255,7 +269,12 @@ def _measure(root, point, radius, west_mesh, seam_mesh):
     predicted = [x-(radius+distance)*v for x, v in zip(center, n)]
     rounded = list(struct.unpack("<3f", struct.pack("<3f", *predicted)))
     tangent, active, feature = FloorContact(seam_mesh)(root[0], root[2], radius=radius, margin=.05)
-    return dict(rootXYZ=root, westFaceIndex=west_id, seamFaceIndex=seam_id, triangleXYZ=face,
+    if diagnostic:
+        _require(active == seam_id and feature == "face", "seam-tangent")
+        fields = dict(diagnosticFaceIndex=reference_id, gradeDegrees=math.degrees(math.acos(unit[1])))
+    else:
+        fields = dict(westFaceIndex=reference_id)
+    return dict(rootXYZ=root, **fields, seamFaceIndex=seam_id, triangleXYZ=face,
                 rootFloorY=float(floor), rootAboveFloorY=root[1]-float(floor),
                 rootMinusPlannerY=root[1]-_foot_height(floor, .06, gradient2, True),
                 trialShell=.05, tangentSeamFaceIndex=active, tangentFeature=feature,
@@ -268,26 +287,34 @@ def _measure(root, point, radius, west_mesh, seam_mesh):
                 float32MatchesStoredPoint=rounded == p)
 
 
-def review(patch, *, sample_dir=None, sample_sha256=None):
+def review(patch, *, sample_dir=None, sample_sha256=None, seam=False):
     patch = Path(patch)
     _require((sample_dir is None) == (sample_sha256 is None), "sample-pair")
     joint = sample_dir is not None
+    _require(type(seam) is bool and (not seam or joint), "seam-requires-joint")
     directory = Path(sample_dir) if joint else patch/OWNER
     report, digest = load(directory/"report.json", sample_sha256 if joint else REPORT)
     _require(not joint or isinstance(report.get("jointSupportCandidate"), dict), "missing-joint-support")
     root, point, capsule, times, extra = _capture(directory, report, joint=joint)
-    west_mesh, _ = read_mesh(patch/"livecheck-position-01/terrain-6912-3072.obj", west.FLOOR)
-    seam_mesh, _ = read_mesh(patch/"seam-01/terrain.obj", seam.FLOOR)
+    seam_mesh, _ = read_mesh(patch/"seam-01/terrain.obj", seam_reference.FLOOR)
+    if seam:
+        reference, shared = _seam_projection(patch, seam_mesh)
+        source = dict(diagnosticSha256=DIAGNOSTIC_SHA, sameSourceTerrain=True, sharedFaceCount=shared)
+        label = "The diagnostic export and Seam"
+    else:
+        reference, _ = read_mesh(patch/"livecheck-position-01/terrain-6912-3072.obj", west.FLOOR)
+        source = dict(westSha256=west.FLOOR)
+        label = "West and Seam"
     return dict(schema="rr2.player-support-1182/1", reportSha256=digest,
                 executableSha256=BUILD_1182, readerSha256=report["reader"]["sha256"],
                 retainedFileCount=len(report["retainedAcquisitionFiles"]), sampleWindowUtc=times,
                 pointsSha256=report["storedManifoldRootCandidates"]["pointsSha256"],
-                westSha256=west.FLOOR, seamSha256=seam.FLOOR,
+                **source, seamSha256=seam_reference.FLOOR,
                 capsule={k: capsule[k] for k in ("shapeSha256", "radius", "height",
                          "lowerCenterLocalXYZ", "upperCenterLocalXYZ", "lowerCenterWorldXYZ")},
-                comparison=_measure(root, point, capsule["radius"], west_mesh, seam_mesh),
+                comparison=_measure(root, point, capsule["radius"], reference, seam_mesh, diagnostic=seam),
                 scope="One stationary stored point. The scalar is tested as distance. "
-                      "West and Seam share terrain data. No freshness, bridge or travel inference.",
+                      f"{label} share terrain data. No freshness, bridge or travel inference.",
                 **extra, **FLAGS)
 
 
@@ -296,6 +323,7 @@ def main(argv=None):
     parser.add_argument("patch", type=Path)
     parser.add_argument("--sample-dir", type=Path, help="Directory containing the joint report and all retained reads")
     parser.add_argument("--sample-sha256", help="Exact SHA256 of that report.json")
+    parser.add_argument("--seam", action="store_true", help="Joint only, use the pinned diagnostic and Seam overlap")
     args = parser.parse_args(argv)
     try:
         print(json.dumps(review(**vars(args)), allow_nan=False))

@@ -21,6 +21,52 @@ FACE = [(7166., 871.7266845703125, 3074.), (7164., 871.7161865234375, 3076.),
 
 
 class PlayerSupportTests(unittest.TestCase):
+    def test_seam_explicit_joint_only_and_no_default_fallback(self):
+        with self.assertRaisesRegex(ValueError, "seam-requires-joint"):
+            support.review(ARCHIVE, seam=True)
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(support.main([str(ARCHIVE), "--seam"]), 2)
+        self.assertTrue(json.loads(output.getvalue())["STOP"])
+        if (JOINT/"report.json").exists() and (ARCHIVE/support.DIAGNOSTIC).exists():
+            # The retained stationary West root lies outside the alternate export.
+            with self.assertRaisesRegex(ValueError, "unsupported-or-ambiguous-face"):
+                support.review(ARCHIVE, sample_dir=JOINT, sample_sha256=JOINT_PIN, seam=True)
+
+    def test_seam_projection_requires_pinned_bytes(self):
+        with TemporaryDirectory() as root:
+            path = Path(root)/support.DIAGNOSTIC
+            path.parent.mkdir()
+            path.write_text("# unrelated source\n")
+            with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+                support._seam_projection(Path(root), [])
+
+    def test_seam_shared_edge_or_competing_tangent_cannot_resolve_a_single_face(self):
+        first = [(0., 0., 0.), (1., 0., 0.), (0., 0., 1.)]
+        second = [(0., 0., 1.), (1., 0., 0.), (1., 1., 1.)]
+        mesh = [first, second]
+        for coord, reason in ((.5, "ambiguous-face"), (.49, "seam-tangent")):
+            with self.subTest(coord=coord), self.assertRaisesRegex(ValueError, reason):
+                support._measure([coord, .06, coord], dict(POINT, pointXYZ=[coord, .05, coord]),
+                                 .25, mesh, mesh, diagnostic=True)
+
+    @unittest.skipUnless((ARCHIVE/support.DIAGNOSTIC).exists() and (ARCHIVE/"seam-01/terrain.obj").exists(),
+                         "local paired terrain absent")
+    def test_seam_geometry_at_fourth_goal_without_a_contact_capture(self):
+        seam, _ = support.read_mesh(ARCHIVE/"seam-01/terrain.obj", support.seam_reference.FLOOR)
+        reference, n = support._seam_projection(ARCHIVE, seam)
+        self.assertEqual(n, 280)
+        self.assertEqual(reference[3001], seam[255])
+        with self.assertRaisesRegex(ValueError, "seam-overlap"):
+            support._seam_projection(ARCHIVE, seam+[seam[255]])
+        # Geometry only. The synthetic vertical normal should disagree with the grade.
+        xyz = [7171.45, 871., 3068.8125]
+        point = dict(pointXYZ=xyz, normalXYZ=[0., 1., 0.], storedDistanceOrCastFraction=0., shapeKeyB=0)
+        result = support._measure(xyz, point, .25, reference, seam, diagnostic=True)
+        self.assertNotIn("westFaceIndex", result)
+        self.assertEqual((result["diagnosticFaceIndex"], result["seamFaceIndex"]), (3001, 255))
+        self.assertAlmostEqual(result["gradeDegrees"], 10.06827, places=5)
+        self.assertAlmostEqual(result["normalErrorDegrees"], result["gradeDegrees"])
+
     def test_explicit_sample_requires_both_arguments_and_no_old_style_downgrade(self):
         for args in (["--sample-dir", "unused"], ["--sample-sha256", support.REPORT]):
             with redirect_stdout(StringIO()) as output:
