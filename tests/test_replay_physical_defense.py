@@ -344,6 +344,53 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "utc-clock"):
             self.result()
 
+    def rediscovered(self, **changes):
+        scope = dict(mode="rediscovered", discoveredBands=2, readableBands=4, adjacentBands=2,
+                     coverageSha256="AF"*32, discoveryExhausted=True, spanCount=1,
+                     bandBytes=replay.source.BAND, bytesPerScan=replay.source.MAX_SCOPE)
+        scope.update(changes)
+        for row in self.rows:
+            row["acquisition"]["scope"] = scope.copy()
+
+    def test_rediscovered_stage_with_optional_independent_pin(self):
+        self.stage()
+        hint = "AF"*32
+        self.assertIsNone(self.result()["coverageSha256"])
+        with self.assertRaises(ValueError):
+            replay.replay(self.root, expected_coverage_sha256=hint)
+        self.rediscovered()
+        r = self.result()
+        self.assertEqual(r["coverageSha256"], hint)
+        self.assertFalse(r["coveragePinMatched"] or r["movementAuthorized"])
+        self.assertTrue(r["movement"]["deliveries"][0]["followingNativeTickObserved"])
+        with redirect_stdout(StringIO()) as out:
+            self.assertEqual(replay.main([str(self.root), "--coverage-sha256", hint]), 0)
+        self.assertTrue(json.loads(out.getvalue())["coveragePinMatched"])
+        with self.assertRaises(ValueError):
+            replay.replay(self.root, expected_coverage_sha256="FA"*32)
+        self.rejected(self.rows[-1]["acquisition"]["scope"], coverageSha256="FA"*32, spanCount=True,
+                      bytesPerScan=replay.source.MAX_SCOPE-1, mode="discovered")
+
+    def test_rediscovered_requires_complete_consistent_bounded_scope(self):
+        self.rediscovered(discoveredBands=1, readableBands=2, adjacentBands=1,
+                          bytesPerScan=replay.source.BAND, spanCount=2)
+        self.assertEqual(self.result()["status"], "consistent")
+        for change in (dict(coverageSha256="af"*32), dict(coverageSha256=None), dict(coverageSha256="A"*63),
+                       dict(coverageSha256="Z"*64), dict(mode="discovered"), dict(discoveredBands=True),
+                       dict(discoveryExhausted=1), dict(spanCount=1025), dict(spanCount=0),
+                       dict(readableBands=5, adjacentBands=3), dict(readableBands=1, adjacentBands=0),
+                       dict(bytesPerScan=3), dict(bytesPerScan=replay.source.MAX_SCOPE+1),
+                       dict(flankBytes=0), dict(adjacentBands=1), dict(bandBytes=float(replay.source.BAND)),
+                       dict(readableBands=3, adjacentBands=1)):
+            self.rediscovered(**change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.result()
+        self.rediscovered()
+        for row in self.rows:
+            del row["acquisition"]["scope"]["coverageSha256"]
+        with self.assertRaises(ValueError):
+            self.result()
+
     def test_foreign_or_missing_native_response(self):
         self.encounter()
         log = self.doc["inputs"][-1]

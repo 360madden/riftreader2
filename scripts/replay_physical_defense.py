@@ -71,7 +71,30 @@ def digest(data):
     return hashlib.sha256(data).hexdigest().upper()
 
 
-def packets(rows, target, player, session):
+def _coverage(scope, expected):
+    """A saved scope omits location. Check consistency and any supplied pin."""
+    mode = scope["mode"]
+    seeds, bands = scope["discoveredBands"], scope["readableBands"]
+    size = scope["bytesPerScan"]
+    check(mode in ("discovered", "rediscovered") and integer(scope["bandBytes"], source.BAND, source.BAND)
+          and integer(seeds, 1, 4) and integer(bands, seeds, 4 if mode == "rediscovered" else 3*seeds)
+          and integer(size, 1, min(source.MAX_SCOPE, bands*source.BAND)), "invalid-scan-scope")
+    if mode == "discovered":
+        check("coverageSha256" not in scope and expected is None, "unexpected-or-unmatched-coverage")
+        return None
+    hint = scope.get("coverageSha256")
+    check(set(scope) == {"mode", "bandBytes", "discoveredBands", "discoveryExhausted", "coverageSha256",
+                          "readableBands", "adjacentBands", "spanCount", "bytesPerScan"}
+          and type(scope["discoveryExhausted"]) is bool
+          and integer(scope["adjacentBands"], 0, 3) and scope["adjacentBands"] == bands-seeds
+          and integer(scope["spanCount"], 1, min(1024, size))
+          and isinstance(hint, str) and len(hint) == 64 and all(c in "0123456789ABCDEF" for c in hint)
+          and (expected is None or hint == expected), "invalid-or-unmatched-coverage")
+    return hint
+
+
+def packets(rows, target, player, session, *, expected_coverage_sha256=None):
+    _coverage(rows[0]["acquisition"]["scope"], expected_coverage_sha256)
     watch = CombatWatch(target, session, player)
     observations, hazards, npc = [], [], {}
     last = lower = upper = None
@@ -102,12 +125,10 @@ def packets(rows, target, player, session):
               and abs((end-begin)-elapsed*T) <= SLACK
               and info["utcTimingScope"] == "host-read-window-not-lua-production-time"
               and integer(info["selectedSequence"]) and info["selectedSequence"] == f["sequence"]
-              and integer(info["scans"], 1, 32) and integer(info["matchingGenerations"])
-              and scope == rows[0]["acquisition"]["scope"] and scope["mode"] == "discovered"
-              and scope["bandBytes"] == source.BAND and integer(scope["discoveredBands"], 1, 4)
-              and integer(scope["readableBands"], 1, 1024)
+              and integer(info["scans"], 1, 32) and integer(info["matchingGenerations"], 1, source.MAX_MARKERS)
+              and _json(scope) == _json(rows[0]["acquisition"]["scope"])
               and integer(info["matchingBands"], 1, scope["readableBands"])
-              and integer(scope["bytesPerScan"], 1, source.MAX_SCOPE), "bad-acquisition")
+              and (scope["mode"] != "rediscovered" or scope["bytesPerScan"] >= len(wire)), "bad-acquisition")
         low, high = end-round(b*T), begin-round(a*T)
         lower, upper = (max(lower, low), min(upper, high)) if i else (low, high)
         check(lower-upper <= SLACK, "inconsistent-utc-clock")
@@ -400,7 +421,7 @@ def decisions(doc, rows, observations, policy, combat, offset):
     return activity, index+1
 
 
-def replay(directory):
+def replay(directory, *, expected_coverage_sha256=None):
     def read(name, bound):
         with (Path(directory)/name).open("rb") as f:
             data = f.read(bound+1)
@@ -421,7 +442,9 @@ def replay(directory):
     target, player = doc["target"], doc["playerId"]
     session = rows[0]["sessionId"]
     check(_unit(player) == player and live.NONCE.fullmatch(session), "invalid-binding")
-    observed, hazards, npc, offset = packets(rows, target, player, session)
+    observed, hazards, npc, offset = packets(rows, target, player, session,
+                                            expected_coverage_sha256=expected_coverage_sha256)
+    coverage = rows[0]["acquisition"]["scope"].get("coverageSha256")
     check(doc["hazardous"] is bool(hazards), "hazard-mismatch")
     reports = [r for r, _ in observed]
     maximum = reports[0]["healthMax"]
@@ -434,6 +457,7 @@ def replay(directory):
     pairs = list(zip(rows, rows[1:]))
     return dict(schema="rr2.physical-defense-replay/1", status="consistent", **LIMITS,
                 receiptsSha256=digest(raw), observationsSha256=digest(packets_raw),
+                coverageSha256=coverage, coveragePinMatched=expected_coverage_sha256 is not None,
                 sourceIdentitySha256=reports[0]["sourceIdentitySha256"], epoch=reports[0]["epoch"],
                 host=target["hostName"], samples=len(rows), unconsumedTail=len(rows)-consumed,
                 durationSeconds=rows[-1]["sampledAt"]-rows[0]["startedAt"],
@@ -461,8 +485,11 @@ def replay(directory):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--coverage-sha256", help="Require this exact recorded survival scope digest")
+    args = parser.parse_args(argv)
     try:
-        print(json.dumps(replay(parser.parse_args(argv).directory), allow_nan=False, indent=2))
+        print(json.dumps(replay(args.directory, expected_coverage_sha256=args.coverage_sha256),
+                         allow_nan=False, indent=2))
         return 0
     except (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError, ArithmeticError, RecursionError) as exc:
         reason = str(exc) if isinstance(exc, ReplayError) else "invalid-record"
