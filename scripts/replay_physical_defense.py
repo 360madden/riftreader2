@@ -22,7 +22,7 @@ from scripts import physical_survival_wire as source
 from scripts import survival_live as live
 from scripts.physical_combat_watch import CombatWatch, WINDOW, _unit, recent_baseline_attack, sparse_observation
 from scripts.waypoint_defense import WaypointDefense, incoming_damage, _json, _ready
-from scripts.waypoint_motion_interlock import validate_release, validate_withheld
+from scripts.waypoint_motion_interlock import validate_position_veto, validate_release, validate_withheld
 
 T = window.TICKS_PER_SECOND
 BASE = datetime(1, 1, 1, tzinfo=timezone.utc)
@@ -271,10 +271,43 @@ def handoff(read, index, receipt, done, after, end):
     start, finish = ticks(row["validationUtc"]), ticks(row["recheckedAtUtc"])
     check(start % 10 == finish % 10 == 0 and done <= start <= finish <= end
           and (after is None or finish < ticks(after["sampledAtUtc"])), "invalid-handoff-time")
-    return date(start), row["recheckedInputTick"], digest(raw)
+    return date(start), row, digest(raw)
 
 
-def movement(directory, read, doc, rows, hazards, maximum):
+POSITION_FIELDS = {"expectedPosition", "luaSequence", "luaSelectedAt"}
+
+
+def _dispatch_position(record, pose, rows, observed, doc, idle, admission, offset):
+    """Bind a planned pose to the last consumed watch frame before dispatch."""
+    check(POSITION_FIELDS <= record.keys(), "missing-position-handoff")
+    expected = record["expectedPosition"]
+    seq, when = record["luaSequence"], number(record["luaSelectedAt"])
+    acquired = number(pose["acquired"])
+    check(isinstance(expected, dict) and set(expected) == set("xyz")
+          and all(type(v) in (int, float) and abs(v) <= 1e7 for v in expected.values())
+          and _json(expected) == _json(pose["position"]) and integer(seq)
+          and 0 <= when-acquired < 2 and offset+round(acquired*T) <= idle+SLACK
+          and idle < offset+round(when*T) <= admission+SLACK, "invalid-position-handoff")
+    decisions = [d for d in doc["actions"] if d["now"] <= when]
+    i = seq-rows[0]["sequence"]
+    check(0 < i < len(rows) and rows[i]["sequence"] == seq and decisions
+          and decisions[-1]["sequence"] == seq and decisions[-1]["action"] == "watch"
+          and rows[i]["sampledAt"] <= decisions[-1]["now"]
+          and 0 <= when-rows[i]["sampledAt"] <= source.MAX_SECONDS
+          and ticks(rows[i]["acquisition"]["hostReadCompletedUtc"]) <= admission
+          and (i+2 >= len(rows) or rows[i+2]["startedAt"] > when), "stale-dispatch-position")
+    # The sampler records completion before enqueuing. One newer read could
+    # still be in validation, but starting a second proves the first was queued.
+    overlap = i+1 < len(rows) and rows[i+1]["sampledAt"] <= when
+    player = observed[i][1]["player"]
+    xyz = [player.get("coord"+axis) for axis in "XYZ"]
+    check(player.get("player") is True and all(type(v) in (float, int) and math.isfinite(v) for v in xyz)
+          and math.dist(xyz, [expected[k] for k in "xyz"]) < .020, "lua-position-disagreement")
+    return dict(expectedPosition=expected, luaPosition=dict(zip("xyz", xyz)), luaSequence=seq,
+                luaSelectedAt=when, possibleEnqueueOverlap=overlap)
+
+
+def movement(directory, read, doc, rows, hazards, maximum, observed, offset):
     """Replay the stage's native idle -> delivery -> next native observation chain.
 
     Legacy stages without companions use the earliest possible validation time.
@@ -293,6 +326,17 @@ def movement(directory, read, doc, rows, hazards, maximum):
           "unconfirmed-motion-mode")
     start = json.loads(read("start.json", 2**20), object_pairs_hook=live._strict_object)
     _json(start)
+    positioned = "positionInterlock" in start
+    position_info = {}
+    if positioned:
+        check(start["positionInterlock"] is True and (not names or companions), "invalid-position-mode")
+        if names:
+            raw_poses = read("poses.jsonl", 2**20)
+            poses = [json.loads(s, object_pairs_hook=live._strict_object) for s in raw_poses.splitlines()]
+            _json(poses)
+            first_pose = 1 if start["goal"] is None else 2
+            check(len(poses) >= first_pose+len(names), "missing-dispatch-pose")
+            position_info = dict(positionInterlock=True, posesSha256=digest(raw_poses))
     result = None
     if (root/"result.json").exists():
         result = json.loads(read("result.json", 2**20), object_pairs_hook=live._strict_object)
@@ -314,6 +358,7 @@ def movement(directory, read, doc, rows, hazards, maximum):
     hazard_at = next((ticks(row["acquisition"]["hostReadCompletedUtc"]) for row in rows
                       if hazards and row["sequence"] == hazards[0]["sequence"]), None)
     deliveries = []
+    previous_handoff = None
     # The startup and stage-start checks precede a distinct idle check per pulse.
     check(len(logs) >= len(names)+2 or not names, "missing-motion-idle")
     for i, native_row in enumerate(logs):
@@ -329,6 +374,8 @@ def movement(directory, read, doc, rows, hazards, maximum):
         _json(r)
         g = r["interlock"]
         withheld = r.get("reason") == "interlock-idle-changed-before-admission"
+        position_veto = r.get("reason") == "interlock-position-changed-before-admission"
+        check(positioned or not (position_veto or "positionCheck" in g), "unexpected-position-check")
         halted = g["status"] == "halted"
         if halted:
             check(index == len(names) and result is None and doc["stopped"]
@@ -337,13 +384,16 @@ def movement(directory, read, doc, rows, hazards, maximum):
         if r["status"] == "blocked":
             done = ticks(g["checkedAtUtc"])
             at = ticks(g["idleChange"]["sampledAtUtc"]) if withheld else done
+            if position_veto:
+                check(isinstance(g.get("idle"), dict) and "sampledAtUtc" in g["idle"], "missing-veto-idle")
+                at = ticks(g["idle"]["sampledAtUtc"])
         else:
             at = ticks(g["sampledAtUtc"])
             done = ticks(r["inputCallTiming"]["completedAtUtc"])
             if r["xyzSettleApplied"]:
                 done += 350*T//1000
         after = logs[i+1] if i+1 < len(logs) else None
-        if halted and not withheld:
+        if halted and not (withheld or position_veto):
             # A blocked or interrupted executor must already have observed the
             # STOP. A completed hold can instead encounter it during settling.
             latest = done if not r.get("boundedActionCompleted") else (
@@ -354,9 +404,22 @@ def movement(directory, read, doc, rows, hazards, maximum):
               and (after is not None or doc["stopped"]), "invalid-motion-order")
         key, = r["keys"]
         check(key != "w" or start["goal"] is not None, "unexpected-translation")
-        now, observed, companion_sha = date(done+9), None, None
+        now, companion_sha, detail = date(done+9), None, {}
         if companions:
-            now, observed, companion_sha = handoff(read, index, r, done, after, end)
+            now, record, companion_sha = handoff(read, index, r, done, after, end)
+            check(positioned or not POSITION_FIELDS.intersection(record), "unexpected-position-handoff")
+            if positioned:
+                if "positionCheck" in g:
+                    check(isinstance(g["positionCheck"], dict) and "startedAtUtc" in g["positionCheck"],
+                          "invalid-position-check")
+                    at = min(at, ticks(g["positionCheck"]["startedAtUtc"]))
+                    check(prior < at, "invalid-position-order")
+                pose = poses[first_pose+index-1]
+                check(previous_handoff is None or previous_handoff < offset+round(number(pose["acquired"])*T)+SLACK,
+                      "reused-dispatch-pose")
+                detail = _dispatch_position(record, pose, rows, observed, doc, prior, at, offset)
+                detail["positionVeto"] = position_veto
+                previous_handoff = ticks(record["recheckedAtUtc"])
         pins = dict(target=doc["target"], unit_key=int(doc["playerId"][1:], 16), max_health=maximum,
                     owner=(owner["processId"], owner["processStartUtcTicks"]), stop_file=stop,
                     input_tick=tick, key=key, hold_ms=r["holdMilliseconds"], now=now)
@@ -364,20 +427,26 @@ def movement(directory, read, doc, rows, hazards, maximum):
             if withheld:
                 tick = validate_withheld(r, **pins)
             else:
-                tick = validate_release(r, hazard=bool(hazards), **pins)
+                if positioned:
+                    pins["expected_position"] = tuple(detail["expectedPosition"][k] for k in "xyz")
+                if position_veto:
+                    tick = validate_position_veto(r, **pins)
+                else:
+                    tick = validate_release(r, hazard=bool(hazards), **pins)
         except ValueError as exc:
             raise ReplayError(f"invalid-motion-interlock-{index}") from exc
-        check(not companions or observed == tick, "motion-recheck-disagreement")
+        check(not companions or record["recheckedInputTick"] == tick, "motion-recheck-disagreement")
         if result is not None:
             action = dict(result["actions"][index-1])
             action.pop("seedFeedback", None)
             check(_json(action) == _json(r), "stage-action-mismatch")
         deliveries.append(dict(index=index, key=key, holdMs=r["holdMilliseconds"], status=r["status"],
                                sha256=digest(raw), handoffSha256=companion_sha, halted=halted, idleVeto=withheld,
-                               released=r["windowsInputInserted"], followingNativeTickObserved=after is not None))
+                               released=r["windowsInputInserted"], followingNativeTickObserved=after is not None,
+                               **detail))
     return dict(deliveries=deliveries, stageResultRecorded=result is not None,
                 terminalInterlock=any(x["halted"] for x in deliveries),
-                handoffsRecorded=bool(companions),
+                handoffsRecorded=bool(companions), **position_info,
                 timingScope=("Recorded validation time, exit code and OS tick recheck. No independent proof."
                              if companions else "Earliest possible validation time only. No exit code or OS tick recheck recorded."))
 
@@ -569,7 +638,7 @@ def replay(directory, *, expected_coverage_sha256=None):
     maximum = reports[0]["healthMax"]
     policy = WaypointDefense(target, session, player, maximum, allow_sparse=True)
     calls, combat = native(doc, rows, maximum)
-    motion = movement(directory, read, doc, rows, hazards, maximum)
+    motion = movement(directory, read, doc, rows, hazards, maximum, observed, offset)
     actions, consumed = decisions(doc, rows, observed, policy, combat, offset)
     completion = {}
     if "motionFinish" in doc:

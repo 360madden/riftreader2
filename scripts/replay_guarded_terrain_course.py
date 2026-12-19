@@ -241,8 +241,11 @@ def _entry(folder, start, poses, guard, doc, review):
         lua = _interior_lua(folder, start["watchInterior"], doc, review, poses[0].acquired)
         # Walking adds a third native pose before the first dispatch.
         count = 2 if start["goal"] is None else 3
+        points = [p.position for p in poses[:count]]
+        if "positionInterlock" in start:
+            points.append(Position(**review["movement"]["deliveries"][0]["luaPosition"]))
         _checkpoint(folder.parent.parent, start, anchor, guard, lua=lua,
-                    preinput=[p.position for p in poses[:count]])
+                    preinput=points)
     else:
         check(planar_distance(guard.origin, anchor) <= .30, "initial envelope")
         if "watchCheckpoint" in start:
@@ -293,6 +296,20 @@ def _steering(start, poses, actions, rates):
     return decisions
 
 
+def _dispatch_poses(start, motion, poses, pose_hash):
+    """Bind position handoffs to individually reconstructed native facing sources."""
+    if "positionInterlock" not in start:
+        check("positionInterlock" not in motion, "unexpected position handoffs")
+        return
+    check(start["positionInterlock"] is True and motion.get("positionInterlock") is True
+          and motion["posesSha256"] == pose_hash, "changed dispatch pose sources")
+    first = 1 if start["goal"] is None else 2
+    for i, delivery in enumerate(motion["deliveries"], first):
+        _same(delivery["expectedPosition"], asdict(poses[i].position), "unexpected dispatch pose")
+        check(poses[i].acquired <= delivery["luaSelectedAt"] < poses[i+1].acquired,
+              "dispatch outside native poses")
+
+
 def _stage(folder, basis, lane):
     doc, receipt_sha = load(folder/"receipts.json")
     check(doc["stopped"] is False and doc["defenseEnabled"] is True, "incomplete stage")
@@ -331,6 +348,7 @@ def _stage(folder, basis, lane):
     kind = "approach" if approach else "turn" if turn else "leg"
     check(len(poses) == len(actions)+(4 if turn else 6) and 1 <= len(actions) <= 5
           and folder.name.startswith("stage-"+kind), "unexpected stage or pose count")
+    _dispatch_poses(start, movement, poses, poses_sha)
     idle = [ticks(x["receipt"]["sampledAtUtc"]) for x in doc["inputs"]]
     check(len(idle) == len(actions)+3 and idle[0] < ticks(info["startedAtUtc"])
           and windows[1][1] < idle[1] and windows[-1][1] < idle[-1], "stage time bracket")
@@ -422,6 +440,8 @@ def _stage(folder, basis, lane):
                    posesSha256=poses_sha, startSha256=start_sha, resultSha256=result_sha, settledSha256=settle_sha)
     if approach:
         metrics["approach"] = start["approach"]
+    if "positionInterlock" in start:
+        metrics["positionInterlock"] = True
     if "watchCheckpoint" in start:
         metrics["watchCheckpoint"] = start["watchCheckpoint"]
     if "watchInterior" in start:

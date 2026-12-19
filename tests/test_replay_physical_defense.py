@@ -11,7 +11,7 @@ import unittest
 from scripts import replay_physical_defense as replay
 from tests import test_waypoint_defense as data
 from tests.test_guarded_motion_handoff import withheld
-from tests.test_waypoint_motion_interlock import fixture
+from tests.test_waypoint_motion_interlock import fixture, position_fixture, position_veto
 
 
 class ReplayTests(unittest.TestCase):
@@ -57,6 +57,8 @@ class ReplayTests(unittest.TestCase):
             self.doc["hazardous"] = True
             s.attacks.append((data.A, t-.1))
         f = data.sample(s.sequence, t, attacks=s.attacks)
+        if hasattr(self, "lua_xyz"):
+            f["player"].update(dict(zip(("coordX", "coordY", "coordZ"), self.lua_xyz)))
         f["player"].update(combat=bool(s.attacks) and not pending_loss and not quiet_history, power=40)
         if s.attacks and not quiet_history:
             f["combatLatch"].update(playerCombat=True, engagementSequence=1,
@@ -197,13 +199,16 @@ class ReplayTests(unittest.TestCase):
         self.assertFalse(r["movementAuthorized"])
         self.assertIsNone(r["movement"])
 
-    def stage(self, *, key="a", stop=False, veto=False, tail=True):
+    def stage(self, *, key="a", stop=False, veto=False, tail=True, positioned=False):
         """Insert a delivery between the second in-window idle and the next check."""
         for delay in (.01, .08):
             self.receipt(idle=True)["sampledAtUtc"] = self.source.utc(delay).isoformat()
         unit = str(int(data.PLAYER[1:], 16))
         first = self.doc["inputs"][0]["receipt"]
-        row, _ = withheld(key) if veto else fixture(key, stopped=stop, completed=not stop)
+        if positioned:
+            row, _ = position_veto(key) if veto else position_fixture(key)
+        else:
+            row, _ = withheld(key) if veto else fixture(key, stopped=stop, completed=not stop)
         offset = timedelta(seconds=self.source.clock+.21)
 
         def bind(value):
@@ -359,6 +364,117 @@ class ReplayTests(unittest.TestCase):
         return dict(schema="rr2.motion-handoff/1", index=1, key=row["keys"][0], holdMs=row["holdMilliseconds"],
                     exitCode=code, canonicalReceiptSha256=replay.digest(replay._json(row).encode()),
                     validationUtc=stamp, recheckedAtUtc=stamp, recheckedInputTick=observed)
+
+    def positioned(self, key="a", *, veto=False, shift=0.):
+        self.source.sparse_setup()
+        self.rows.clear()
+        self.doc["actions"].clear()
+        self.lua_xyz = (7164.23 if veto else 7164.19, 871.772+shift, 3075.89)
+        self.push()
+        self.push()
+        row = self.stage(key=key, positioned=True, veto=veto)
+        if veto:
+            self.push(tail=True)
+        xyz = row["interlock"]["positionCheck"]["expected"]
+        poses = [dict(position=dict(xyz, x=0.), acquired=10.1)]*(2 if key == "w" else 1)
+        poses.append(dict(position=xyz, acquired=10.29))
+        (self.root/"poses.jsonl").write_text("\n".join(map(json.dumps, poses)))
+        (self.root/"start.json").write_text(json.dumps(dict(
+            goal={} if key == "w" else None, positionInterlock=True)))
+        detail = self.companion(row, .73 if key == "w" else .4, 100 if veto else 300, 2 if veto else 0)
+        detail.update(expectedPosition=xyz, luaSequence=2, luaSelectedAt=10.37)
+        (self.root/"handoff-1.json").write_text(json.dumps(detail))
+        return row, detail
+
+    def test_position_handoff_binds_issued_turn_to_both_pose_sources(self):
+        _, detail = self.positioned("d")
+        motion = self.result()["movement"]
+        self.assertTrue(motion["positionInterlock"])
+        delivery, = motion["deliveries"]
+        self.assertEqual(delivery["expectedPosition"], detail["expectedPosition"])
+        self.assertFalse(delivery["positionVeto"] or delivery["possibleEnqueueOverlap"])
+        path = self.root/"handoff-1.json"
+        for change in (dict(luaSequence=True), dict(luaSequence=1), dict(luaSequence=3),
+                       dict(luaSelectedAt=10.3), dict(luaSelectedAt=10.48), dict(luaSelectedAt=True),
+                       dict(expectedPosition=dict(detail["expectedPosition"], x=7164.191))):
+            path.write_text(json.dumps(dict(detail, **change)))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.result()
+        for field in replay.POSITION_FIELDS:
+            path.write_text(json.dumps({k: v for k, v in detail.items() if k != field}))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.result()
+        path.write_text(json.dumps(detail))
+        (self.root/"start.json").write_text(json.dumps(dict(goal=None, positionInterlock=1)))
+        with self.assertRaisesRegex(ValueError, "invalid-position-mode"):
+            self.result()
+        (self.root/"start.json").write_text(json.dumps(dict(goal=None)))
+        with self.assertRaisesRegex(ValueError, "unexpected-position"):
+            self.result()
+        (self.root/"start.json").write_text(json.dumps(dict(goal=None, positionInterlock=True)))
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "invalid-position-mode"):
+            self.result()
+
+    def test_position_handoff_binds_forward_before_xyz_and_exact_planned_pose(self):
+        _, detail = self.positioned("w")
+        pulse, = self.result()["movement"]["deliveries"]
+        self.assertTrue(pulse["released"])
+        path = self.root/"poses.jsonl"
+        poses = list(map(json.loads, path.read_text().splitlines()))
+        poses[2]["position"]["x"] += .001
+        path.write_text("\n".join(map(json.dumps, poses)))
+        with self.assertRaisesRegex(ValueError, "position-handoff"):
+            self.result()
+        detail["expectedPosition"] = poses[2]["position"]
+        (self.root/"handoff-1.json").write_text(json.dumps(detail))
+        with self.assertRaisesRegex(ValueError, "invalid-motion-interlock"):
+            self.result()
+
+    def test_position_handoff_rejects_lua_disagreement(self):
+        self.positioned(shift=.021)
+        with self.assertRaisesRegex(ValueError, "lua-position-disagreement"):
+            self.result()
+
+    def test_position_selection_distinguishes_inflight_from_queued_and_consumed(self):
+        _, detail = self.positioned()
+        (self.root/"handoff-1.json").write_text(json.dumps(dict(detail, luaSelectedAt=10.39)))
+
+        def shift_sample(i, sampled):
+            row = self.rows[i]
+            row.update(startedAt=sampled-.02, sampledAt=sampled)
+            row["acquisition"].update(
+                hostReadStartedUtc=(data.UTC+timedelta(seconds=sampled-.015)).isoformat(),
+                hostReadCompletedUtc=(data.UTC+timedelta(seconds=sampled-.005)).isoformat())
+
+        # The decision was made at 10.39 and enqueue time isn't archived.
+        shift_sample(2, 10.3895)
+        self.assertTrue(self.result()["movement"]["deliveries"][0]["possibleEnqueueOverlap"])
+        self.doc["actions"][2]["now"] = 10.3899
+        with self.assertRaisesRegex(ValueError, "stale-dispatch-position"):
+            self.result()
+        self.doc["actions"][2]["now"] = 10.50
+        shift_sample(3, 10.4098)
+        with self.assertRaisesRegex(ValueError, "stale-dispatch-position"):
+            self.result()
+
+    def test_position_veto_is_terminal_without_a_combat_claim(self):
+        row, detail = self.positioned(veto=True)
+        report = self.result()
+        pulse, = report["movement"]["deliveries"]
+        self.assertTrue(pulse["positionVeto"] and report["movement"]["terminalInterlock"])
+        self.assertFalse(pulse["idleVeto"] or pulse["released"] or report["hazards"] or report["strikeReleased"])
+        self.rejected(self.doc, stopped=False)
+        (self.root/"motion.stop").unlink()
+        with self.assertRaisesRegex(ValueError, "motion-after-stop"):
+            self.result()
+        (self.root/"motion.stop").touch()
+        row["interlock"]["positionCheck"]["observed"]["x"] = 7164.22998046875
+        detail["canonicalReceiptSha256"] = replay.digest(replay._json(row).encode())
+        (self.root/"delivery-1.json").write_text(json.dumps(row))
+        (self.root/"handoff-1.json").write_text(json.dumps(detail))
+        with self.assertRaisesRegex(ValueError, "invalid-motion-interlock"):
+            self.result()
 
     def test_motion_companion_binding_and_chronology(self):
         row = self.stage()

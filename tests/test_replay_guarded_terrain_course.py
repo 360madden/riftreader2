@@ -24,6 +24,27 @@ def stage(i, x, goal, bearing, yaw, *, owner="observer"):
     return row, (owner,), [start, end], i*10, i*10+2
 
 
+class DispatchPoseTests(unittest.TestCase):
+    def test_dispatch_reconstructs_each_planned_pose_and_selection_window(self):
+        poses = [audit.wp.Snapshot(audit.Position(float(i), 0., 0.), 0., i+.1, str(i))
+                 for i in range(6)]
+        for goal, first in ((None, 1), ({}, 2)):
+            start = dict(goal=goal, positionInterlock=True)
+            rows = [dict(expectedPosition=dict(x=float(i), y=0., z=0.), luaSelectedAt=i+.2)
+                    for i in (first, first+1)]
+            motion = dict(positionInterlock=True, posesSha256="A"*64, deliveries=rows)
+            audit._dispatch_poses(start, motion, poses, "A"*64)
+            with self.assertRaisesRegex(ValueError, "changed dispatch pose sources"):
+                audit._dispatch_poses(start, motion, poses, "B"*64)
+            with self.assertRaisesRegex(ValueError, "unexpected position handoffs"):
+                audit._dispatch_poses(dict(goal=goal), motion, poses, "A"*64)
+            for change in (dict(expectedPosition=rows[0]["expectedPosition"]),
+                           dict(luaSelectedAt=first+1.), dict(luaSelectedAt=first+2.1)):
+                mixed = dict(motion, deliveries=[rows[0], dict(rows[1], **change)])
+                with self.subTest(goal=goal, change=change), self.assertRaises(ValueError):
+                    audit._dispatch_poses(start, mixed, poses, "A"*64)
+
+
 class SteeringTests(unittest.TestCase):
     def setUp(self):
         # The fresh run_leg start shifted 4 cm from the saved anchor, making
