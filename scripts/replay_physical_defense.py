@@ -512,6 +512,33 @@ def _uncredited_damage(doc, rows, observed, consumed, combat):
     return None
 
 
+def _motion_finish(doc, rows, motion, consumed, offset):
+    """A clean completion requires the first read begun after final idle verification."""
+    finish = doc["motionFinish"]
+    check(isinstance(finish, dict) and set(finish) == {"requestedAt", "sequence"}
+          and integer(finish["sequence"]), "invalid-motion-finish")
+    requested = number(finish["requestedAt"])
+    logs = [entry["receipt"] for entry in doc["inputs"]]
+    check(motion and motion["stageResultRecorded"] and not motion["terminalInterlock"]
+          and all(r["released"] and r["followingNativeTickObserved"] for r in motion["deliveries"])
+          and doc["defenseEnabled"] is True and not doc["stopped"] and not doc["hazardous"]
+          and len(logs) == len(motion["deliveries"])+3
+          and all(r["operation"] == "idle-check" and r["status"] == "ready" for r in logs),
+          "unsafe-motion-finish")
+    last = doc["actions"][-1]
+    deadline = logs[0]["reviewTicks"]+window.MAX_REVIEW*T
+    # Packet start times are already strictly increasing. A read in progress
+    # at the request must be consumed but cannot serve as the final read.
+    check(consumed == len(rows) and last["action"] == "watch"
+          and last["sequence"] == finish["sequence"] == rows[-1]["sequence"]
+          and rows[-2]["startedAt"] <= requested < rows[-1]["startedAt"]
+          and ticks(logs[-1]["sampledAtUtc"]) < offset+round(requested*T)
+          and offset+round(last["now"]*T) <= deadline
+          and ticks(rows[-1]["acquisition"]["hostReadCompletedUtc"]) <= deadline,
+          "invalid-motion-finish-order")
+    return finish
+
+
 def replay(directory, *, expected_coverage_sha256=None):
     def read(name, bound):
         with (Path(directory)/name).open("rb") as f:
@@ -544,6 +571,9 @@ def replay(directory, *, expected_coverage_sha256=None):
     calls, combat = native(doc, rows, maximum)
     motion = movement(directory, read, doc, rows, hazards, maximum)
     actions, consumed = decisions(doc, rows, observed, policy, combat, offset)
+    completion = {}
+    if "motionFinish" in doc:
+        completion["motionFinish"] = _motion_finish(doc, rows, motion, consumed, offset)
     hits = set(doc["hit"]["recipients"]) if doc["hit"] else set()
     alert = any(call["status"] == "guard-alert" for call in calls)
     pairs = list(zip(rows, rows[1:]))
@@ -560,7 +590,7 @@ def replay(directory, *, expected_coverage_sha256=None):
                 startupMs=calls[0]["roundTripMs"], nativeRoundTripMs=stats(
                     log["elapsedSeconds"] for log in doc["inputs"][1:]),
                 native=calls, actions=actions, hazards=hazards, ownerStopped=doc["stopped"],
-                movement=motion, nativeGuardAlert=alert,
+                movement=motion, nativeGuardAlert=alert, **completion,
                 anyRecordedHazard=alert or bool(hazards) or bool(combat) or bool(motion and motion["terminalInterlock"]),
                 minimumNativeHealth=min(call["health"] for call in calls),
                 incoming=sum(r["incomingCount"] for r in reports), minimumHealth=min(r["health"] for r in reports),

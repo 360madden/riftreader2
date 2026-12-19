@@ -197,7 +197,7 @@ class ReplayTests(unittest.TestCase):
         self.assertFalse(r["movementAuthorized"])
         self.assertIsNone(r["movement"])
 
-    def stage(self, *, key="a", stop=False, veto=False):
+    def stage(self, *, key="a", stop=False, veto=False, tail=True):
         """Insert a delivery between the second in-window idle and the next check."""
         for delay in (.01, .08):
             self.receipt(idle=True)["sampledAtUtc"] = self.source.utc(delay).isoformat()
@@ -235,8 +235,93 @@ class ReplayTests(unittest.TestCase):
                           actions=[dict(row, seedFeedback={})], allPulsesReleased=True)
             (self.root/"result.json").write_text(json.dumps(result))
         if not stop:
-            self.push(tail=True)
+            self.push(tail=tail)
         return row
+
+    def finish(self):
+        marker = dict(requestedAt=self.rows[-1]["sampledAt"]-.15, sequence=self.rows[-1]["sequence"])
+        self.doc["motionFinish"] = marker
+        return marker
+
+    def test_motion_finish_binds_final_idle_and_first_new_read(self):
+        self.stage(key="w", tail=False)
+        self.assertNotIn("motionFinish", self.result())
+        marker = self.finish()
+        result = self.result()
+        self.assertEqual(result["motionFinish"], marker)
+        self.assertEqual(result["unconsumedTail"], 0)
+        self.assertFalse(result["movementAuthorized"] or result["anyRecordedHazard"])
+        self.rejected(marker, sequence=marker["sequence"]-1, requestedAt=self.rows[-1]["startedAt"])
+        self.rejected(marker, sequence=True, requestedAt=self.source.clock-.20)
+        self.rejected(marker, sequence=float(marker["sequence"]), requestedAt=self.source.clock-.21)
+        self.rejected(self.doc, stopped=True)
+        for bad in (None, [], dict(marker, other=True), {"sequence": marker["sequence"]},
+                    dict(marker, requestedAt=True), dict(marker, requestedAt="1.0")):
+            self.rejected(self.doc, motionFinish=bad)
+
+    def test_motion_finish_skips_an_inflight_read_only(self):
+        self.stage(tail=False)
+        previous = self.rows[-1]
+        self.push()
+        marker = self.finish()
+        marker["requestedAt"] = previous["startedAt"]
+        self.assertEqual(self.result()["motionFinish"], marker)
+        marker["requestedAt"] = previous["sampledAt"]-.01
+        self.assertEqual(self.result()["motionFinish"], marker)
+        self.rejected(marker, requestedAt=previous["startedAt"]-.001)
+        self.push(tail=True)
+        with self.assertRaises(ValueError):
+            self.result()
+
+    def test_motion_finish_rejects_unconsumed_final_and_missing_motion(self):
+        self.finish()
+        with self.assertRaises(ValueError):
+            self.result()
+        self.stage()
+        self.finish()
+        with self.assertRaises(ValueError):
+            self.result()
+
+    def test_motion_finish_rejects_hazard_after_idle(self):
+        self.stage(tail=False)
+        self.push(attack=True)
+        self.assertTrue(self.result()["anyRecordedHazard"])
+        self.finish()
+        with self.assertRaisesRegex(ValueError, "motion-finish"):
+            self.result()
+
+    def test_motion_finish_allows_verified_noop_turn_but_still_requires_final_idle(self):
+        (self.root/"start.json").write_text(json.dumps(dict(goal=None)))
+        (self.root/"result.json").write_text(json.dumps(dict(
+            status="facing", pulses=0, actions=[], allPulsesReleased=True)))
+        self.receipt(idle=True)
+        self.receipt(idle=True)["sampledAtUtc"] = self.source.utc(.08).isoformat()
+        self.push()
+        marker = self.finish()
+        self.assertEqual(self.result()["motionFinish"], marker)
+        self.doc["inputs"].pop()
+        with self.assertRaisesRegex(ValueError, "motion-finish"):
+            self.result()
+
+    def test_motion_finish_rejects_alert_on_last_idle_with_healthy_wire(self):
+        self.stage(tail=False)
+        self.doc["inputs"][-1]["receipt"].update(status="guard-alert", health=99,
+                                                   reason="combat-or-health-changed")
+        self.assertTrue(self.result()["nativeGuardAlert"])
+        self.finish()
+        with self.assertRaisesRegex(ValueError, "motion-finish"):
+            self.result()
+
+    def test_motion_finish_uses_original_review_deadline_for_decision(self):
+        self.stage(tail=False)
+        end = replay.ticks(self.source.utc(0).isoformat())
+        for entry in self.doc["inputs"]:
+            entry["receipt"]["reviewTicks"] = end-replay.window.MAX_REVIEW*replay.T
+        self.doc["actions"][-1]["now"] += .01
+        self.assertEqual(self.result()["status"], "consistent")
+        self.finish()
+        with self.assertRaisesRegex(ValueError, "motion-finish"):
+            self.result()
 
     def test_motion_links_idle_tick_result_and_native_release(self):
         row = self.stage()
