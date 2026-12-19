@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import physical_waypoints as app
+from scripts.verify_navigation_sweep import sweep
 from scripts.movement_controller import Position
 from scripts.waypoint_corridor import assemble
 from tests.test_waypoint_long_routes import Clock, SimStop, WestModel
@@ -59,10 +60,10 @@ class CorridorTests(unittest.TestCase):
         review = assemble(route())
         parts = review["sections"]
         self.assertEqual([s["name"] for s in parts if s["kind"] != "recorded"],
-                         ["watch-bypass", "deck", "plaza-entry"])
+                         ["watch-exit", "watch-bypass", "deck", "plaza-entry"])
         self.assertEqual(parts[7]["kind"], "halted-prefix")
-        self.assertEqual(review["pointCount"], 217)
-        self.assertAlmostEqual(review["lengthXYZ"], 189.809105875, places=6)
+        self.assertEqual(review["pointCount"], 209)
+        self.assertAlmostEqual(review["lengthXYZ"], 190.823721535, places=6)
         self.assertTrue(review["STOP"])
         for key in ("continuousRecording", "executionEligible", "navigationQualified",
                     "inputSent", "worldCollisionVerified"):
@@ -91,6 +92,28 @@ class CorridorTests(unittest.TestCase):
                 assemble(doc)
         with self.assertRaises(ValueError):
             assemble(dict(route(), executionEligible=True))
+
+    def test_pillar_detour_and_buried_lip(self):
+        # Placement 223 body 192, pillar faces 90 and 94, then lip 218.
+        # Keep the buried face as a negative control for the raw margin.
+        pillar = [
+            [(7218.350088795665, 873.1334465742111, 3028.8600955926263),
+             (7218.315431035899, 879.9857063293457, 3029.410634270639),
+             (7219.502146018662, 873.1311465501785, 3030.276008981086)],
+            [(7218.350088795665, 873.1334465742111, 3028.8600955926263),
+             (7217.608063891921, 873.1330364942551, 3029.621685988945),
+             (7218.315431035899, 879.9857063293457, 3029.410634270639)],
+        ]
+        lip = [(7215.887769680621, 871.5666865259409, 3035.057994997518),
+               (7224.2316367467765, 870.4778665304184, 3036.8920072010205),
+               (7224.294958303274, 871.5666865259409, 3037.2348920428994)]
+        points = assemble(route())["pointsXYZ"]
+        for path in (points, points[::-1]):
+            _, _, trace = replay(path, 55.27219619177515)
+            self.assertTrue(sweep(trace, pillar, tracking_error=.01)["suppliedSurfaceMarginProved"])
+            result = sweep(trace, [lip])
+            self.assertFalse(result["suppliedSurfaceMarginProved"])
+            self.assertGreater(result["approximateLowerBound"], 0)
 
     def test_connected_round_trip_directions_and_entry_headings(self):
         points = assemble(route())["pointsXYZ"]
