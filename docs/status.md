@@ -1,5 +1,42 @@
 # Current status
 
+**2026-12-19 · LEGION · Live position handoff, 21:54–21:55 PHT**
+
+Continue from `codex/rr2-local-feedback-20261128`, code baseline `4664755`. One RIFT client was running on LEGION, build 1182, PID 28844, start UTC ticks 639332836167806083, HWND 1835894. These identify the capture only. Recheck the current client before another read. No focus change or game input occurred. No route was activated.
+
+The two native samples at 21:54:20 and 21:54:23 both gave **(7126.477, 870.6081, 3088.1912)**. All three actor-pose samples through 21:55:23 had matching before/after position brackets and player identity. The zone candidate `z0000000CB7B53FD7` matches archived build 1182 Silverwood telemetry. These are cached native candidates. Identical readings establish repeatability only. The actor Y of 870.5481 already subtracts the 0.060 offset and is not an independent terrain measurement.
+
+**Terrain comparison.** The current asset manifest supplied `world_terrain_6912_3072.nif`. Face 10506 (zero-based) slopes 3.228401° and gives floor Y 870.538592. With the 0.060 offset and radius 0.50 slope correction, predicted Y is 870.599387. Observed minus predicted is **+0.008713**. This exceeds the previous seven build 1182 samples' maximum absolute error (0.003383) but fits the 663-position historical envelope (~0.020326). A stationary sample cannot establish XZ accuracy or moving performance.
+
+**Offline approach.** At Z 3072 the two terrain tiles match exactly near the crossing. Across the whole seam 125 of 129 nodes match exactly and the largest difference is 0.0001221. The 28-point connection to (7134.956, 871.77313, 3066.645) passed 56/56 terrain-only simulations in both directions with 0.010 radial XZ and 0.020326 Y uncertainty. All 1,568 goals completed. Worst final XZ error was 0.273094, maximum slope 11.3631° and no jumps were required.
+
+**Navigation stays blocked here.** The nearest waypoint on the 251-point eastern route is index 92, 101.61075 units away in XZ. The old western start is 23.15453 units away. Never skip the intervening gap or reuse the old start. No verified obstacle or cylinder clearance extends from this position to the route.
+
+**Next step.** Recover structure placements for both western tiles offline. The local `world_6912_3072.cdr` matches the archive, but the placement reader stopped at wire type 0. Verify the records and HKX transforms against source bodies, then sweep the full approach with the combined errors above and the 0.30 obstacle margin. Keep STOP until the missing coverage is resolved and motion is separately qualified.
+
+Evidence under `artifacts/patch-recovery/patch-20261219-01/` stays local. From the LEGION repo root, replay the pair and the terrain prediction offline. The local OBJ omits only the scene's unsupported group declaration.
+
+```powershell
+$root = 'artifacts/patch-recovery/patch-20261219-01'
+$py = '.local/physical-python-link/core/Scripts/python.exe'
+@'
+from pathlib import Path
+import sys
+from scripts.physical_manual_motion_probe import replay
+from scripts.verify_navigation_sweep import read_mesh
+from scripts.waypoint_surface_profile import floor_sampler
+p = Path(sys.argv[1]) / 'livecheck-position-01'
+m = replay(p / 'manual-motion.json')
+assert m['beforeXYZ'] == m['afterXYZ'] and m['verification'] == 'source-replayed'
+x, y, z = [m['beforeXYZ'][axis] for axis in 'xyz']
+mesh, _ = read_mesh(p / 'terrain-6912-3072.obj', '9A65B39F40C886AF3DEEF73C63AA68504D43F88FC8275777C0D2AE731E6D19DD')
+predicted = floor_sampler(mesh, offset=.060, slope_adjusted=True)(x, z)
+print(y, predicted, y - predicted)
+'@ | & $py -B - $root
+```
+
+The pair replay verified both source hashes. `livecheck-position-01/session-proof.json` (SHA-256 `01E2AA8F67CD8FE01B03F647878434F3BA80DAD762E4AA0C06C6F0C207E5B45B`) records the original coverage gap and hashes for the actor, zone and archive evidence. See `livecheck-terrain-01/independent-check.json`, `livecheck-terrain-01/seam-check.json` and `livecheck-connect-01/west-anchor-01.json` (SHA-256 `ABAE4BCF0D740BD0756EB0CB17C2C868F828CC9D71ECCD355FC1E02DB809E328`) for the new terrain checks. Leave the unrelated working change in `tests/test_physical_manual_motion_probe.py` alone.
+
 **2026-12-19 — LEGION terrain feedback and recovery on the 251-point eastern route. Offline evidence only.**
 
 Waypoint 45 moved 0.030 in Z. The route now spans 218.34532 units with the original endpoints. Keep the 0.30 obstacle requirement. The shorter route still fails at buried face 218.
