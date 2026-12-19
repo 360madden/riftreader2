@@ -67,6 +67,16 @@ class Feed:
                                      elapsedMilliseconds=.2, hostReadCompletedUtc=datetime.now(timezone.utc).isoformat()))
 
 
+def sparse(seq=1, **options):
+    frame = sample(seq, 10+(seq-1)*.027, **options)
+    latch = frame["combatLatch"]
+    for field, key in (("combat", "playerCombat"), ("dead", "playerDead")):
+        del frame["player"][field], latch[key]
+        latch[key+"Observed"] = False
+    latch.update(uncertainSequence=seq, sparseSequence=seq, failureSequence=0)
+    return frame
+
+
 class StreamTests(unittest.TestCase):
     def setUp(self):
         self.nonce = uuid.uuid4().hex
@@ -77,11 +87,16 @@ class StreamTests(unittest.TestCase):
         self.s = self.make(self.nonce)
         self.feed.closing = self.s._closing
 
-    def make(self, nonce):
+    def make(self, nonce, **options):
         def fail(reason):
             self.failures.append(reason)
             self.fatal.set()
-        return stream.SurvivalStream(TARGET, nonce, PLAYER, on_hazard=self.alerts.append, on_failure=fail)
+        return stream.SurvivalStream(TARGET, nonce, PLAYER, on_hazard=self.alerts.append,
+                                     on_failure=fail, **options)
+
+    def enable_sparse(self):
+        self.s = self.make(self.nonce, allow_sparse=True)
+        self.feed.closing = self.s._closing
 
     def read(self, frame):
         self.feed.push(frame)
@@ -180,6 +195,49 @@ class StreamTests(unittest.TestCase):
             self.read(sample())
             self.read(sample(3, 10.04))
         self.assertEqual(len(self.failures), 1)
+
+    def test_sparse_is_explicit_and_unknown_by_default(self):
+        with self.assertRaisesRegex(stream.StreamError, "invalid-sparse-option"):
+            self.make(self.nonce, allow_sparse=1)
+        with self.assertRaisesRegex(stream.StreamError, "uncertain"), self.s:
+            self.read(sparse())
+        self.assertTrue(self.s.hazardous)
+
+    def test_sparse_preserves_uncertainty_and_incoming_release(self):
+        self.enable_sparse()
+        with self.s:
+            row = self.read(sparse())
+            self.assertTrue(row.report["uncertain"])
+            self.assertIsNone(row.report["combat"])
+            self.assertIsNone(row.report["dead"])
+            self.assertFalse(self.s.hazardous)
+            attack = self.read(sparse(2, attacks=[(A, 10.01)]))
+            self.assertTrue(self.s.hazardous)
+            self.assertEqual(self.alerts, [attack])
+
+    def test_sparse_still_rejects_hard_failure_even_without_flag_changes(self):
+        self.enable_sparse()
+        with self.assertRaisesRegex(stream.StreamError, "uncertain"), self.s:
+            self.read(sparse())
+            bad = sparse(2)
+            bad["combatLatch"].update(sparseSequence=1, failureSequence=1)
+            self.read(bad)
+        self.assertTrue(self.s.hazardous)
+        self.assertEqual(len(self.failures), 1)
+
+    def test_sparse_does_not_bypass_release_marker(self):
+        self.enable_sparse()
+        with self.s:
+            self.read(sparse())
+            self.read(sparse(2))
+            self.feed.requests.get(timeout=1)
+            self.s.mark_release(time.monotonic(), SWEEP_ID)
+            self.feed.frames.put(sparse(3))
+            self.assertIsNone(self.s.hits(self.s.next()))
+            self.assertIsNone(self.s.hits(self.read(sparse(4))))
+            hit = self.s.hits(self.read(sparse(5, hits=[A])))
+            self.assertEqual(hit["baselineSequence"], 4)
+            self.assertEqual(hit["recipients"], [A])
 
     def test_clock_drift_is_terminal(self):
         with self.assertRaisesRegex(stream.StreamError, "clock-drift"), self.s:

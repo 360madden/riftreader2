@@ -10,6 +10,10 @@ After independently verifying a key release, mark_release(host_monotonic,
 ability_id). The first read begun strictly later supplies the source barrier.
 hits(row) returns a candidate at most once per release, never key causality.
 Host read times cannot certify the time the game originally produced a frame.
+
+allow_sparse=True retains observations with explicitly accounted missing player
+flags. Their uncertainty remains visible. Absence of a hazard never establishes
+life or combat state. Movement needs its own independent native observations.
 """
 from __future__ import annotations
 
@@ -21,7 +25,9 @@ import math
 import threading
 import time
 
-from scripts.physical_combat_watch import CombatWatch, SWEEP_NAME, WINDOW, _ability, _identity
+from scripts.physical_combat_watch import (
+    CombatWatch, SWEEP_NAME, WINDOW, _ability, _identity, sparse_observation,
+)
 from scripts.physical_survival_wire import SurvivalWire, MAX_SECONDS, MAX_SKEW
 
 
@@ -70,7 +76,9 @@ def _valid(value):
 
 class SurvivalStream:
     def __init__(self, target, session_id, player_id, start_address=None, *,
-                 on_hazard=None, on_failure=None):
+                 on_hazard=None, on_failure=None, allow_sparse=False):
+        _require(type(allow_sparse) is bool, "invalid-sparse-option")
+        self._allow_sparse = allow_sparse
         self._reader = SurvivalWire(target, session_id, player_id, start_address)
         self._watch = CombatWatch(target, session_id, player_id)
         # Replay delivered generations independently, so a receipt arriving
@@ -96,7 +104,7 @@ class SurvivalStream:
     @property
     def hazardous(self):
         with self._condition:
-            return self._alerted
+            return self._alerted or self._error is not None
 
     def records(self):
         with self._condition:
@@ -177,7 +185,8 @@ class SurvivalStream:
         r = row.report
         _require(r["dead"] is not True and r["health"] != 0 and not r["counters"]["deathSequence"]
                  and not r["counters"]["deadSequence"], "dead")
-        _require(not r["uncertain"] and r["outgoingAvailable"], "uncertain")
+        _require(r["outgoingAvailable"] and (not r["uncertain"]
+                 or self._allow_sparse and sparse_observation(row.frame, r)), "uncertain")
         _require(0 <= time.monotonic()-row.started_at <= MAX_SECONDS, "slow-read")
         first = self._rows[0]
         if first is not row:
@@ -256,7 +265,8 @@ class SurvivalStream:
             _require(time.monotonic()-self._release <= WINDOW, "release-expired")
             if self._marker is None or self._count != len(self._rows):
                 return None
-            hit = self._delivered.hits(self._marker, ability_id=self._ability)
+            hit = self._delivered.hits(self._marker, ability_id=self._ability,
+                                       allow_sparse=self._allow_sparse)
             if not hit["candidate"]:
                 return None
             self._marker = self._release = None
