@@ -1,0 +1,221 @@
+"""Offline geometry check of the pinned LEGION 1182 West stationary sample.
+
+python -B -m scripts.waypoint_player_support_1182 PATCH_DIR
+
+Use only retained files under PATCH_DIR. The two mesh projections share a
+source. No fresh, simultaneous, source-joined or bridge contact is asserted.
+A completed diagnostic (including a prediction mismatch) always leaves STOP.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import math
+from pathlib import Path
+import struct
+
+from scripts import waypoint_seam_reference as seam, waypoint_west_reference as west
+from scripts.compare_physical_player_context_pair import load
+from scripts.physical_rift import _utc_tick_order_key as tick
+from scripts.summarize_native_vitals_burst import BUILD_1182
+from scripts.verify_navigation_sweep import _cross, _dot, _sub, read_mesh
+from scripts.waypoint_bridge_contact_calibration import FloorContact
+from scripts.waypoint_surface_profile import _foot_height, _point, _span
+
+REPORT = "E624742D693AEBE632FEA71E7F5A0E90D55F292DF7F33A50293B4B2C4932D74D"
+OWNER = Path("bridge-variant/player-1182-02")
+FLAGS = dict(STOP=True, inputSent=False, executionEligible=False, navigationQualified=False,
+             currentFrameContactQualified=False, physicalBlockingQualified=False,
+             manifoldFreshnessVerified=False, storedScalarMeaningVerified=False,
+             rootCandidatesTypeOrWorldQualified=False, specificNativeBodyQualified=False,
+             passiveFreshnessQualified=False, sourceFrameQualified=False,
+             sourceObjectJoined=False, worldCollisionVerified=False, sampledSimultaneously=False)
+
+
+def _require(ok, reason):
+    if not ok:
+        raise ValueError("player-support-" + reason)
+
+
+def _sha(raw):
+    return hashlib.sha256(raw).hexdigest().upper()
+
+
+def _capture(directory, report):
+    """Only called after hashing the entire owner report against the fixed pin."""
+    files, hashes = {}, {}
+    for row in report["retainedAcquisitionFiles"]:
+        name = row["path"]
+        _require(Path(name).name == name and name not in files, "file-name")
+        files[name], hashes[name] = load(directory/name, row["sha256"])
+    _require(len(files) == 76, "incomplete")
+    identity = dict(report["identity"])
+    _require(identity.pop("processStartUtcTicksDecimal") == str(identity["processStartUtcTicks"])
+             and identity["executableSha256"] == BUILD_1182, "epoch")
+    stamps = []
+
+    def snapshot(name):
+        doc = files[name+".snapshot.json"]
+        request = files[name+".request.json"]
+        _require(doc["identity"] == identity and doc["status"] == "complete"
+                 and doc["source"]["requestSha256"] == hashes[name+".request.json"]
+                 and all(identity[k] == request["target"][k] for k in
+                         ("processId", "processStartUtcTicks", "executableSha256"))
+                 and files[name+".invocation.json"]["exitCode"] == 0, "snapshot")
+        stamps.extend([doc["startedAtUtc"], doc["completedAtUtc"]])
+        chunks = {}
+        for row in doc["chunks"]:
+            raw = base64.b64decode(row["bytesBase64"], validate=True)
+            address = int(row["address"], 16)
+            _require(row["status"] == "success" and row["bytesRead"] == len(raw)
+                     == row["requestedByteLength"] and row["bytesSha256"] == _sha(raw)
+                     and address not in chunks, "chunk")
+            chunks[address] = raw
+        _require(all(row["addressKind"] == "absolute-session-address" for row in request["ranges"])
+                 and len(chunks) == len(request["ranges"])
+                 and {int(row["address"], 16): row["byteLength"] for row in request["ranges"]}
+                 == {address: len(raw) for address, raw in chunks.items()}, "request")
+        return chunks
+
+    pose = report["nativePhantomPoseCandidate"]
+    position = report["positionCandidate"]
+    capsule = report["playerCapsuleCandidate"]
+    manifold = report["storedManifoldRootCandidates"]
+    point, = manifold["storedRootPoints"]
+    phantom, proxy, component = (int(report[k], 16) for k in ("phantom", "proxy", "component"))
+    shape_link = snapshot("phantom-headers")[phantom][0x20:0x28]
+    shape, = struct.unpack("<Q", shape_link)
+    center = capsule["lowerCenterWorldXYZ"]
+    root = pose["first"]["xyz"]
+    _require(report["computerName"] == "LEGION" and report["status"] == "complete"
+             and report["STOP"] is capsule["STOP"] is manifold["STOP"] is True
+             and report["ownershipFieldsRecheckedUnchanged"] is True
+             and report["worldPhantomMembershipRecheck"]["selectedPhantomAddress"] == report["phantom"]
+             and capsule["positionAndTransformStableAcrossReads"] is True
+             and all(doc[key] is False for doc in (report, capsule, manifold)
+                     for key in FLAGS.keys() & doc.keys() if key != "STOP")
+             and manifold["phantomAddress"] == pose["phantom"] == report["phantom"]
+             and point["rootCollidableA"] == phantom + 0x20
+             and point["rootCollidableB"] != point["rootCollidableA"]
+             and pose["first"] == pose["last"]
+             and position["first"]["xyz"] == position["last"]["xyz"] == root, "owner")
+
+    stages = ("player-phantom-transform", "position-component",
+              "stored-manifold-header", "stored-manifold-points")
+    initial = {stage: snapshot(stage+"-before") for stage in stages}
+    final = {stage: snapshot(stage+"-after") for stage in (stages[3], stages[2], stages[0], stages[1])}
+    _require(snapshot("ownership-recheck")[phantom+0x20] == shape_link
+             and all(tick(i) <= tick(j) for i, j in zip(stamps, stamps[1:])), "bracket")
+    for group in (initial, final):
+        transform = group[stages[0]][phantom+0xF0]
+        body = group[stages[0]][shape]
+        cached = group[stages[1]][int(position["positionComponent"], 16)]
+        header = group[stages[2]][proxy]
+        points = group[stages[3]][int(manifold["storedManifoldPointer"], 16)]
+        _require(group[stages[2]][component+0xE0] == struct.pack("<Q", proxy)
+                 and struct.unpack_from("<Q", header, 0x40)[0] == phantom
+                 and struct.unpack_from("<QI", header, 0x88)
+                 == (int(manifold["storedManifoldPointer"], 16), 1)
+                 and _sha(points) == manifold["pointsSha256"]
+                 and list(struct.unpack_from("<3f", points)) == point["pointXYZ"]
+                 and list(struct.unpack_from("<4f", points, 16)) ==
+                 point["normalXYZ"]+[point["storedDistanceOrCastFraction"]]
+                 and struct.unpack_from("<QI4xQI", points, 32) == (
+                     point["rootCollidableA"], point["shapeKeyA"], point["rootCollidableB"],
+                     point["shapeKeyB"]), "stored-point")
+        radius = struct.unpack_from("<f", body, 32)[0]
+        lower, upper = sorted((list(struct.unpack_from("<3f", body, i)) for i in (48, 64)),
+                              key=lambda xyz: xyz[1])
+        _require(_sha(body) == capsule["shapeSha256"]
+                 and struct.unpack_from("<Q", body)[0] == identity["moduleBaseAddress"] + 0x2792828
+                 and radius == capsule["radius"] and lower == capsule["lowerCenterLocalXYZ"]
+                 == [0, radius, 0] and upper == capsule["upperCenterLocalXYZ"]
+                 and upper[1]+radius == capsule["height"]
+                 and list(struct.unpack_from("<3f", cached, 72)) == root
+                 == list(struct.unpack_from("<3f", transform, 48))
+                 and struct.unpack_from("<3f", transform, 16) == (0, 1, 0)
+                 and center == [x+y for x, y in zip(root, lower)], "shape-or-pose")
+    _require(initial[stages[0]] == final[stages[0]], "changed-pose")
+    # Drop the initial phantom list and closing ownership check from the pose window.
+    return root, point, capsule, [stamps[2], stamps[-3]]
+
+
+def _support(mesh, point):
+    xyz = _point(point)
+    hits = []
+    for i, face in enumerate(mesh):
+        if not all(min(p[k] for p in face) <= point[k] <= max(p[k] for p in face) for k in (0, 2)):
+            continue
+        row = _span(xyz, xyz, list(map(_point, face)), i)
+        if row:
+            hits.append((i, face, row[2], row[-1]))
+    _require(len(hits) == 1, "unsupported-or-ambiguous-face")
+    return hits[0]
+
+
+def _measure(root, point, radius, west_mesh, seam_mesh):
+    """Compare one upright foot and one stored point. Round only the final XYZ."""
+    p, n = point["pointXYZ"], point["normalXYZ"]
+    distance = point["storedDistanceOrCastFraction"]
+    _require(all(type(x) in (int, float) and math.isfinite(x)
+                 for x in (*root, *p, *n, radius, distance))
+             and 0 < radius < 10 and len(p) == len(n) == len(root) == 3
+             and abs(math.hypot(*n)-1) <= .001 and n[1] > 0, "invalid-support")
+    west_id, face, floor, gradient2 = _support(west_mesh, root)
+    seam_id, other, _, _ = _support(seam_mesh, root)
+    _require(other == face == _support(west_mesh, p)[1] == _support(seam_mesh, p)[1], "different-faces")
+    a, b, c = face
+    axis = _cross(_sub(b, a), _sub(c, a))
+    unit = [v/math.copysign(math.hypot(*axis), axis[1]) for v in axis]
+    offset = _dot(unit, _sub(p, a))
+    angle = math.degrees(math.atan2(math.hypot(*_cross(unit, n)), _dot(unit, n)))
+    center = [root[0], root[1]+radius, root[2]]
+    predicted = [x-(radius+distance)*v for x, v in zip(center, n)]
+    rounded = list(struct.unpack("<3f", struct.pack("<3f", *predicted)))
+    tangent, active, feature = FloorContact(seam_mesh)(root[0], root[2], radius=radius, margin=.05)
+    return dict(rootXYZ=root, westFaceIndex=west_id, seamFaceIndex=seam_id, triangleXYZ=face,
+                rootFloorY=float(floor), rootAboveFloorY=root[1]-float(floor),
+                rootMinusPlannerY=root[1]-_foot_height(floor, .06, gradient2, True),
+                trialShell=.05, tangentSeamFaceIndex=active, tangentFeature=feature,
+                rootAboveTrialTangentY=root[1]-tangent,
+                terrainNormalXYZ=unit, storedNormalXYZ=n, normalErrorDegrees=angle,
+                storedPointSignedPlaneOffset=offset, offsetMinusTrialShell=offset-.05,
+                storedDistanceOrCastFraction=distance, storedShapeKeyB=point["shapeKeyB"],
+                storedPointXYZ=p, predictedPointXYZ=predicted, residual=math.dist(predicted, p),
+                predictedPointFloat32XYZ=rounded, float32MinusStoredXYZ=_sub(rounded, p),
+                float32MatchesStoredPoint=rounded == p)
+
+
+def review(patch):
+    patch = Path(patch)
+    report, digest = load(patch/OWNER/"report.json", REPORT)
+    root, point, capsule, times = _capture(patch/OWNER, report)
+    west_mesh, _ = read_mesh(patch/"livecheck-position-01/terrain-6912-3072.obj", west.FLOOR)
+    seam_mesh, _ = read_mesh(patch/"seam-01/terrain.obj", seam.FLOOR)
+    return dict(schema="rr2.player-support-1182/1", reportSha256=digest,
+                executableSha256=BUILD_1182, readerSha256=report["reader"]["sha256"],
+                retainedFileCount=len(report["retainedAcquisitionFiles"]), sampleWindowUtc=times,
+                pointsSha256=report["storedManifoldRootCandidates"]["pointsSha256"],
+                westSha256=west.FLOOR, seamSha256=seam.FLOOR,
+                capsule={k: capsule[k] for k in ("shapeSha256", "radius", "height",
+                         "lowerCenterLocalXYZ", "upperCenterLocalXYZ", "lowerCenterWorldXYZ")},
+                comparison=_measure(root, point, capsule["radius"], west_mesh, seam_mesh),
+                scope="One stationary stored point. The scalar is tested as distance. "
+                      "West and Seam share terrain data. No freshness, bridge or travel inference.",
+                **FLAGS)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("patch", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        print(json.dumps(review(args.patch), allow_nan=False))
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, struct.error):
+        print(json.dumps(dict(status="unqualified", **FLAGS)))
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
