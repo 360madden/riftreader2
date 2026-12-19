@@ -19,6 +19,9 @@ INDEX = "AFB3D20CD1C0F385E1117D317674059388A7310E5A70CB06E3843BA602D8FF29"
 FLOOR = "26FCE232DFEEAE9AB9CD007E0355D0C84B5E79033B13346E74D6CABB4C08E351"
 ARCHIVE = Path("C:/work/RiftWorld/artifacts")
 LIMITS = (7160, 3046, 7176, 3082)
+# Only the independently reconstructed western extension uses these bounds.
+WIDE_LIMITS = (7152, 3046, 7176, 3082)
+WIDE_FLOOR = "F30DAB34B1D7B4F80873E629DD10D2B1CA695FB0686C00AA6DD3D883380F1DD3"
 DIRECT = {**west.DIRECT, "watch-mesh": 498, "east-mesh": 126, "east-cylinder": 24,
           "east-no-7318": 8, "east-empty-7318": 38}
 
@@ -56,12 +59,13 @@ def _rows(root):
     return rows
 
 
-def _envelope(corners):
+def _envelope(corners, *, wide_seam=False):
+    _require(type(wide_seam) is bool, "invalid-wide-option")
     _require(len(corners) == 4 and all(len(p) == 2 and all(type(t) in (int, float)
              and math.isfinite(t) for t in p) for p in corners), "invalid-corners")
     x, z = zip(*corners)
     pad = .56 + corridor.GUARD
-    left, near, right, far = LIMITS
+    left, near, right, far = WIDE_LIMITS if wide_seam else LIMITS
     _require(left+pad < min(x) < max(x) < right-pad
              and near+pad < min(z) < max(z) < far-pad, "outside-padded-interval")
     return min(x), min(z), max(x), max(z)
@@ -100,11 +104,15 @@ def _direct(rows, corners, envelope):
 class SeamReference:
     """Use only the exact pinned LEGION sources and existing reference pair."""
 
-    def __init__(self, root):
+    def __init__(self, root, *, wide_seam=False):
+        _require(type(wide_seam) is bool, "invalid-wide-option")
         self.root = Path(root)
+        self.wide_seam = wide_seam
 
     def obstacles(self, references, corners):
-        envelope = _envelope(corners)
+        envelope = _envelope(corners, wide_seam=self.wide_seam)
+        if self.wide_seam:
+            _verify(self.root/"seam-wide-01/terrain.obj", WIDE_FLOOR)
         host, floor, evidence, bounds = corridor._obstacles(references, corners)
         _require(host == "LEGION" and floor == west.FLOOR and set(bounds) == corridor.CATEGORIES
                  and [e["sha256"] for e in evidence] == [pin for _, pin in west.REFS], "reference-set")
@@ -112,7 +120,7 @@ class SeamReference:
         for name in set(direct) & set(bounds):
             direct[name]["transferredGap"] = bounds[name]["gap"]
         bounds.update(direct)
-        return host, FLOOR, evidence, bounds
+        return host, WIDE_FLOOR if self.wide_seam else FLOOR, evidence, bounds
 
 
 def review(root, origin, bearing, distance):

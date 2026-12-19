@@ -124,12 +124,14 @@ def _grid(faces, low, high):
 
 def review(floor, references, origin, bearing, distance, *, lateral=.60, padding=1.10,
            west_root: Path | None = None, seam_root: Path | None = None, watch_root: Path | None = None,
-           watch_facets=False):
+           watch_facets=False, wide_seam=False):
     """Return a stopped model for a rectangular envelope around one straight leg."""
     _number(distance, .05, 30)
     _number(padding, 0, 10)
     along = [-padding, distance+padding]
     corners = _corners(origin, bearing, along, lateral)
+    if type(wide_seam) is not bool or (wide_seam and seam_root is None):
+        raise ValueError("expected seam archive for wide seam")
     if type(watch_facets) is not bool or (watch_facets and watch_root is None):
         raise ValueError("expected Watch archive for facet check")
     if seam_root is not None or watch_root is not None:
@@ -139,13 +141,16 @@ def review(floor, references, origin, bearing, distance, *, lateral=.60, padding
             raise ValueError("invalid guide or mixed archive modes")
         if seam_root is not None:
             from scripts import waypoint_seam_reference as seam
-            root, package, reader = seam_root, "seam-01", seam.SeamReference
+            root, package, reader = seam_root, "seam-wide-01" if wide_seam else "seam-01", seam.SeamReference
         else:
             from scripts import waypoint_watch_reference as watch
             root, package, reader = watch_root, "watch-01", watch.WatchReference
         if not isinstance(root, Path) or Path(floor).absolute() != (root/package/"terrain.obj").absolute():
             raise ValueError("expected pinned terrain path")
-        source = reader(root, facets=True) if watch_facets else reader(root)
+        if wide_seam:
+            source = reader(root, wide_seam=True)
+        else:
+            source = reader(root, facets=True) if watch_facets else reader(root)
         host, mesh_pin, evidence, obstacles = source.obstacles(references, corners)
     elif west_root is None:
         host, mesh_pin, evidence, obstacles = _obstacles(references, corners)
@@ -207,6 +212,8 @@ def review(floor, references, origin, bearing, distance, *, lateral=.60, padding
                             " No adjacent tile completeness or live clearance.")
     if seam_root is not None:
         result["directSeamSha256"] = seam.INDEX
+        if wide_seam:
+            result["wideSeamSha256"] = seam.WIDE_FLOOR
         result["scope"] += (" Four-tile seam uses direct West mesh and anchors, Watch mesh and East"
                             " bodies and anchors. Other classes retain transferred bounds.")
     if watch_root is not None:
