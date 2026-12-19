@@ -1,0 +1,97 @@
+"""Exercise one positional approach with a synthetic foreground owner."""
+from contextlib import redirect_stderr
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from scripts import guarded_terrain_waypoint as stage, replay_guarded_terrain_course as replay
+from scripts import waypoint_watch_checkpoint as cp
+from tests.test_waypoint_watch_checkpoint import guard, ROW
+
+
+class CheckpointStageTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.window = SimpleNamespace(root=self.root, key=10, review={"imageSha256":"test"}, defend=False,
+                                      stream=Mock(), last=SimpleNamespace(frame={"player": dict(
+                                          id="u000000000000000A", player=True, coordX=0, coordY=10, coordZ=0)}))
+        self.adapter = Mock(host="LEGION", selection={}, binding={})
+        self.adapter.turn_rates.return_value = dict(a=.17, d=-.18)
+        self.pose = stage.wp.Snapshot(stage.wp.Position(0., 10., 0.), 90., 1., "mock")
+        self.lane = guard()
+        self.lane.origin = self.pose.position
+        self.enterContext(patch.object(cp, "checkpoints", return_value=[ROW]))
+        self.build = self.enterContext(patch.object(cp, "TerrainFeedback", return_value=self.lane))
+        self.zone = self.enterContext(patch.object(stage, "native_zone", return_value=dict(zoneIdCandidate=cp.ZONE)))
+        self.gate = self.enterContext(patch.object(stage, "MotionGate")).return_value
+        self.gate.observe_during.side_effect = lambda f, *a, **kw: f(*a, **kw)
+        self.read = self.enterContext(patch.object(stage.wp, "read_stationary", return_value=self.pose))
+        for op in ("align_heading", "run_leg"):
+            self.enterContext(patch.object(stage.wp, op, side_effect=AssertionError))
+
+    def run_one(self):
+        return stage.run_stage(self.adapter, self.window, None, cp.ZONE,
+                               approach=True, damp_lane=True, next_watch_root=self.root)
+
+    def test_one_dry_turn_replays_against_stationary_pose(self):
+        result = self.run_one()
+        self.assertFalse(result["inputSent"])
+        self.assertEqual(result["approach"]["action"], "face")
+        self.window.stream.require_current.assert_called_once_with(self.window.last)
+        self.adapter.pulse.assert_not_called()
+        self.build.assert_called_once()
+        self.gate.idle.assert_called_once()
+        data = json.loads((self.root/"start.json").read_bytes())
+        self.assertEqual(data["watchCheckpoint"], result["watchCheckpoint"])
+        replay._checkpoint(self.root, data, self.pose.position, self.lane)
+        data["watchCheckpoint"]["index"] = 2
+        with self.assertRaisesRegex(ValueError, "changed Watch checkpoint"):
+            replay._checkpoint(self.root, data, self.pose.position, self.lane)
+
+    def test_wrong_zone_or_player_or_missing_telemetry_never_select(self):
+        self.zone.return_value = dict(zoneIdCandidate="changed")
+        with self.assertRaisesRegex(stage.DefenseError, "zone-changed"):
+            self.run_one()
+        self.zone.return_value = dict(zoneIdCandidate=cp.ZONE)
+        self.window.key = 11
+        with self.assertRaisesRegex(stage.DefenseError, "lua-pose"):
+            self.run_one()
+        self.window.stream.require_current.side_effect = ValueError("expired")
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.run_one()
+        self.build.assert_not_called()
+        self.read.assert_not_called()
+        self.adapter.pulse.assert_not_called()
+
+    def test_native_disagreement_or_displaced_start_blocks_input(self):
+        self.window.defend = True
+        self.window.last.frame["player"]["coordZ"] = .10
+        with self.assertRaisesRegex(stage.DefenseError, "lua-pose"):
+            self.run_one()
+        self.window.last.frame["player"]["coordZ"] = .29
+        self.read.return_value = stage.wp.Snapshot(stage.wp.Position(0., 10., .305), 0., 2., "mock")
+        with self.assertRaisesRegex(stage.DefenseError, "unexpected-start"):
+            self.run_one()
+        self.adapter.pulse.assert_not_called()
+        self.gate.idle.assert_not_called()
+
+    def test_veto_on_changed_image_or_visible_interruption(self):
+        for signals, sha in ((["loot-panel"], "test"), (["red-nameplate-cluster"], "test"), ([], "other")):
+            with patch("scripts.waypoint_visual_risk.analyze", return_value=dict(
+                    signals=signals, imageSha256=sha)), self.assertRaises(stage.DefenseError):
+                stage._watch_veto(self.root, self.window.review)
+
+    def test_manual_geometry_mixed_or_missing_refused_before_access(self):
+        args = ("--target t --session-file s --unit-key 10 --max-health 5 --zone-id "+cp.ZONE+
+                " --basis-sha256 b --review-dir r --reviewed-image-sha256 i --output-dir o").split()
+        with patch.object(stage, "_load", side_effect=AssertionError), redirect_stderr(StringIO()):
+            for extra in ("--approach", "--next-watch-root r --turn-to 0",
+                          "--next-watch-root r --approach --origin 0 1 2",
+                          "--next-watch-root r --approach --lane-bearing 0",
+                          "--next-watch-root r --approach --watch-root s"):
+                with self.assertRaises(SystemExit):
+                    stage.main(args+extra.split())

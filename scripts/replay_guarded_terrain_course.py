@@ -18,6 +18,7 @@ from scripts.replay_physical_defense import check, ticks
 from scripts.waypoint_grade_pulse import grade_pulse_limit
 from scripts.waypoint_heading import approach_plan, choose_turn, damp_lane_turn
 from scripts import waypoint_seam_reference as seam, waypoint_watch_reference as watch
+from scripts import waypoint_watch_checkpoint as checkpoint
 from scripts.waypoint_terrain_feedback import TerrainFeedback
 from scripts.waypoint_west_reference import DIRECT, PROJECTION
 
@@ -165,6 +166,13 @@ def _approach(start, pose, guard, rates):
           or start["laneTurnDamping"] is False), "approach heading")
 
 
+def _checkpoint(root, start, position, guard):
+    """Independently match the stationary native pose to the selected guide."""
+    check("approach" in start, "checkpoint requires approach")
+    row = checkpoint.locate(checkpoint.checkpoints(root), position)
+    _same(start["watchCheckpoint"], checkpoint.confirm(row, guard), "changed Watch checkpoint")
+
+
 def _steering(start, poses, actions, rates):
     """Replay a fresh stage's untrimmed alignment and its first-turn option."""
     enabled = start.get("laneTurnDamping", False)
@@ -262,6 +270,8 @@ def _stage(folder, basis, lane):
     if approach:
         check("laneTurnDamping" in start and movement["handoffsRecorded"], "incomplete approach")
         _approach(start, poses[1], guard, rates)
+    if "watchCheckpoint" in start:
+        _checkpoint(folder.parent.parent, start, anchor, guard)
     requests = _steering(start, poses, actions, rates)
     traces, yaw, files = [], [], set()
     for i, entry in enumerate(actions, 1):
@@ -330,6 +340,8 @@ def _stage(folder, basis, lane):
                    posesSha256=poses_sha, startSha256=start_sha, resultSha256=result_sha, settledSha256=settle_sha)
     if approach:
         metrics["approach"] = start["approach"]
+    if "watchCheckpoint" in start:
+        metrics["watchCheckpoint"] = start["watchCheckpoint"]
     if "directWestSha256" in model:
         metrics["directWestSha256"] = PROJECTION
     if "directSeamSha256" in model:

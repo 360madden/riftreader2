@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import physical_rift, physical_waypoints as wp
+from scripts import physical_rift, physical_waypoints as wp, waypoint_watch_checkpoint as checkpoint
 from scripts.capture_physical_telemetry_zone import native_zone
 from scripts.physical_defense_window import DefenseWindow, DefenseError, _check, _load, last_input, verified_review
 from scripts.survival_live import _strict_object
@@ -45,6 +45,14 @@ def _new_pose(previous, current):
     if previous is not None:
         _check(previous.source != current.source and current.acquired > previous.acquired,
                "repeated-pose")
+
+
+def _watch_veto(directory, review):
+    """An additional veto on the same reviewed pixels. No signal grants clearance."""
+    from scripts.waypoint_visual_risk import analyze
+    cues = analyze(directory)
+    _check(cues["imageSha256"].upper() == review["imageSha256"].upper(), "watch-image-changed")
+    _check(not cues["signals"], "watch-review-blocked " + ", ".join(cues["signals"]))
 
 
 class MotionGate:
@@ -242,11 +250,14 @@ class GuardedAdapter(wp.PhysicalAdapter):
         return receipt
 
 
-def _verify_player(pose, frame, key):
+def _lua_position(frame, key):
     p = frame["player"]
-    coords = tuple(float(p["coord"+a]) for a in "XYZ")
-    _check(p["id"].lower() == f"u{key:016x}" and p["player"] is True
-           and math.dist(coords, (pose.position.x, pose.position.y, pose.position.z)) <= .02,
+    _check(p["id"].lower() == f"u{key:016x}" and p["player"] is True, "lua-pose-disagreement")
+    return wp.Position(*(float(p["coord"+a]) for a in "XYZ"))
+
+
+def _verify_player(pose, frame, key):
+    _check(wp.spatial_distance(_lua_position(frame, key), pose.position) <= .02,
            "lua-pose-disagreement")
 
 
@@ -262,13 +273,15 @@ def _goal(adapter, start, goal, angle):
     adapter.desired = angle
 
 
-def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lane=False, approach=False):
+def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lane=False, approach=False,
+              next_watch_root=None):
     """Run one stage under a current authorization. Arrival never starts another."""
     _check(type(approach) is bool and (not approach or (goal is None and angle is None)), "mixed-approach")
     _check(type(damp_lane) is bool and (not damp_lane or goal is not None or approach), "lane-requires-station")
+    _check(next_watch_root is None or (approach and terrain is None and zone == checkpoint.ZONE
+           and adapter.host == "LEGION"), "invalid-watch-checkpoint")
     with ThreadPoolExecutor(max_workers=1) as pool:
         gate = MotionGate(window, pool)
-        adapter.attach(gate, terrain)
 
         def log(event):
             with (window.root / "events.jsonl").open("a", encoding="utf-8") as out:
@@ -277,10 +290,17 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         zone_read = gate.observe_during(native_zone, adapter.selection, window.root, "zone",
                                         read=physical_rift.read_native)
         _check(zone_read["zoneIdCandidate"] == zone, "zone-changed")
+        details = {}
+        if next_watch_root is not None:
+            # Select once from this window's own addon observation. Recheck
+            # both native poses on the reconstructed terrain before any pulse.
+            window.stream.require_current(window.last)
+            point = _lua_position(window.last.frame, window.key)
+            terrain, details["watchCheckpoint"] = gate.observe_during(checkpoint.select, next_watch_root, point)
+        adapter.attach(gate, terrain)
         start = wp.read_stationary(adapter, gate)
         _verify_player(start, window.last.frame, window.key)
         _check(wp.planar_distance(start.position, terrain.origin) <= .30, "unexpected-start")
-        details = {}
         adapter.forward_limit = grade_pulse_limit(terrain.model) if approach else 150
         if approach:
             station = terrain.goal(terrain.length)
@@ -341,7 +361,7 @@ def main(argv=None):
     parser.add_argument("--review-dir", type=Path, required=True)
     parser.add_argument("--reviewed-image-sha256", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--floor", type=Path, required=True)
+    parser.add_argument("--floor", type=Path)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--west-root", type=Path,
                         help="Recompute the pinned West mesh and anchor distances from this archive")
@@ -349,10 +369,13 @@ def main(argv=None):
                         help="Check the pinned four-tile seam using this archive and its seam-01/terrain.obj")
     source.add_argument("--watch-root", type=Path,
                         help="Check the pinned Watch approach using this archive and watch-01/terrain.obj")
-    parser.add_argument("--reference", nargs=2, action="append", required=True, metavar=("FILE", "SHA256"))
-    parser.add_argument("--origin", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"))
-    parser.add_argument("--lane-bearing", type=float, required=True)
-    parser.add_argument("--lane-length", type=float, required=True)
+    source.add_argument("--next-watch-root", type=Path,
+                        help="With --approach, match one fresh LEGION position to the two West connectors "
+                             "or 29 Watch approach lanes. Omit all manual lane arguments. Stops before bridge.")
+    parser.add_argument("--reference", nargs=2, action="append", metavar=("FILE", "SHA256"))
+    parser.add_argument("--origin", nargs=3, type=float, metavar=("X", "Y", "Z"))
+    parser.add_argument("--lane-bearing", type=float)
+    parser.add_argument("--lane-length", type=float)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--turn-to", type=float)
     action.add_argument("--station", type=float)
@@ -367,17 +390,27 @@ def main(argv=None):
         parser.error("Supply both --execute and --defend or neither for a read-only preflight")
     if args.damp_lane_turn and args.station is None and not args.approach:
         parser.error("--damp-lane-turn requires --station or --approach")
+    lane = (args.floor, args.reference, args.origin, args.lane_bearing, args.lane_length)
+    if args.next_watch_root is None:
+        if any(v is None for v in lane):
+            parser.error("Provide --floor, --reference, --origin, --lane-bearing and --lane-length")
+    elif not args.approach or args.zone_id != checkpoint.ZONE or any(v is not None for v in lane):
+        parser.error("--next-watch-root requires --approach in Sanctum Watch without manual lane arguments")
     try:
-        _check(0 < args.lane_length <= 4 and math.isfinite(args.lane_bearing), "invalid-lane")
-        refs = [(Path(path), pin) for path, pin in args.reference]
-        terrain = TerrainFeedback(args.floor, refs, wp.Position(*args.origin), args.lane_bearing,
-                                  args.lane_length, lateral=1., padding=1.75,
-                                  west_root=args.west_root, seam_root=args.seam_root, watch_root=args.watch_root)
+        terrain = None
+        if args.next_watch_root is None:
+            _check(0 < args.lane_length <= 4 and math.isfinite(args.lane_bearing), "invalid-lane")
+            refs = [(Path(path), pin) for path, pin in args.reference]
+            terrain = TerrainFeedback(args.floor, refs, wp.Position(*args.origin), args.lane_bearing,
+                                      args.lane_length, lateral=1., padding=1.75,
+                                      west_root=args.west_root, seam_root=args.seam_root, watch_root=args.watch_root)
         goal = None if args.station is None else terrain.goal(args.station)
         data = _load(args.target.absolute())
         target = data.get("target", data)
         session = args.session_file.read_text(encoding="ascii").strip()
         review = verified_review(args.review_dir.absolute(), target, args.reviewed_image_sha256)
+        if args.next_watch_root is not None:
+            _watch_veto(args.review_dir.absolute(), review)
         adapter = GuardedAdapter(target["hostName"], target["processId"], local_1182=args.local_identity_1182)
         _check(adapter.target == target and adapter.basis_sha == args.basis_sha256.upper()
                and adapter.unit_key == str(args.unit_key), "changed-calibration-or-target")
@@ -386,7 +419,8 @@ def main(argv=None):
                            coverage_sha256=args.coverage_sha256, local_1182=args.local_identity_1182,
                            compact=args.compact_coverage) as window:
             result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to,
-                               damp_lane=args.damp_lane_turn, approach=args.approach)
+                               damp_lane=args.damp_lane_turn, approach=args.approach,
+                               next_watch_root=args.next_watch_root)
         _check(not window.stream.hazardous, "post-action-hazard")
         print(json.dumps(dict(result, STOP=True, automaticResume=False, navigationQualified=False)))
         return 0

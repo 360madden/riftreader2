@@ -20,6 +20,7 @@ from scripts.waypoint_surface_profile import floor_sampler
 from scripts.waypoint_terrain_feedback import TerrainFeedback
 
 
+ZONE = "z0000000CB7B53FD7"
 WEST = ((7164.19189453125, 871.7759542061906, 3076.02041015625),
         (7164.19189453125, 871.7919442825569, 3074.45), route.START)
 WEST_MODELS = ("2497D3A603E11B93239F1D80695AB2678557CFF9A45488E780000D922CF05B7C",
