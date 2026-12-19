@@ -81,13 +81,45 @@ class CheckpointStageTests(unittest.TestCase):
         self.midlane()
         with patch.object(cp, "DETOUR_MODELS", (cp.route.model_digest(self.lane.model),)):
             result = self.run_one(watch_interior=True, seam_detour=True)
-        cp.checkpoints.assert_called_with(self.root, seam_detour=True)
+        cp.checkpoints.assert_called_with(self.root, seam_detour=True, west_bypass=False)
         self.assertEqual(cp.checkpoints.call_count, 2)
         record = json.loads((self.root/"start.json").read_bytes())
         self.assertIs(record["watchCheckpoint"]["seamDetour"], True)
         self.assertEqual(record["approach"]["separateTurnMs"], 100)
         self.assertEqual(result["watchCheckpoint"], record["watchCheckpoint"])
         self.assertFalse(result["inputSent"])
+        self.adapter.pulse.assert_not_called()
+
+    def test_bypass_builds_the_exact_wide_guide_and_records_the_interrupted_walk(self):
+        from scripts import waypoint_wide_seam as wide
+        self.midlane()
+        self.lane.model.update(meshSha256=cp.route.seam.WIDE_FLOOR, wideSeamSha256=cp.route.seam.WIDE_FLOOR)
+        pins = (cp.route.model_digest(self.lane.model),) + cp.BYPASS_MODELS[1:]
+        with patch.object(cp, "BYPASS_MODELS", pins), patch.object(wide, "MODELS", cp.route._digest(pins)):
+            result = self.run_one(watch_interior=True, west_bypass=True)
+        self.assertEqual(cp.checkpoints.call_count, 2)
+        cp.checkpoints.assert_called_with(self.root, seam_detour=False, west_bypass=True)
+        self.assertEqual(self.build.call_args.args[0], self.root/wide.FLOOR)
+        self.assertIs(self.build.call_args.kwargs["wide_seam"], True)
+        record = json.loads((self.root/"start.json").read_bytes())
+        self.assertIs(record["watchCheckpoint"]["westBypass"], True)
+        self.assertNotIn("seamDetour", record["watchCheckpoint"])
+        self.assertEqual(record["approach"]["separateTurnMs"], 100)
+        self.assertEqual(result["watchCheckpoint"], record["watchCheckpoint"])
+        self.assertFalse(result["inputSent"])
+        self.adapter.pulse.assert_not_called()
+
+    def test_bypass_never_accepts_mixed_or_missing_evidence(self):
+        for root, choice, detour in ((None, True, False), (self.root, 1, False), (self.root, True, True)):
+            with self.subTest(option=choice), self.assertRaisesRegex(stage.DefenseError, "invalid-west-bypass"):
+                stage.run_stage(self.adapter, self.window, None, cp.ZONE, approach=True,
+                                next_watch_root=root, west_bypass=choice, seam_detour=detour)
+        for enabled, markers in ((True, {}), (True, dict(westBypass=1)), (False, dict(westBypass=False)),
+                                 (True, dict(westBypass=True, seamDetour=True))):
+            with patch.object(cp, "select", return_value=(self.lane, dict(mode="west", index=1, **markers))), \
+                    self.assertRaisesRegex(stage.DefenseError, "changed-seam-choice"):
+                self.run_one(west_bypass=enabled)
+        self.read.assert_not_called()
         self.adapter.pulse.assert_not_called()
 
     def test_detour_cannot_fall_back_to_a_default_or_unverified_guide(self):
@@ -208,6 +240,9 @@ class CheckpointStageTests(unittest.TestCase):
                 " --basis-sha256 b --review-dir r --reviewed-image-sha256 i --output-dir o").split()
         with patch.object(stage, "_load", side_effect=AssertionError), redirect_stderr(StringIO()):
             for extra in ("--approach", "--next-watch-root r --turn-to 0",
+                          "--next-watch-root r --approach --seam-detour --west-bypass",
+                          "--west-bypass --approach --floor f --origin 0 1 2 --reference p s "
+                          "--lane-bearing 0 --lane-length 2",
                           "--seam-detour --approach --floor f --origin 0 1 2 --reference p s "
                           "--lane-bearing 0 --lane-length 2",
                           "--watch-interior --approach --floor f --origin 0 1 2 --reference p s "
