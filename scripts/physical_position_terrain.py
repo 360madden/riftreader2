@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from fractions import Fraction
+from itertools import combinations
 import json
 import math
 from pathlib import Path
@@ -28,8 +29,54 @@ RADIUS = Fraction("0.010")
 REFERENCE = .020327
 
 
+def _separates(first, second):
+    """Test the three edge normals of one projected triangle, allowing contact."""
+    a, b, c = first
+    for p, q, opposite in ((a, b, c), (b, c, a), (c, a, b)):
+        def side(v):
+            return (q[0]-p[0])*(v[2]-p[2]) - (q[2]-p[2])*(v[0]-p[0])
+
+        direction = side(opposite)
+        if all(side(v)*direction <= 0 for v in second):
+            return True
+    return False
+
+
+def _vertex_support(mesh, candidates, x, z):
+    """Check the local fan without extrapolating support across a boundary."""
+    triangles = [tuple(map(_point, mesh[i])) for i, _ in candidates]
+    common = set.intersection(*(set(face) for face in triangles))
+    if len(common) != 1:
+        return ()
+    vertex, = common
+    # No duplicate wedges, overlaps or stacked faces, even if some edges
+    # of a second sheet also come in matching pairs.
+    for first, second in combinations(triangles, 2):
+        if not (_separates(first, second) or _separates(second, first)):
+            return ()
+    edges = {}
+    for _, contacts in candidates:
+        for p, q, interior in contacts:
+            # The broad phase tests the infinite line. An off-center disk
+            # may miss a radial segment that points away from the sample.
+            dx, dz = q[0]-p[0], q[2]-p[2]
+            t = ((x-p[0])*dx + (z-p[2])*dz)/(dx*dx + dz*dz)
+            t = max(0, min(1, t))
+            if (x-p[0]-t*dx)**2 + (z-p[2]-t*dz)**2 > RADIUS**2:
+                continue
+            if vertex not in (p, q):
+                return ()
+            edges.setdefault((p, q), []).append(interior)
+    # The disk center already lies on selected support. A path to a gap
+    # must cross an exposed edge. Every edge meeting the closed disk
+    # must have exactly one face on each side with identical XYZ endpoints.
+    if not edges or any(sorted(sides) != [False, True] for sides in edges.values()):
+        return ()
+    return tuple(i for i, _ in candidates)
+
+
 def _disk_support(mesh, selected, x, z):
-    """Prove a single face or two complementary disk regions at an exact XYZ edge."""
+    """Prove one face, a shared edge or a conforming terrain vertex neighborhood."""
     x, z = Fraction(x), Fraction(z)
     candidates = []
     for index, triangle in enumerate(mesh):
@@ -55,10 +102,12 @@ def _disk_support(mesh, selected, x, z):
                 contacts.append((min(p, q), max(p, q), (area > 0) == (p < q)))
         else:
             candidates.append((index, contacts))
-            if len(candidates) > 2:
+            if len(candidates) > 8:  # four cells, at most two triangles each
                 return ()
     if candidates == [(selected, [])]:
         return (selected,)
+    if len(candidates) > 2 and any(i == selected for i, _ in candidates):
+        return _vertex_support(mesh, candidates, x, z)
     if len(candidates) != 2 or any(len(edges) != 1 for _, edges in candidates):
         return ()
     # Both non-shared half-planes of each triangle strictly contain the
@@ -128,12 +177,14 @@ def compare_sample(xyz, mesh, *, allow_shared=False):
     variation = float(RADIUS) * math.tan(math.radians(slope)) if single else None
     worst = abs(residual) + variation if single else None
     extra = {}
-    if allow_shared and len(faces) == 2:
+    if allow_shared and len(faces) >= 2:
         # Each plane extension covers more than the portion it supports.
-        # Keep the nominal support from profile() and bound both independently.
+        # Keep the nominal support from profile() and bound each independently.
         bounds = [_plane_disk_bound(point, mesh[index]) for index in faces]
         worst = max(bounds)
         extra.update(sharedEdgeFaces=list(faces), sharedEdgeBoundsY=bounds)
+        if len(faces) > 2:
+            extra["sharedVertex"] = True
     return dict(observedXYZ=xyz, face=face, slopeDegrees=slope, footOffset=OFFSET, **extra,
                 floorY=xyz["y"]-support["minFootDelta"], observedAboveFloor=support["minFootDelta"],
                 predictedY=predicted, residualY=residual, historicalReference=REFERENCE,

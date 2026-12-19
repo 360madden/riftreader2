@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import physical_manual_motion_probe as probe
-from scripts.physical_position_terrain import compare
+from scripts.physical_position_terrain import compare, compare_sample
 from tests.test_physical_route_preview import native
 
 
@@ -86,3 +86,68 @@ class StationaryTerrainTests(unittest.TestCase):
             self.bundle(**change)
             with self.assertRaisesRegex(ValueError, "identical"):
                 compare(self.report, self.floor, self.pin)
+
+
+class VertexDiskTests(unittest.TestCase):
+    @staticmethod
+    def fan(points=8, rise=0.):
+        center = (0., 0., 0.)
+        rim = [(2., rise, 0.), (2., 0., 2.), (0., 0., 2.), (-2., 0., 2.),
+               (-2., 0., 0.), (-2., 0., -2.), (0., 0., -2.), (2., 0., -2.)]
+        if points == 4:
+            rim = rim[::2]
+        return [[center, a, b] for a, b in zip(rim, rim[1:]+rim[:1])]
+
+    @staticmethod
+    def check(mesh, x=0., y=.06, z=0.):
+        return compare_sample(dict(x=x, y=y, z=z), mesh, allow_shared=True)
+
+    def test_regular_vertex_preserves_all_bounds_and_stationary_denial(self):
+        for count in (4, 8):
+            mesh = self.fan(count)
+            for face in mesh[::2]:
+                face.reverse()
+            result = self.check(mesh)
+            self.assertTrue(result["sharedVertex"])
+            self.assertTrue(result["diskWithinReference"])
+            self.assertFalse(result["singleFaceDisk"])
+            self.assertEqual(result["sharedEdgeFaces"], list(range(count)))
+            self.assertEqual(len(result["sharedEdgeBoundsY"]), count)
+            ordinary = compare_sample(dict(x=0., y=.06, z=0.), mesh)
+            self.assertIsNone(ordinary["diskWithinReference"])
+
+    def test_disk_meeting_three_faces_without_containing_the_vertex(self):
+        mesh = self.fan()
+        result = self.check(mesh, x=.009, z=.011)
+        self.assertEqual(len(result["sharedEdgeFaces"]), 3)
+        self.assertTrue(result["diskWithinReference"])
+        for i in result["sharedEdgeFaces"]:
+            partial = mesh[:i]+mesh[i+1:]
+            if i == result["face"]:
+                with self.assertRaisesRegex(ValueError, "unsupported floor"):
+                    self.check(partial, x=.009, z=.011)
+            else:
+                self.assertIsNone(self.check(partial, x=.009, z=.011)["diskWithinReference"])
+
+    def test_shallow_center_cannot_hide_a_steep_adjacent_face(self):
+        result = self.check(self.fan(rise=1.), x=-.003, z=.002)
+        self.assertTrue(result["withinReference"])
+        self.assertGreater(result["worstAbsoluteResidualY"], .05)
+        self.assertFalse(result["diskWithinReference"])
+
+    def test_hole_slit_t_junction_duplicate_wedge_and_stacked_support(self):
+        mesh = self.fan(4)
+        shifted = [face[:] for face in mesh]
+        shifted[0][1] = (2., .000001, 0.)
+        shorter = [face[:] for face in mesh]
+        shorter[0][1] = (1., 0., 0.)
+        stacked = [[(x, y-.2, z) for x, y, z in face] for face in mesh]
+        for invalid in (mesh[:-1], shifted, shorter, mesh+[mesh[0][::-1]], mesh+stacked):
+            self.assertIsNone(self.check(invalid)["diskWithinReference"])
+
+    def test_two_closed_rings_sharing_one_vertex_overlap_in_projection(self):
+        mesh = self.fan(4)
+        # Each ring alone has exactly paired edges. Edge incidence alone
+        # must not admit overlapping sheets sharing their center.
+        scaled = [[(x/2, y, z/2) for x, y, z in face] for face in mesh]
+        self.assertIsNone(self.check(mesh+scaled)["diskWithinReference"])
