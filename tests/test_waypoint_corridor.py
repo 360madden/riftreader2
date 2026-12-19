@@ -1,0 +1,109 @@
+"""Offline spatial joins and full pulse replays. No source geometry or live reader required."""
+import json
+import math
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from scripts import physical_waypoints as app
+from scripts.movement_controller import Position
+from scripts.waypoint_corridor import assemble
+from tests.test_waypoint_long_routes import Clock, SimStop, WestModel
+
+
+FIXTURE = Path(__file__).parent / "fixtures" / "watch_bridge_plaza.json"
+
+
+def route():
+    return json.loads(FIXTURE.read_bytes())
+
+
+def project(path, x, z):
+    # The closest point on the model supplies Y in repository-only tests.
+    # This is not a floor query. Independent mesh checks must use the actual
+    # simulated track because pulse rounding cuts corners.
+    for (ax, ay, az), (bx, by, bz) in zip(path, path[1:]):
+        dx, dz = bx-ax, bz-az
+        if dx or dz:
+            t = min(1, max(0, ((x-ax)*dx+(z-az)*dz)/(dx*dx+dz*dz)))
+            yield math.hypot(x-ax-dx*t, z-az-dz*t), ay+(by-ay)*t
+
+
+def replay(path, bearing, floor_y=None):
+    """Use one controller, one initial pose and one trip budget across every seam."""
+    model = WestModel()
+    model.position = Position(*path[0])
+    model.bearing = bearing
+    clock = Clock()
+    trace = [path[0]]
+    pulse = model.pulse
+
+    def follow(action, *, focus):
+        receipt = pulse(action, focus=focus)
+        if action.key == "w":
+            x, z = model.position.x, model.position.z
+            y = min(project(path, x, z))[1] if floor_y is None else floor_y(x, z)
+            model.position = Position(x, y, z)
+            trace.append([x, y, z])
+        return receipt
+
+    model.pulse = follow
+    with patch.object(app.time, "monotonic", clock.monotonic), patch.object(app.time, "sleep", clock.sleep):
+        legs = app.run_route(model, [(str(i), x, z) for i, (x, _, z) in enumerate(path)],
+                             SimStop(clock), face_waypoints=True, goal_heights=[p[1] for p in path])
+    return legs, model.calls, trace
+
+
+class CorridorTests(unittest.TestCase):
+    def test_three_gaps_filled_with_explicit_sections(self):
+        review = assemble(route())
+        parts = review["sections"]
+        self.assertEqual([s["name"] for s in parts if s["kind"] != "recorded"],
+                         ["watch-bypass", "deck", "plaza-entry"])
+        self.assertEqual(parts[7]["kind"], "halted-prefix")
+        self.assertEqual(review["pointCount"], 217)
+        self.assertAlmostEqual(review["lengthXYZ"], 189.809105875, places=6)
+        self.assertTrue(review["STOP"])
+        for key in ("continuousRecording", "executionEligible", "navigationQualified",
+                    "inputSent", "worldCollisionVerified"):
+            self.assertFalse(review[key])
+        for a, b in zip(parts, parts[1:]):
+            self.assertEqual(a["last"], b["first"])
+
+    def test_missing_connectors_do_not_create_shortcuts(self):
+        for index in (3, 5, 7):
+            doc = route()
+            doc["segments"].pop(index)
+            with self.assertRaisesRegex(ValueError, "unconnected"):
+                assemble(doc)
+        for axis in range(3):
+            doc = route()
+            doc["segments"][5]["pointsXYZ"][0][axis] += .000001
+            with self.assertRaisesRegex(ValueError, "unconnected"):
+                assemble(doc)
+
+    def test_reject_ambiguous_or_executable_input(self):
+        for key, value in (("name", "deck"), ("sourceSha256", "bad"),
+                           ("pointsXYZ", [[1, 2, True], [1, 2, 3]]), ("kind", "verified")):
+            doc = route()
+            doc["segments"][0][key] = value
+            with self.assertRaises(ValueError):
+                assemble(doc)
+        with self.assertRaises(ValueError):
+            assemble(dict(route(), executionEligible=True))
+
+    def test_connected_round_trip_directions_and_entry_headings(self):
+        points = assemble(route())["pointsXYZ"]
+        for reverse in (False, True):
+            path = points[::-1] if reverse else points
+            for offset in (0, 90, 180, -90):
+                with self.subTest(reverse=reverse, offset=offset):
+                    bearing = (55.27219619177515 + offset + 180) % 360 - 180
+                    legs, calls, trace = replay(path, bearing)
+                    self.assertEqual(len(legs), len(path))
+                    self.assertTrue(all(leg["status"] == "arrived" for leg in legs))
+                    self.assertEqual([leg["goal"]["y"] for leg in legs], [p[1] for p in path])
+                    self.assertLess(legs[-1]["distance"], .1)
+                    self.assertTrue(all(not focus for _, focus in calls[1:]))
+                    self.assertTrue(all(a.key in ("a", "d", "w") for a, _ in calls))
+                    self.assertEqual(len(trace), 1 + sum(a.key == "w" for a, _ in calls))

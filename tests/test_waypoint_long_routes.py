@@ -44,6 +44,20 @@ class SimStop(threading.Event):
         return self.is_set()
 
 
+class WestModel(TurningRift):
+    def turn_rates(self):
+        return {"a": .16334675838325802, "d": -.18207883704437264}
+
+    def calibrations(self, _):
+        # Retained 1182 horizontal speeds. The simulated player uses
+        # independent left/right turns and no automatic heading reset.
+        from scripts.physical_move_basis_waypoint import candidate_calibrations
+        speeds = {"w": .00590207347162045, "s": .00304178802559385,
+                  "q": .0060531612250917, "e": .00584642159598892}
+        basis = {"samples": {k: {"vxCandidate": 0., "vzCandidate": v} for k, v in speeds.items()}}
+        return candidate_calibrations(basis, -self.bearing)[0]
+
+
 class LongRouteTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
@@ -120,19 +134,6 @@ class LongRouteTests(unittest.TestCase):
                 (7212.50830078125, 3030.7802734375),
             ),
         )
-
-        class WestModel(TurningRift):
-            def turn_rates(self):
-                return {"a": .16334675838325802, "d": -.18207883704437264}
-
-            def calibrations(self, _):
-                # Retained 1182 horizontal speeds. The simulated player uses
-                # independent left/right turns and no automatic heading reset.
-                from scripts.physical_move_basis_waypoint import candidate_calibrations
-                speeds = {"w": .00590207347162045, "s": .00304178802559385,
-                          "q": .0060531612250917, "e": .00584642159598892}
-                basis = {"samples": {k: {"vxCandidate": 0., "vzCandidate": v} for k, v in speeds.items()}}
-                return candidate_calibrations(basis, -self.bearing)[0]
 
         for index, path in enumerate(paths):
             model = WestModel()
