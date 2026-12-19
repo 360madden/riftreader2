@@ -1,5 +1,22 @@
 # Current status
 
+**2026-12-19 · LEGION · Feedback-driven direction changes at Sanctum Watch**
+
+Build 1182 completed a supervised two-axis trip and return. The existing local Waypoints controller chose a single translation at a time, reread the settled pose, and then chose a different key. There was no turn, camera input or route playback. The character kept a bearing of −38.49884°. The first review stopped before dispatch because the experiment had reversed the Q/E signs in its allowed directions. The measured basis gives Q at +90° and E at −90° relative to forward. After correcting the experiment and reviewing fresh state, the two legs passed.
+
+| Leg | Starting distance | First action | Remaining distance | Second action | Final XZ error |
+|---|---:|---|---:|---|---:|
+| mixed-02 | 0.59666 | Q 76 ms | 0.38180 | S 125 ms | 0.04237 |
+| mixed-03 | 0.58342 | E 76 ms | 0.38575 | W 64 ms | 0.11985 |
+
+The last observed XYZ was (7126.361, 870.59247, 3088.2207). The character returned within 0.30 of the original XZ. Two settled pose checks found zero drift. The independent window and player inspection at 23:11 PHT found no held inputs and three stationary samples. No input task remains running. Reacquire the current client and publisher before another trial.
+
+**Session totals, including the earlier trials below.** All 13 pulses released. Eleven traced pulses recorded 39 held intermediate positions and 128 settling samples. All 211 native observations including endpoints met the terrain comparison. The worst modeled disk bound was 0.011702 against the historical 0.020327 comparison. Three pulses also had separate Lua brackets with 76 checked observations. Only twin-01 includes both intermediate native and Lua measurements. The five completed Waypoints legs replayed against their saved facing sources and numerical calibration. The earlier single-step return and seam stop are separate experiments. Focused validation passed 189 .NET tests and 190 Python tests with one historical skip. RiftWorld passed 345 tests.
+
+The reviewed area extended 1.10 units in each direction along and across the original heading. The nearest represented obstacle bound exceeded 10.42 units and modeled floor separation exceeded 0.02394. This only covers the local area. Local sources under `artifacts/patch-recovery/patch-20261219-01` include `livecheck-archive-02/local-square.json` (SHA-256 D4A6BB1F04B22ED54202C1501C03DDC736B297F4D90348F0CA9C2B84FC26F54F) and `feedback-live-01/all-translations.json` (464150597E586A670159BE61F6358CF265E90E70946EF9C416232F0D7F22F3D9). The measured helper was selected for these trial processes only. The local review harness, native captures and game assets are untracked.
+
+**Next.** Test bounded heading changes with fresh independent pose evidence before combining them with translation. Keep modeled Watch, bridge and Plaza playback stopped pending actual bridge support and collision validation. No reduction to the 0.30 clearance requirement.
+
 **2026-12-19 · LEGION · Live feedback during movement and three supervised Waypoints arrivals**
 
 At Sanctum Watch on build 1182, the local controller selected every pulse for each of the three goals below. After each release it read a fresh player pose and calculated the remaining distance. Each leg had its own visual review, exclusive reservation, F8 STOP and input budget. The test was confined to a surveyed straight strip at the original bearing of −38.49884°. The controller used a 0.30 arrival radius with a 0.010 horizontal error allowance and a further 0.020 approach reserve.
@@ -34,7 +51,7 @@ $sha = '9A65B39F40C886AF3DEEF73C63AA68504D43F88FC8275777C0D2AE731E6D19DD'
 
 Local evidence under `$d` includes `all-responses.json` (SHA-256 4917405DC020B5A6043D154770AC69A273C65CC8A0F1A5A3FBD30DF3EB12509E) and `twin-01/combined-trace.json` (C92DA77F7ED5B8133529F8494D465FE77E8EC89FD6B56C2A4683138C5CC7A236). Each completed leg has the decision events, facing sources, helper receipts, result and settled poses. The isolated build is under `artifacts/tools/physical/20261219-1182-trace-01/native-reader`. The default installation and calibration remain unchanged. Host-specific experiment runners and local captures stay outside Git.
 
-**Next.** Qualify a short change of direction on reviewed nearby terrain with the same independent feedback and release checks. Keep the modeled route stopped. The straight strip does not validate general obstacle avoidance, bridge contact, combat handling or unattended travel.
+The later direction-change trial above covers local translation along both axes. Keep the modeled route stopped. The straight strip does not validate general obstacle avoidance, bridge contact, combat handling or unattended travel.
 
 **2026-12-19 · LEGION · Supervised Silverwood movement feedback on build 1182**
 
