@@ -1,6 +1,7 @@
 """Offline spatial joins and full pulse replays. No source geometry or live reader required."""
 import json
 import math
+import random
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -8,7 +9,9 @@ from unittest.mock import patch
 from scripts import physical_waypoints as app
 from scripts.verify_navigation_sweep import sweep
 from scripts.movement_controller import Position
-from scripts.waypoint_corridor import assemble, compare_surfaces
+from scripts.waypoint_surface_profile import _point, _span
+from scripts.waypoint_corridor import assemble, compare_surfaces, substitute
+from scripts.waypoint_heading import heading_error
 from tests.test_waypoint_long_routes import Clock, SimStop, WestModel
 
 
@@ -30,7 +33,7 @@ def project(path, x, z):
             yield math.hypot(x-ax-dx*t, z-az-dz*t), ay+(by-ay)*t
 
 
-def replay(path, bearing, floor_y=None):
+def replay(path, bearing, floor_y=None, *, fast=False):
     """Use one controller, one initial pose and one trip budget across every seam."""
     model = WestModel()
     model.position = Position(*path[0])
@@ -39,8 +42,23 @@ def replay(path, bearing, floor_y=None):
     trace = [path[0]]
     pulse = model.pulse
 
+    rng = random.Random(123)
+
     def follow(action, *, focus):
+        before, heading = model.position, model.bearing
         receipt = pulse(action, focus=focus)
+        if fast:
+            # Hold the calibrated controller fixed and perturb only the
+            # simulated response. Use the same jitter sequence on each run.
+            clock.sleep(action.hold_ms / 1000)
+            scale = {"w": 1.12, "a": .96, "d": 1.04}[action.key]
+            elapsed = action.hold_ms * scale + rng.uniform(-5, 5)
+            if action.key == "w":
+                speed = model.calibrations(None)["w"]
+                model.position = Position(before.x + elapsed*speed.dx_per_ms, before.y,
+                                          before.z + elapsed*speed.dz_per_ms)
+            else:
+                model.bearing = heading_error(heading + model.turn_rates()[action.key]*elapsed, 0)
         if action.key == "w":
             x, z = model.position.x, model.position.z
             y = min(project(path, x, z))[1] if floor_y is None else floor_y(x, z)
@@ -129,6 +147,33 @@ class CorridorTests(unittest.TestCase):
             result = sweep(trace, [lip])
             self.assertFalse(result["suppliedSurfaceMarginProved"])
             self.assertGreater(result["approximateLowerBound"], 0)
+        # The eastern detour must clear the same pillar and buried lip,
+        # plus the critical eastern edge (placement 223, body 192, face 183).
+        edge = [(7228.628935718703, 871.5666865259409, 3035.592818632161),
+                (7232.974627987284, 870.4778665304184, 3028.2342707113276),
+                (7233.334167952139, 871.5524045228958, 3028.283821423512)]
+        east = json.loads((FIXTURE.parent / "watch_east_detour.json").read_bytes())
+        longer = assemble(substitute(route(), east))["pointsXYZ"]
+        for reverse in (False, True):
+            path = longer[::-1] if reverse else longer
+            for offset in (0, 90, 180, 270):
+                with self.subTest(reverse=reverse, offset=offset):
+                    bearing = heading_error(55.27219619177515 + offset, 0)
+                    legs, _, trace = replay(path, bearing, fast=True)
+                    self.assertEqual(len(legs), len(path))
+                    self.assertTrue(all(leg["status"] == "arrived" for leg in legs))
+                    margin = sweep(trace, pillar + [lip, edge], tracking_error=.01)
+                    self.assertTrue(margin["suppliedSurfaceMarginProved"], margin)
+                    # Reverse fast runs used to cross a sliver of this
+                    # 51.51-degree face. Check whole XZ segments, including
+                    # those with both endpoints outside the triangle.
+                    steep = [_point(p) for p in ((7234, 871.4957885742188, 3030),
+                                                  (7236, 871.00439453125, 3032),
+                                                  (7236, 869.488525390625, 3030))]
+                    for a, b in zip(trace, trace[1:]):
+                        if min(a[0], b[0]) <= 7236 and max(a[0], b[0]) >= 7234:
+                            self.assertIsNone(_span(_point(a), _point(b), steep, 2130))
+
 
     def test_connected_round_trip_directions_and_entry_headings(self):
         points = assemble(route())["pointsXYZ"]
