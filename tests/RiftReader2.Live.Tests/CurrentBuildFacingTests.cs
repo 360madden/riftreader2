@@ -54,8 +54,11 @@ public sealed class CurrentBuildFacingTests
     {
         var options = new Dictionary<string, string>
         {
-            ["--pid"] = "123", ["--start-ticks"] = "456", ["--output"] = "unused.json",
-            ["--sha256"] = CurrentBuildPlayerLookup.Build1182Sha256, ["--include-target"] = "true"
+            ["--pid"] = "123",
+            ["--start-ticks"] = "456",
+            ["--output"] = "unused.json",
+            ["--sha256"] = CurrentBuildPlayerLookup.Build1182Sha256,
+            ["--include-target"] = "true"
         };
         var error = await Assert.ThrowsAsync<ArgumentException>(() =>
             CurrentBuildFacingSampleCommand.RunAsync(options, TextWriter.Null, CancellationToken.None,
