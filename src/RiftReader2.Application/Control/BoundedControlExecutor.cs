@@ -47,6 +47,12 @@ public sealed class BoundedControlExecutor
     public Task<ControlExecutionResult> TapTargetCycleAsync(CancellationToken cancellationToken = default) =>
         ExecuteValidatedAsync(new(["tab"], 40), cancellationToken);
 
+    public Task<ControlExecutionResult> TapDefensiveStrikeAsync(CancellationToken cancellationToken = default) =>
+        ExecuteValidatedAsync(new(["4"], 40), cancellationToken);
+
+    public Task<ControlExecutionResult> TapConsoleEnterAsync(CancellationToken cancellationToken = default) =>
+        ExecuteValidatedAsync(new(["enter"], 40), cancellationToken);
+
     private async Task<ControlExecutionResult> ExecuteValidatedAsync(
         ControlAction action, CancellationToken cancellationToken)
     {

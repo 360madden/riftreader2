@@ -76,6 +76,8 @@ public static class WindowsControlDesktop
     private static readonly (int VirtualKey, string Name)[] DiagnosticInputs =
     [
         (0x09, "tab"),
+        (0x0D, "enter"),
+        ('4', "4"),
         (VirtualKeyShift, "shift"),
         (VirtualKeyControl, "control"),
         (VirtualKeyAlt, "alt"),
@@ -380,6 +382,48 @@ public static class WindowsControlDesktop
         Send(inputs, "keyboard");
     }
 
+    // One paired Unicode packet per character. No clipboard, raw movement keys, or Enter.
+    // A partial delivery can leave one down packet. Release only that packet and stop.
+    internal static void SendSurvivalDraft(string? nonce)
+    {
+        EnsureWindows();
+        var draft = PlayerActionCommand.Draft(nonce);
+        var inputs = new Input[draft.Length * 2];
+        for (var i = 0; i < inputs.Length; i++)
+        {
+            inputs[i] = Keyboard(draft[i / 2], i % 2 == 0);
+            inputs[i].Data.Keyboard.Flags = 0x0004u | (i % 2 == 0 ? 0u : KeyEventKeyUp);
+        }
+        var count = NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
+        if (count == inputs.Length) return;
+        if ((count & 1) != 0 && count < inputs.Length)
+            Send([inputs[count]], "partial console packet release");
+        throw new InvalidOperationException("Partial console draft. Review required before any further input.");
+    }
+
+    internal static string[] ReadPlayerActionInputs()
+    {
+        EnsureWindows();
+        return Enumerable.Range(1, 254)
+            .Where(key => (NativeMethods.GetAsyncKeyState(key) & KeyStateDownMask) != 0)
+            .Select(key => key switch { 0x0D => "enter", '4' => "4", _ => "other" }).Distinct().ToArray();
+    }
+
+    internal static uint LastInputTick()
+    {
+        EnsureWindows();
+        var state = new LastInput { Size = (uint)Marshal.SizeOf<LastInput>() };
+        if (!NativeMethods.GetLastInputInfo(ref state)) throw LastWin32("Last input time unavailable.");
+        return state.Tick;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct LastInput
+    {
+        internal uint Size;
+        internal uint Tick;
+    }
+
     public static void SendMouseButton(MouseButton button, bool down)
     {
         EnsureWindows();
@@ -560,6 +604,8 @@ public static class WindowsControlDesktop
     public static ushort ScanCodeFor(char key) => char.ToLowerInvariant(key) switch
     {
         '\t' => 0x0F,
+        '\r' => 0x1C,
+        '4' => 0x05,
         'q' => 0x10,
         'w' => 0x11,
         'e' => 0x12,
@@ -1116,6 +1162,10 @@ public static class WindowsControlDesktop
 
         [DllImport("user32.dll")]
         internal static extern short GetAsyncKeyState(int virtualKey);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetLastInputInfo(ref LastInput state);
 
         [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
         internal static extern IntPtr SendMessageTimeout(

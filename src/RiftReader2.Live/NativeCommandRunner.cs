@@ -31,6 +31,7 @@ public static class NativeCommandRunner
                 await output.WriteLineAsync("position-panel [--profile PATH] [--output-directory NEW_DIRECTORY]\nStart / Read / Stop window; defaults to the profile beside this executable and a new local evidence session.");
                 await output.WriteLineAsync("position-panel --check-profile [--profile PATH]\nVerify the position profile without opening the panel.");
                 await output.WriteLineAsync("target-cycle --help  |  One bounded Tab press for the pinned foreground game.");
+                await output.WriteLineAsync("player-action --help |  Reviewed survival console step or one guarded defensive 4.");
                 await output.WriteLineAsync("move-key --pid PID --key KEY  |  Inspect or send a bounded pulse to a pinned game.");
                 await output.WriteLineAsync("follow-route --expected-host HOST --pid PID  |  Follow a continuous route for the pinned game.");
                 await output.WriteLineAsync("sample-current-unit-levels --pid N --start-ticks N --keys CSV --output PATH [--sha256 HEX] (numeric level candidates only)");

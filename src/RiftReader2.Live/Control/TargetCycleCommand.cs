@@ -55,7 +55,8 @@ internal static class TargetCycleCommand
     // Responsibilities split at key-down: the selected unit is expected to change.
     // Foreground, owner, STOP and unrelated held input still guard the entire pulse.
     internal sealed class PulseInput(Func<string?> safety, Func<string[]> pressed,
-        Action down, Action up, Action? validateBeforeDown = null) : IControlInput
+        Action down, Action up, Action? validateBeforeDown = null, string expectedKey = "tab",
+        Action? finalCheck = null) : IControlInput
     {
         public bool Attempted { get; private set; }
         public bool Inserted { get; private set; }
@@ -64,22 +65,24 @@ internal static class TargetCycleCommand
         public bool IsTargetCurrent()
         {
             Refusal = safety();
-            if (Refusal is null && pressed().Any(key => !(key == "tab" && Inserted && !Released)))
+            if (Refusal is null && pressed().Any(key => !(key == expectedKey && Inserted && !Released)))
                 Refusal = "external-input-held";
             return Refusal is null;
         }
         public void KeyDown(string key)
         {
-            if (key != "tab" || Attempted || !IsTargetCurrent())
-                throw new InvalidOperationException(Refusal ?? "tab-admission-refused");
+            if (key is not ("tab" or "4" or "enter") || key != expectedKey || Attempted || !IsTargetCurrent())
+                throw new InvalidOperationException(Refusal ?? "key-admission-refused");
             validateBeforeDown?.Invoke();
+            if (!IsTargetCurrent()) throw new InvalidOperationException(Refusal);
+            finalCheck?.Invoke();
             Attempted = true;
             down();
             Inserted = true;
         }
         public void KeyUp(string key)
         {
-            if (key != "tab") throw new InvalidOperationException("Unexpected key.");
+            if (key != expectedKey) throw new InvalidOperationException("Unexpected key.");
             if (!Attempted || Released) return;
             up();
             Released = true;

@@ -25,6 +25,8 @@ internal static class Program
                 return await Control.FollowRouteCommand.RunAsync(args[1..], commandCancellation.Token);
             if (args[0] == "target-cycle")
                 return await Control.TargetCycleCommand.RunAsync(args[1..], commandCancellation.Token);
+            if (args[0] == "player-action")
+                return await Control.PlayerActionCommand.RunAsync(args[1..], commandCancellation.Token);
             if (args[0] == "combat-click")
                 return await Control.CombatClickCommand.RunAsync(args[1..], commandCancellation.Token);
             if (args[0] == "sample-current-survival")
