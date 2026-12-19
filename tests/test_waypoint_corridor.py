@@ -33,7 +33,7 @@ def project(path, x, z):
             yield math.hypot(x-ax-dx*t, z-az-dz*t), ay+(by-ay)*t
 
 
-def replay(path, bearing, floor_y=None, *, fast=False):
+def replay(path, bearing, floor_y=None, *, fast=False, response=None):
     """Use one controller, one initial pose and one trip budget across every seam."""
     model = WestModel()
     model.position = Position(*path[0])
@@ -43,16 +43,19 @@ def replay(path, bearing, floor_y=None, *, fast=False):
     pulse = model.pulse
 
     rng = random.Random(123)
+    if fast:
+        response = (1.12, .96, 1.04, 5)
 
     def follow(action, *, focus):
         before, heading = model.position, model.bearing
         receipt = pulse(action, focus=focus)
-        if fast:
+        if response is not None:
             # Hold the calibrated controller fixed and perturb only the
             # simulated response. Use the same jitter sequence on each run.
             clock.sleep(action.hold_ms / 1000)
-            scale = {"w": 1.12, "a": .96, "d": 1.04}[action.key]
-            elapsed = action.hold_ms * scale + rng.uniform(-5, 5)
+            walk, left, right, jitter = response
+            scale = {"w": walk, "a": left, "d": right}[action.key]
+            elapsed = action.hold_ms * scale + rng.uniform(-jitter, jitter)
             if action.key == "w":
                 speed = model.calibrations(None)["w"]
                 model.position = Position(before.x + elapsed*speed.dx_per_ms, before.y,
@@ -154,25 +157,28 @@ class CorridorTests(unittest.TestCase):
                 (7233.334167952139, 871.5524045228958, 3028.283821423512)]
         east = json.loads((FIXTURE.parent / "watch_east_detour.json").read_bytes())
         longer = assemble(substitute(route(), east))["pointsXYZ"]
-        for reverse in (False, True):
-            path = longer[::-1] if reverse else longer
-            for offset in (0, 90, 180, 270):
-                with self.subTest(reverse=reverse, offset=offset):
-                    bearing = heading_error(55.27219619177515 + offset, 0)
-                    legs, _, trace = replay(path, bearing, fast=True)
-                    self.assertEqual(len(legs), len(path))
-                    self.assertTrue(all(leg["status"] == "arrived" for leg in legs))
-                    margin = sweep(trace, pillar + [lip, edge], tracking_error=.01)
-                    self.assertTrue(margin["suppliedSurfaceMarginProved"], margin)
-                    # Reverse fast runs used to cross a sliver of this
-                    # 51.51-degree face. Check whole XZ segments, including
-                    # those with both endpoints outside the triangle.
-                    steep = [_point(p) for p in ((7234, 871.4957885742188, 3030),
-                                                  (7236, 871.00439453125, 3032),
-                                                  (7236, 869.488525390625, 3030))]
-                    for a, b in zip(trace, trace[1:]):
-                        if min(a[0], b[0]) <= 7236 and max(a[0], b[0]) >= 7234:
-                            self.assertIsNone(_span(_point(a), _point(b), steep, 2130))
+        # Slow forward pulses and timing jitter used to cut the corner at
+        # waypoint 46. Perturb actual timing without changing calibration.
+        for response in ((1.12, .96, 1.04, 5), (.87, 1.05, .95, 4), (1., 1., 1., 8)):
+            for reverse in (False, True):
+                path = longer[::-1] if reverse else longer
+                for offset in (0, 90, 180, 270):
+                    with self.subTest(response=response, reverse=reverse, offset=offset):
+                        bearing = heading_error(55.27219619177515 + offset, 0)
+                        legs, _, trace = replay(path, bearing, response=response)
+                        self.assertEqual(len(legs), len(path))
+                        self.assertTrue(all(leg["status"] == "arrived" for leg in legs))
+                        margin = sweep(trace, pillar + [lip, edge], tracking_error=.01)
+                        self.assertTrue(margin["suppliedSurfaceMarginProved"], margin)
+                        # Reverse fast runs used to cross a sliver of this
+                        # 51.51-degree face. Check whole XZ segments, including
+                        # those with both endpoints outside the triangle.
+                        steep = [_point(p) for p in ((7234, 871.4957885742188, 3030),
+                                                      (7236, 871.00439453125, 3032),
+                                                      (7236, 869.488525390625, 3030))]
+                        for a, b in zip(trace, trace[1:]):
+                            if min(a[0], b[0]) <= 7236 and max(a[0], b[0]) >= 7234:
+                                self.assertIsNone(_span(_point(a), _point(b), steep, 2130))
 
 
     def test_connected_round_trip_directions_and_entry_headings(self):
