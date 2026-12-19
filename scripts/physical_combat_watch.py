@@ -26,6 +26,7 @@ CLOCKS = {"deathSequence": "lastDeathClock", "deadSequence": "lastDeadClock",
           "engagementSequence": "lastEngagementClock"}
 INCOMING = ("attackSequence", "uncertainSequence", *CLOCKS)
 OUTGOING = ("outgoingSequence", "outgoingUnavailableSequence")
+UNCERTAINTY = ("failureSequence", "sparseSequence")
 FLAGS = dict(STOP=True, inputSent=False, executionEligible=False, gameResponseVerified=False,
              navigationQualified=False, coverageConfirmed=False)
 WINDOW = 2.
@@ -98,8 +99,13 @@ def _validate(frame, player):
     unit = frame["player"]
     _check("id" not in unit or _unit(unit["id"]) == player, "wrong-player")
     counters = (*INCOMING, *OUTGOING) if any(k in latch for k in OUTGOING) else INCOMING
+    if any(k in latch for k in UNCERTAINTY):
+        counters = (*counters, *UNCERTAINTY)
     for k in counters:
         _check(type(latch[k]) is int and 0 <= latch[k] < 2**53, "invalid-counter")
+    if "failureSequence" in counters:
+        _check(latch["failureSequence"] + latch["sparseSequence"] == latch["uncertainSequence"],
+               "invalid-uncertainty-count")
     for k, stamp in CLOCKS.items():
         _check(_number(latch.get(stamp), latch["boundAt"], now)
                if latch[k] else stamp not in latch, "invalid-event-clock")
@@ -142,13 +148,35 @@ def _validate(frame, player):
     return {k: latch[k] for k in counters}
 
 
+def sparse_observation(frame, report):
+    """For an already verified CombatWatch report, tolerate only absent player flags.
+
+    Unknown flags remain unknown. This never establishes life, combat, ability
+    readiness or permission to move. Older combined uncertainty is inseparable.
+    """
+    counters, unit = report["counters"], frame["player"]
+    if not (counters.get("failureSequence") == 0
+            and counters.get("sparseSequence") == counters["uncertainSequence"]
+            and report["eventHooksAttached"] and report["outgoingAvailable"]
+            and not counters["deathSequence"] and not counters["deadSequence"]
+            and report["dead"] is not True and report["health"] and report["healthMax"]):
+        return False
+    for field, flag in (("combat", "playerCombatObserved"), ("dead", "playerDeadObserved")):
+        if report[field] is None:
+            if (not counters["sparseSequence"] or field in unit
+                    or frame["combatLatch"].get(flag) is not False):
+                return False
+    return True
+
+
 def _advance(previous, frame, counters):
     a, b = previous["combatLatch"], frame["combatLatch"]
     prev = previous["frameTime"]
     _check(frame["epoch"] == previous["epoch"] and frame["addonVersion"] == previous["addonVersion"]
            and a["boundAt"] == b["boundAt"] and a["eventHooksAttached"] == b["eventHooksAttached"]
            and frame["sequence"] > previous["sequence"] and frame["frameTime"] > prev
-           and ("outgoingSequence" in a) == ("outgoingSequence" in b), "generation-discontinuity")
+           and ("outgoingSequence" in a) == ("outgoingSequence" in b)
+           and ("failureSequence" in a) == ("failureSequence" in b), "generation-discontinuity")
     delta = {k: v-a[k] for k, v in counters.items()}
     _check(min(delta.values()) >= 0, "regressed-counter")
     for k, field in CLOCKS.items():
@@ -304,7 +332,7 @@ class CombatWatch:
         self._marker = (token, self._frame, now)
         return token
 
-    def hits(self, mark, *, ability_id=SWEEP_ID, ability_name=SWEEP_NAME):
+    def hits(self, mark, *, ability_id=SWEEP_ID, ability_name=SWEEP_NAME, allow_sparse=False):
         """Latest positive hostile hit group only. A missing match is inconclusive."""
         _check(not self._broken and self._marker and mark is self._marker[0], "invalid-marker")
         _check(_ability(ability_id, ability_name), "invalid-expected-ability")
@@ -319,8 +347,10 @@ class CombatWatch:
         if not (at <= self._accepted <= time.monotonic() <= at+WINDOW
                 and 0 < frame["frameTime"]-base["frameTime"] <= WINDOW):
             return dict(result, reason="no-fresh-post-marker-frame")
+        sparse = allow_sparse is True and a.get("failureSequence") == b.get("failureSequence") == 0
         if ("outgoingSequence" not in a or not b["eventHooksAttached"]
-                or any(a[k] != b[k] for k in ("uncertainSequence", "outgoingUnavailableSequence"))):
+                or a["outgoingUnavailableSequence"] != b["outgoingUnavailableSequence"]
+                or (not sparse and a["uncertainSequence"] != b["uncertainSequence"])):
             return dict(result, reason="incomplete-event-observation")
         if not hit or hit["firstSequence"] <= a["outgoingSequence"] or hit["firstClock"] <= base["frameTime"]:
             return dict(result, reason="no-new-hit-group")

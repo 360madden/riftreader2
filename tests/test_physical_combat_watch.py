@@ -73,6 +73,63 @@ class WatchTests(unittest.TestCase):
     def observe(self, value, target=TARGET):
         return self.watch.observe(wire(value), target=target)
 
+    @staticmethod
+    def sparse(seq=1, **params):
+        f = sample(seq, 10 + (seq-1)*.25, **params)
+        f["player"].pop("dead")
+        latch = f["combatLatch"]
+        latch.pop("playerDead")
+        latch.update(playerDeadObserved=False, uncertainSequence=seq, sparseSequence=seq,
+                     failureSequence=0)
+        return f
+
+    def test_split_absences_are_observations_only(self):
+        f = self.sparse()
+        result = self.observe(f)
+        self.assertIsNone(result["dead"])
+        self.assertTrue(result["uncertain"])
+        self.assertTrue(c.sparse_observation(f, result))
+        marker = self.watch.mark()
+        f = self.sparse(2, hits=[A, B])
+        self.observe(f)
+        self.assertFalse(self.watch.hits(marker)["candidate"])
+        self.assertTrue(self.watch.hits(marker, allow_sparse=True)["candidate"])
+        f = self.sparse(3, hits=[A, B])
+        f["combatLatch"].update(sparseSequence=2, failureSequence=1)
+        self.assertFalse(c.sparse_observation(f, self.observe(f)))
+        self.assertFalse(self.watch.hits(marker, allow_sparse=True)["candidate"])
+
+    def test_sparse_absences_never_mask_hard_failures_or_unavailable_flags(self):
+        for changes in (dict(failureSequence=1, sparseSequence=0), dict(eventHooksAttached=False),
+                        dict(sparseSequence=0, uncertainSequence=0)):
+            self.setUp()
+            f = self.sparse()
+            f["combatLatch"].update(changes)
+            self.assertFalse(c.sparse_observation(f, self.observe(f)))
+        self.setUp()
+        f = self.sparse()
+        f["player"]["dead"] = True
+        self.assertFalse(c.sparse_observation(f, self.observe(f)))
+        self.setUp()
+        f = self.sparse()
+        for key in c.UNCERTAINTY:
+            del f["combatLatch"][key]
+        self.assertFalse(c.sparse_observation(f, self.observe(f)))
+
+    def test_uncertainty_counts_are_pinned_and_monotone(self):
+        for changes in (dict(sparseSequence=1), dict(failureSequence=True),
+                        dict(sparseSequence=0, failureSequence=2)):
+            self.setUp()
+            self.observe(self.sparse())
+            f = self.sparse(2)
+            f["combatLatch"].update(changes)
+            with self.assertRaises(ValueError):
+                self.observe(f)
+        self.setUp()
+        self.observe(self.sparse())
+        with self.assertRaises(ValueError):
+            self.observe(sample(2, 10.25))
+
     def test_only_new_hazards_alert_and_unselected_casters_are_distinct(self):
         old = [(A, 9.5)]
         start = self.observe(sample(attacks=old))
