@@ -77,14 +77,21 @@ class PublisherRing:
             if base < 0x10000 or base % 8 or address+live.MAX_FRAME_BYTES >= 1 << 32:
                 return False
             # Bound the entire candidate string at once when possible.
-            bounded = self.reader.readable_private_span(base, HEADER+live.MAX_FRAME_BYTES)
+            bounded = self.reader.readable_private_span(base, HEADER+live.MAX_FRAME_BYTES+1)
             if not bounded and not self.reader.readable_private_span(base, HEADER):
                 return False
             header = self.reader.read(base, HEADER)
             length = int.from_bytes(header[12:], "little")
             if not _valid_header(header, length) or not 0 < length <= live.MAX_FRAME_BYTES:
                 return False
-            raw = self.reader.read(address, length) if bounded else self._private(address, length)
+            # A reclaimed buffer can retain the marker and nonce after the
+            # original string is gone. Require an intact string boundary to
+            # seed discovery. The table itself always verifies every slot.
+            block = self.reader.read(address, length+1) if bounded else self._private(address, length+1)
+            _require(len(block) == length+1, "discovery")
+            if block.find(b"\0") != length:
+                return False
+            raw = block[:-1]
             match = self.decode(raw) if raw.startswith(MARKER) else None
             if match is None:
                 return False

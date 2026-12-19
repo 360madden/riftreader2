@@ -171,6 +171,25 @@ class SurvivalRingTests(unittest.TestCase):
             reader.snapshot()
         self.assertTrue(self.region.closed)
 
+    def test_reclaimed_partial_string_is_no_locator_but_any_invalid_live_slot_stops(self):
+        for retained in (False, True):
+            region = self.open.return_value = Ring()
+            header = region.headers[5] if retained else region.next_header
+            raw = frame(5)[:-8]+b"\0garbage"
+            region.data[header+5] = 4
+            struct.pack_into("<I", region.data, header+12, len(raw))
+            region.place(raw+b"\0", header+16)
+            with self.subTest(retained=retained):
+                if retained:
+                    with self.assertRaises(ValueError), self.reader():
+                        pass
+                else:
+                    with self.reader() as reader:
+                        self.assertEqual(reader.snapshot()["sequence"], 10)
+                        region.publish(11)
+                        self.advance(.2)
+                        self.assertEqual(reader.snapshot()["sequence"], 11)
+
     def test_two_slow_surveys_may_span_a_rotation_but_each_link_must_overlap(self):
         original = scanner.locator.discover
         for delay in (4, 7):
