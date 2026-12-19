@@ -5,9 +5,12 @@ physical owner. Prioritize survival between pulses as well as during a hold.
 Require a current in-world player, paired advancing addon and native evidence,
 foreground and clean release. Keep movement stopped through any hazard. Only
 the operator-confirmed defensive 4 is in scope on fresh hostile NPC damage.
-Reacquire the pose after manual intervention. The historical bridge approach
-is fenced after goal 116. Resolve the inter-sample deck contact before enabling
-a crossing. See [current results](../status.md) for evidence limits.
+Reacquire the pose after manual intervention. The 42.37-unit local trip
+supports testing the independently surveyed four-tile bend and Watch approach.
+Choose turn-only or walking stages from the current pose. Keep both STOP and
+the historical fence after goal 116. All 56 terrain-following replays still
+conflict with the bridge shell even on the 406-point guide. Measure support
+geometry and contact behavior before a crossing. See [current results](../status.md).
 
 **November 27 navigation priority:** Resume functional local navigation ahead of
 additional player-stat discovery. The coordinate-driven local planner now

@@ -1,5 +1,29 @@
 # Current status
 
+**2026-12-20 local · LEGION · Build 1182 · Guarded walking to the fence**
+
+At Sanctum Watch, 18 walking legs and two separate turns ended in verified releases. The recorded path spans 42.3684 XZ units with 39.7524 net displacement. All 68 input handoffs replayed. Of 997 native XYZ samples, 200 show intermediate progress during W holds. Worst arrival error was 0.23201, cross-track error 0.16060 and height residual over the position disk 0.013404 against 0.020327. Modeled horizontal obstacle separation stayed above 0.74013. A 26 ms steering correction shortened to 20 ms on leg 20 left 2.12° error. The next leg needed no correction. A separate 89.66° turn finished 0.062° from target. Desktop input invalidated the next review before key-down. The last confirmed stop was near (7164.192, 871.7715, 3075.891). Reacquire all state before a new run.
+
+Earlier, one mid-hold read saw a changing XYZ and one leg lost fresh defense evidence during settling. Preserve both stops. The native reader now reacquires only a split XYZ sample within three attempts and 20 ms. The owner now services the survival feed during settling. Across 21 **individually completed** walking legs, 1,169 saved Lua samples agreed with all 59 W endpoints to 0.007593 XYZ. 32 interior samples were within 0.007725 of native chords. Only 21 of those host reads completed before key-up. No continuous observation between reviewed stages is implied.
+
+Reproduce both audits offline with the retained LEGION files. The two lists deliberately cover different evidence.
+
+```powershell
+$r = 'artifacts/patch-recovery/patch-20261219-01'
+$n = "$r/navigation-live-02"
+$trip = 'leg05a leg06a leg07a leg08 turn04 leg09 leg10 leg11 leg12 leg13 leg14 leg15 leg16 leg17 leg18a leg19 leg20 leg21 turn05 leg22'.Split(' ')
+$ordered = $trip | ForEach-Object { "stage-$_" }
+$legs = @('stage-leg01','stage-leg02a','stage-leg03') + @($ordered | Where-Object { $_ -like 'stage-leg*' })
+python -B -m scripts.replay_guarded_terrain_course $n @ordered
+python -B -m scripts.replay_guarded_lua_trajectory $n @legs
+```
+
+**Defense.** The current owner may halt motion and issue a single defensive top-row 4 only within a reviewed foreground window. It requires direct damage from a verified lower-level hostile NPC, a verified motion release or withheld input, the same player, consistent target, learned Sweeping Strike, power and fresh positive combat observations from both Lua and native readers. It never selects, retreats or resumes. The sparse policy can wait for a delayed positive combat transition within the original one-second event budget. The delayed case passed synthetic replay. No verified hostile hit or defensive cast occurred in the completed live windows. Between windows there is no automatic defense.
+
+Fresh unhinted discovery of four separated allocations restored 126 consecutive RR2SURV1 reads at 18,208 HP within the original 64 MiB per scan. A fifth band, changed hint or missed generation stops the run. The optional `--local-identity-1182` method matched the original selector on five independent comparisons, with median 139 ms versus 715 ms. It performs two independent query-only process opens, image hashes and unique window checks per selection. It also passed 40 consecutive read-only live observations. The 30-second review and all native preflight checks still apply.
+
+**Bridge remains stopped.** `python -B -m scripts.waypoint_bridge_corridor $r` builds a 406-point, 276.93-unit static guide. All 405 supplied chords cleared the independent collision check. Under terrain-following feedback, all 56 controller simulations arrived but failed the modeled deck shell separation, with possible penetration up to 0.017042. Changing guide Y alone left every simulated control input unchanged. `python -B -m scripts.waypoint_bridge_support_cut $r` returns 1 for a geometric conflict. At X 7246 and 7326, the represented floor offers no lateral bypass under the same uncertainty. Keep the original approach fence, 0.30 obstacle margin and STOP until the actual support datum, radius and contact behavior are established. RiftWorld `faaa90e` also fixes two false clearances involving tied floor and wall contacts and a capsule inside a closed solid.
+
 **2026-12-20 local · LEGION · Supervised turning, ground feedback and combat interruptions**
 
 Build 1182 at Sanctum Watch recorded nine A/D pulses on four independently reviewed headings. All released. The final heading errors were 1.85°, 0.42°, 0.94° and 1.80°. The last correction crossed −180° to +179.45° and ended at +157.80°. Each turn had separate pose reads and a settled check with no detected translation. The retained `navigation-live-02/turn-replay` files include the visual comparisons. These are body-facing candidates.
