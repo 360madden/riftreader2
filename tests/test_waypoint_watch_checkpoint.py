@@ -1,5 +1,5 @@
 """A checkpoint can identify one reviewed lane, never an implied completed trip."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import math
@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts import waypoint_seam_detour as detour, waypoint_watch_checkpoint as cp
+from scripts import waypoint_seam_detour as detour, waypoint_watch_checkpoint as cp, waypoint_wide_seam as wide
 from scripts.movement_controller import Position
 from tests.test_waypoint_grade_pulse import fixture
 
@@ -26,6 +26,31 @@ def guard():
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_bypass_is_explicit_exclusive_and_cannot_mix_floors(self):
+        terrain = guard()
+        position = Position(*ROW["origin"])
+        for flags in [dict(west_bypass=x) for x in (0, 1, None, "yes")] + [
+                dict(seam_detour=True, west_bypass=True)]:
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "boolean|one Watch"):
+                cp.checkpoints(ROOT, **flags)
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "boolean|one Watch"):
+                cp.select(ROOT, position, **flags)
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "boolean|one Watch"):
+                cp.confirm(ROW, terrain, **flags)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            cp.main([str(ROOT), "--at", "0", "10", "0", "--west-bypass", "--seam-detour"])
+        with self.assertRaisesRegex(ValueError, "bypass floor"):
+            cp.confirm(ROW, terrain, west_bypass=True)
+        for edit in (dict(wideSeamSha256=cp.route.seam.WIDE_FLOOR),
+                     dict(meshSha256=cp.route.seam.WIDE_FLOOR)):
+            with patch.dict(terrain.model, edit):
+                for flags in ({}, dict(seam_detour=True), dict(west_bypass=True)):
+                    with self.assertRaisesRegex(ValueError, "bypass floor"):
+                        cp.confirm(ROW, terrain, **flags)
+        for field in ("BYPASS_MODELS", "DETOUR_MODELS"):
+            with patch.object(cp, field, getattr(cp, field)[::-1]), self.assertRaisesRegex(ValueError, "pins"):
+                cp.checkpoints(ROOT, west_bypass=True)
+
     def test_detour_requires_explicit_boolean_and_the_exact_selected_model(self):
         position = Position(*ROW["origin"])
         terrain = guard()
@@ -157,6 +182,79 @@ class CheckpointTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/"watch-01/index.json").is_file(), "LEGION archive unavailable")
 class ArchiveTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT/wide.FLOOR).is_file(), "LEGION wide terrain unavailable")
+    def test_bypass_matches_all_stopped_models_and_preserves_final_fence(self):
+        from scripts import waypoint_bridge_course as bridge
+        original = cp.checkpoints(ROOT)
+        prefix, _, _ = bridge._west(ROOT)
+        expected, report = wide.replace_seam(ROOT, prefix)
+        self.assertEqual(report["modelsSha256"], wide.MODELS)
+        with patch.object(wide, "build", side_effect=AssertionError), \
+                patch.object(cp, "TerrainFeedback", wraps=cp.TerrainFeedback) as build:
+            rows = cp.checkpoints(ROOT, west_bypass=True)
+            build.assert_not_called()
+            self.assertEqual(len(rows), 37)
+            self.assertEqual(rows[:2], original[:2])
+            self.assertEqual(rows[18:], original[13:])
+            self.assertEqual([r["index"] for r in rows[2:18]], list(range(1, 17)))
+            self.assertTrue(all(a["goalXYZ"] == b["origin"] for a, b in zip(rows, rows[1:])))
+            for i, (row, (p, goal, reference)) in enumerate(zip(rows, expected, strict=True)):
+                with self.subTest(i=i):
+                    self.assertEqual(set(row), set(cp.FIELDS))
+                    lane, selected = cp.select(ROOT, p, west_bypass=True)
+                    self.assertEqual(build.call_count, i+1)
+                    self.assertEqual(selected, dict(mode=row["mode"], index=row["index"], westBypass=True,
+                        modelSha256=cp.route.model_digest(reference.model), maximumForwardMs=reference.forward_limit))
+                    self.assertEqual(lane.goal(lane.length), goal)
+                    inside = lane.goal(lane.length/2)
+                    if i == 1:
+                        # West connector 2 doubles back into the first wide lane.
+                        # A midpoint observation alone cannot identify the lane.
+                        with self.assertRaisesRegex(ValueError, "one Watch lane interior"):
+                            cp.locate(rows, inside, interior=True)
+                        inside = lane.goal(.36)
+                    self.assertIs(cp.locate(rows, inside, interior=True), row)
+                    self.assertEqual(lane.floor, reference.floor)
+                    if row["mode"] == "seam":
+                        self.assertEqual(lane.floor, ROOT/wide.FLOOR)
+                        for flags in ({}, dict(seam_detour=True)):
+                            with self.assertRaisesRegex(ValueError, "bypass floor"):
+                                cp.confirm(row, lane, **flags)
+                    with patch.dict(lane.model, scope="changed"), self.assertRaisesRegex(ValueError, "alternate"):
+                        cp.confirm(row, lane, west_bypass=True)
+        self.assertEqual(selected["modelSha256"], cp.FOOT_MODEL)
+        edge = max(x for x, _ in lane.model["envelopeXZ"])
+        with patch.object(cp, "CENTER_LIMIT", edge), self.assertRaisesRegex(ValueError, "bridge"):
+            cp.confirm(rows[-1], lane, west_bypass=True)
+        for interior in (False, True):
+            with self.assertRaisesRegex(ValueError, "bridge"):
+                cp.select(ROOT, Position(*cp.TIP), west_bypass=True, interior=interior)
+
+    @unittest.skipUnless((ROOT/wide.FLOOR).is_file(), "LEGION wide terrain unavailable")
+    def test_bypass_interior_cli_and_geometry_veto(self):
+        rows = cp.checkpoints(ROOT, west_bypass=True)
+        row = rows[7]
+        p = Position(*row["origin"])
+        for flags in ({}, dict(seam_detour=True)):
+            with self.assertRaisesRegex(ValueError, "one Watch"):
+                cp.select(ROOT, p, **flags)
+        with self.assertRaisesRegex(ValueError, "height"):
+            cp.select(ROOT, Position(p.x, p.y+1., p.z), west_bypass=True)
+        lane, selection = cp.select(ROOT, p, west_bypass=True)
+        at = lane.goal(.8)
+        args = [str(ROOT), "--west-bypass", "--interior", "--at", str(at.x), str(at.y), str(at.z)]
+        with redirect_stdout(StringIO()) as out:
+            self.assertEqual(cp.main(args), 0)
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["STOP"] and result["westBypass"] and result["interior"])
+        self.assertNotIn("seamDetour", result)
+        self.assertFalse(result["automaticResume"] or result["inputSent"] or result["executionEligible"])
+        self.assertEqual(result["checkpoint"], selection)
+        self.assertEqual(result["projection"], cp.interior_projection(row, at))
+        with patch.object(wide, "LEGS", ((7155.51, 3070.8, 4), *wide.LEGS[1:])):
+            with self.assertRaisesRegex(ValueError, "geometry"):
+                cp.checkpoints(ROOT, west_bypass=True)
+
     def test_detour_reconstructs_one_full_model_at_a_time_and_keeps_both_fences(self):
         original = cp.checkpoints(ROOT)
         with patch.object(detour, "replace_seam", side_effect=AssertionError), \
