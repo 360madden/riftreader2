@@ -29,7 +29,7 @@ REFERENCE = .020327
 
 
 def _disk_support(mesh, selected, x, z):
-    """Prove a single face or exactly two half-disks meeting at a shared XYZ edge."""
+    """Prove a single face or two complementary disk regions at an exact XYZ edge."""
     x, z = Fraction(x), Fraction(z)
     candidates = []
     for index, triangle in enumerate(mesh):
@@ -52,7 +52,7 @@ def _disk_support(mesh, selected, x, z):
             if outside and beyond:
                 break
             if not beyond:
-                contacts.append((min(p, q), max(p, q), cross, (area > 0) == (p < q)))
+                contacts.append((min(p, q), max(p, q), (area > 0) == (p < q)))
         else:
             candidates.append((index, contacts))
             if len(candidates) > 2:
@@ -61,14 +61,39 @@ def _disk_support(mesh, selected, x, z):
         return (selected,)
     if len(candidates) != 2 or any(len(edges) != 1 for _, edges in candidates):
         return ()
-    # Only the shared edge may intersect the disk. Both other edges of
-    # each triangle strictly contain it. Require opposite interior sides
-    # independent of winding, exact XYZ continuity and the center on the edge.
+    # Both non-shared half-planes of each triangle strictly contain the
+    # entire disk. The remaining two closed half-planes cover it when
+    # the common XYZ edge has opposite interior sides, in either winding.
+    # This proof does not require the center to be on the edge.
     a, b = (edges[0] for _, edges in candidates)
     indices = tuple(i for i, _ in candidates)
-    if selected in indices and a[:2] == b[:2] and a[2] == b[2] == 0 and a[3] != b[3]:
+    if selected in indices and a[:2] == b[:2] and a[2] != b[2]:
         return indices
     return ()
+
+
+def _plane_disk_bound(point, triangle):
+    """Bound one lifted plane over the full disk, including its extension."""
+    x, y, z = _point(point)
+    (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = map(_point, triangle)
+    det = (x1-x0)*(z2-z0) - (z1-z0)*(x2-x0)
+    gx = ((y1-y0)*(z2-z0) - (z1-z0)*(y2-y0))/det
+    gz = ((x1-x0)*(y2-y0) - (y1-y0)*(x2-x0))/det
+    center = y0 + gx*(x-x0) + gz*(z-z0)
+    gradient2 = gx*gx + gz*gz
+
+    # Keep exact arithmetic through the residual. Enclose each square root
+    # between adjacent multiples of 2^-64 and round the final bound outward.
+    scale = 1 << 64
+    def lower_root(q):
+        return Fraction(math.isqrt((q.numerator * scale**2) // q.denominator), scale)
+
+    step = Fraction(1, scale)
+    lift = (lower_root(1 + gradient2) - 1)/2
+    delta = y - center - Fraction(OFFSET) - lift
+    bound = max(abs(delta), abs(delta-step/2)) + RADIUS*(lower_root(gradient2) + step)
+    upper = float(bound)
+    return math.nextafter(upper, math.inf) if upper < bound else upper
 
 
 def compare(report, floor, mesh_sha256):
@@ -104,14 +129,9 @@ def compare_sample(xyz, mesh, *, allow_shared=False):
     worst = abs(residual) + variation if single else None
     extra = {}
     if allow_shared and len(faces) == 2:
-        # Both planes agree at the center but their slope lifts can differ.
-        # Bound the residual against each plane separately, including its lift.
-        bounds = []
-        for index in faces:
-            branch = profile([point, point], [mesh[index]], offset=OFFSET, slope_adjusted=True)
-            center = branch["pointsXYZ"][0][1]
-            gradient = math.tan(math.radians(branch["maxSlopeDegrees"]))
-            bounds.append(abs(xyz["y"] - center) + float(RADIUS)*gradient)
+        # Each plane extension covers more than the portion it supports.
+        # Keep the nominal support from profile() and bound both independently.
+        bounds = [_plane_disk_bound(point, mesh[index]) for index in faces]
         worst = max(bounds)
         extra.update(sharedEdgeFaces=list(faces), sharedEdgeBoundsY=bounds)
     return dict(observedXYZ=xyz, face=face, slopeDegrees=slope, footOffset=OFFSET, **extra,

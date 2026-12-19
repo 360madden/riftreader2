@@ -121,13 +121,39 @@ class MotionTerrainTests(unittest.TestCase):
             self.assertIsNone(report["maxDiskResidualY"])
             self.assertFalse(report["comparisonPassed"])
 
-    def test_off_center_seam_is_not_two_half_disks(self):
-        self.mesh("v -4 0 0\nv 4 0 0\nv 0 0 4\nv 0 0 -4\nf 1 2 3\nf 1 2 4\n")
-        self.burst["observations"][0]["z"] = .005
+    def test_off_center_disk_bounds_both_plane_extensions_in_either_winding(self):
+        # Common edge y=x/8, first plane z slope 1/8, second -1/16.
+        for face in ("1 2 4", "2 1 4"):
+            self.mesh("v -4 -.5 0\nv 4 .5 0\nv 0 .5 4\nv 0 .25 -4\nf 1 2 3\nf "+face+"\n")
+            for i, row in enumerate(self.burst["observations"]):
+                row.update(z=.005 if i == 0 else -.0022, y=.06+i/8)
+            self.write()
+            report = self.result()
+            self.assertTrue(report["comparisonPassed"])
+            for i, check in enumerate(report["samples"]):
+                self.assertEqual(check["face"], i)
+                self.assertEqual(check["sharedEdgeFaces"], [0, 1])
+                for gz, bound in zip((.125, -.0625), check["sharedEdgeBoundsY"]):
+                    g = math.hypot(.125, gz)
+                    center = gz*check["observedXYZ"]["z"] + .5*(math.sqrt(1+g*g)-1)
+                    self.assertAlmostEqual(bound, abs(center) + .01*g)
+            mesh, _ = terrain.read_mesh(self.floor, self.pin)
+            stationary = terrain.compare_sample(report["samples"][0]["observedXYZ"], mesh)
+            self.assertIsNone(stationary["diskWithinReference"])
+
+    def test_off_center_hidden_steep_slope_and_partial_seam_do_not_pass(self):
+        self.mesh("v -4 0 0\nv 4 0 0\nv 0 0 4\nv 0 2 -4\nf 1 2 3\nf 1 2 4\n")
+        for row in self.burst["observations"]:
+            row["z"] = .009
         self.write()
         report = self.result()
-        self.assertIsNone(report["samples"][0]["diskWithinReference"])
-        self.assertTrue(report["samples"][1]["diskWithinReference"])
+        self.assertEqual(report["maxAbsoluteResidualY"], 0)
+        self.assertGreater(report["maxDiskResidualY"], .05)
+        self.assertFalse(report["comparisonPassed"])
+        # A shorter, collinear edge is not an exact shared XYZ edge.
+        self.mesh("v -4 0 0\nv 4 0 0\nv 0 0 4\nv 0 0 -4\nv 3 0 0\nf 1 2 3\nf 1 5 4\n")
+        report = self.result()
+        self.assertIsNone(report["maxDiskResidualY"])
         self.assertFalse(report["comparisonPassed"])
 
     def test_manual_pair_and_split_native_refuse_owner_time_and_hash_changes(self):
