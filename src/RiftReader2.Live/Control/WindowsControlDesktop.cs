@@ -401,11 +401,13 @@ public static class WindowsControlDesktop
         throw new InvalidOperationException("Partial console draft. Review required before any further input.");
     }
 
-    internal static string[] ReadPlayerActionInputs()
+    internal static string[] ReadPlayerActionInputs() => ReadPlayerActionInputs(null);
+
+    internal static string[] ReadPlayerActionInputs(int? ownedVirtualKey)
     {
         EnsureWindows();
         return Enumerable.Range(1, 254)
-            .Where(key => (NativeMethods.GetAsyncKeyState(key) & KeyStateDownMask) != 0)
+            .Where(key => key != ownedVirtualKey && (NativeMethods.GetAsyncKeyState(key) & KeyStateDownMask) != 0)
             .Select(key => key switch { 0x0D => "enter", '4' => "4", _ => "other" }).Distinct().ToArray();
     }
 

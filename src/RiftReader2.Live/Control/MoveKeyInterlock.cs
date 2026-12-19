@@ -1,0 +1,175 @@
+using System.Globalization;
+
+namespace RiftReader2.Live.Control;
+
+/// <summary>
+/// One foreground movement pulse owned by a supervised process. All vetoes
+/// latch. A release never waits for the owner, STOP file or native reader.
+/// Windows last-input ticks are interference checks, not proof of origin.
+/// </summary>
+internal sealed class MoveKeyInterlock(
+    MoveKeyInterlock.Pins pins, string key, PlayerActionObservation sample,
+    Func<bool> ownerAlive, Func<bool> stopRequested,
+    Func<int?, string[]> pressed, Func<uint> inputTick, Func<DateTimeOffset> utcNow)
+{
+    internal sealed record Pins(string StopFile, uint ExpectedInputTick, int OwnerPid,
+        long OwnerStartTicks, ulong PlayerKey, long MaximumHealth);
+
+    internal sealed record Receipt(string Status, string? Reason, bool StopRequested,
+        bool ExternalInput, uint ExpectedInputTick, uint? DownInputTick, uint? UpInputTick,
+        DateTimeOffset? UpSampledAtUtc, uint? LastInputTick, DateTimeOffset SampledAtUtc,
+        string PlayerKey, string SelectedTargetKey, long Health, long MaximumHealth, bool Combat,
+        int OwnerPid, long OwnerStartTicks, string StopFile, string[]? DesktopInputsDown)
+    {
+        public string Schema => "rr2.move-key-interlock/1";
+    }
+
+    internal static Pins? Parse(Dictionary<string, string> values)
+    {
+        if (values.Count == 0) return null;
+        ulong Number(string name, ulong limit, bool zero = false) =>
+            values.TryGetValue(name, out var raw)
+            && ulong.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
+            && number <= limit && (number > 0 || zero)
+                ? number : throw new InvalidDataException("Missing or invalid " + name);
+        if (!values.TryGetValue("--interlock-stop-file", out var stop)
+            || !Path.IsPathFullyQualified(stop) || stop.StartsWith(@"\\", StringComparison.Ordinal)
+            || stop.StartsWith("//", StringComparison.Ordinal) || stop.AsSpan(2).Contains(':')
+            || string.IsNullOrWhiteSpace(Path.GetFileName(stop)) || stop.EndsWith('.') || stop.EndsWith(' '))
+            throw new InvalidDataException("A local absolute --interlock-stop-file is required.");
+        return new(Path.GetFullPath(stop), (uint)Number("--expect-input-tick", uint.MaxValue, true),
+            (int)Number("--owner-pid", int.MaxValue), (long)Number("--owner-start-ticks",
+                (ulong)DateTime.MaxValue.Ticks), Number("--expect-player-key", ulong.MaxValue),
+            (long)Number("--max-health", int.MaxValue));
+    }
+
+    internal static void Validate(MoveKeyCommand.Options options, string sha)
+    {
+        if (options.Interlock is not Pins requested) return;
+        var turn = options.Keys is ["a" or "d"] && !options.MeasureXyz && !options.TraceXyz;
+        var walk = options.Keys is ["w"] && options.MeasureXyz && options.TraceXyz;
+        if (!CurrentBuildPlayerLookup.Is1182(sha) || !CurrentBuildPlayerLookup.Is1182(options.ExpectedSha256)
+            || options.ExpectedHwnd is not > 0 || options.ExpectedStartTicks is not > 0
+            || options.Pid == requested.OwnerPid || options.HoldMilliseconds is < 20 or > 150
+            || !options.Execute || !options.Json || options.Focus || options.InspectOnly
+            || options.FocusOnly || options.ReleaseOnly || options.MeasureActorPose || !(turn || walk))
+            throw new InvalidDataException("Interlock requires a pinned foreground 1182 A/D or traced W pulse, 20..150 ms.");
+    }
+
+    internal static bool IsStopped(string stop)
+    {
+        if (!Directory.Exists(Path.GetDirectoryName(stop)))
+            throw new IOException("Interlock STOP directory unavailable.");
+        try { _ = File.GetAttributes(stop); return true; }
+        catch (FileNotFoundException) { return false; }
+    }
+
+    private enum Phase { Before, Held, Releasing, Released }
+    private volatile Phase phase;
+    private string? reason;
+    private volatile bool stopped, external;
+    private uint? down, up, last;
+    private DateTimeOffset? released;
+    private string[]? inputs;
+
+    private void Reject(string code) => Interlocked.CompareExchange(ref reason, code, null);
+
+    private void Interference(string code)
+    {
+        external = true;
+        Reject(code);
+    }
+
+    // Called by the bounded executor before, throughout and after the hold.
+    // The watchdog can release between any two observations. Never serialize
+    // it behind a filesystem probe or interpret our own up as external input.
+    internal bool Current(bool foreground)
+    {
+        try
+        {
+            if (!foreground) Reject("window-or-foreground-lost");
+            if (!ownerAlive()) Reject("owner-lost");
+            if (stopRequested()) { stopped = true; Reject("stop-requested"); }
+            var state = phase;
+            if (state != Phase.Releasing)
+            {
+                var held = pressed(state == Phase.Held ? char.ToUpperInvariant(key[0]) : null);
+                var tick = inputTick();
+                if (state == phase)
+                {
+                    inputs = held;
+                    last = tick;
+                    if (held.Length != 0) Interference("external-input-held");
+                    var expected = state switch
+                    {
+                        Phase.Before => pins.ExpectedInputTick,
+                        Phase.Held => down,
+                        _ => up
+                    };
+                    if (tick != expected) Interference("last-input-changed");
+                }
+            }
+        }
+        catch (Exception) { Reject("interlock-probe-failed"); }
+        return reason is null;
+    }
+
+    internal void BeforeDown(string requestedKey, bool foreground)
+    {
+        Current(foreground);
+        var age = utcNow() - sample.SampledAtUtc;
+        if (phase != Phase.Before || requestedKey != key || age < TimeSpan.Zero
+            || age > TimeSpan.FromMilliseconds(250) || sample.Combat || sample.TargetKey != 0
+            || sample.PlayerKey != pins.PlayerKey || sample.Health != pins.MaximumHealth
+            || sample.MaximumHealth != pins.MaximumHealth)
+            Reject("idle-player-or-age-mismatch");
+        if (reason is not null) throw new InvalidOperationException(reason);
+    }
+
+    internal void AfterDown()
+    {
+        try
+        {
+            down = inputTick();
+            if (down == pins.ExpectedInputTick) Reject("keydown-tick-unconfirmed");
+        }
+        catch (Exception) { Reject("keydown-tick-unavailable"); }
+        finally { phase = Phase.Held; }
+    }
+
+    internal void BeforeUp()
+    {
+        phase = Phase.Releasing;
+        try { if (inputTick() != down) Interference("input-before-release"); }
+        catch (Exception) { Reject("pre-release-tick-unavailable"); }
+    }
+
+    internal void AfterUp()
+    {
+        try
+        {
+            up = inputTick();
+            released = utcNow();
+            if (down is null || up == down || up == pins.ExpectedInputTick
+                || unchecked(up.Value - down.Value) > int.MaxValue || released <= sample.SampledAtUtc)
+                Reject("keyup-tick-unconfirmed");
+        }
+        catch (Exception) { Reject("release-tick-unavailable"); }
+        finally { phase = Phase.Released; }
+    }
+
+    internal Receipt Finish(bool completed, bool foreground)
+    {
+        inputs = null;
+        last = null;
+        Current(foreground);
+        if (!completed || phase != Phase.Released || down is null || up is null || released is null
+            || last != up || inputs is not { Length: 0 })
+            Reject("pulse-unconfirmed");
+        return new(reason is null ? "completed" : "halted", reason, stopped, external,
+            pins.ExpectedInputTick, down, up, released, last, sample.SampledAtUtc,
+            sample.PlayerKey.ToString(CultureInfo.InvariantCulture),
+            sample.TargetKey.ToString(CultureInfo.InvariantCulture), sample.Health, sample.MaximumHealth,
+            sample.Combat, pins.OwnerPid, pins.OwnerStartTicks, pins.StopFile, inputs);
+    }
+}

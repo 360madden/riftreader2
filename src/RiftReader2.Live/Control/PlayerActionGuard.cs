@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using RiftReader2.Application;
 using RiftReader2.Domain;
 
 namespace RiftReader2.Live.Control;
@@ -28,8 +29,25 @@ internal static class PlayerActionGuard
         const string build = CurrentBuildPlayerLookup.Build1182Sha256;
         await using var lease = await NativeReadFileLease.AcquireAsync(pid, startTicks, build, Limit, token);
         await using var session = await WindowsNativeMemorySession.OpenAsync(pid, startTicks, build, executable, token);
+        return await ReadInSessionAsync(session, pid, startTicks, playerKey, maximumHealth,
+            defending, token, started, elapsed);
+    }
+
+    // A move-key trace worker waits for Begin() while its caller borrows the
+    // exact same session. Do not open a second lease or race the trace reader.
+    internal static Task<PlayerActionObservation> ReadIdleInSessionAsync(
+        IReadOnlyNativeMemorySession session, int pid, long startTicks, ulong playerKey,
+        long maximumHealth, CancellationToken token) =>
+        ReadInSessionAsync(session, pid, startTicks, playerKey, maximumHealth,
+            false, token, DateTimeOffset.UtcNow, Stopwatch.StartNew());
+
+    private static async Task<PlayerActionObservation> ReadInSessionAsync(
+        IReadOnlyNativeMemorySession session, int pid, long startTicks, ulong playerKey, long maximumHealth,
+        bool defending, CancellationToken token, DateTimeOffset started, Stopwatch elapsed)
+    {
         var identity = session.Identity;
-        if (identity.ProcessId != pid || identity.ProcessStartUtcTicks != startTicks
+        if (pid <= 0 || startTicks <= 0 || playerKey == 0 || maximumHealth is <= 0 or > int.MaxValue
+            || identity.ProcessId != pid || identity.ProcessStartUtcTicks != startTicks
             || !CurrentBuildPlayerLookup.Is1182(identity.ExecutableSha256))
             throw new InvalidDataException("Player observation process changed.");
 

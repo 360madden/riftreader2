@@ -23,7 +23,7 @@ internal static class MoveKeyCommand
         bool Json, long? ExpectedStartTicks, string? ExpectedSha256, bool MeasureXyz,
         int XyzSettleMilliseconds, bool MeasureActorPose, int ActorPoseSettleMilliseconds = 0,
         bool ReleaseOnly = false, bool InspectOnly = false, long? ExpectedHwnd = null,
-        bool FocusOnly = false, bool TraceXyz = false);
+        bool FocusOnly = false, bool TraceXyz = false, MoveKeyInterlock.Pins? Interlock = null);
 
     // A timed envelope around the bounded input executor, NOT exact down/up
     // timestamps or proof that the RIFT game consumed the injected key.
@@ -217,6 +217,7 @@ internal static class MoveKeyCommand
     private const string Usage =
         "move-key --pid PID --key w[,e] [--hold-ms 1000] [--no-focus] [--execute] [--json] [--measure-xyz] [--trace-xyz] [--xyz-settle-ms 250] [--measure-actor-pose] [--actor-pose-settle-ms 500]"
         + " [--expect-start-ticks TICKS] [--expect-sha256 HASH] [--expect-hwnd HWND] [--release-only] [--inspect]"
+        + " [--interlock-stop-file ABSOLUTE --expect-input-tick UINT --owner-pid PID --owner-start-ticks TICKS --expect-player-key DECIMAL --max-health DECIMAL]"
         + " | move-key --focus-only --pid PID --expect-start-ticks TICKS --expect-sha256 HASH --expect-hwnd HWND [--json]";
 
     internal static long ParseWindowHandle(string value)
@@ -251,6 +252,7 @@ internal static class MoveKeyCommand
         long? expectedHwnd = null;
         string? expectedSha = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var interlock = new Dictionary<string, string>(StringComparer.Ordinal);
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -276,6 +278,10 @@ internal static class MoveKeyCommand
             var value = args[++i];
             switch (option)
             {
+                case "--interlock-stop-file" or "--expect-input-tick" or "--owner-pid"
+                    or "--owner-start-ticks" or "--expect-player-key" or "--max-health":
+                    interlock.Add(option, value);
+                    break;
                 case "--pid":
                     if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedPid)
                         || parsedPid <= 0)
@@ -354,8 +360,9 @@ internal static class MoveKeyCommand
             throw new InvalidDataException("--release-only requires one key, no hold and no movement measurements.");
         var result = new Options(pid.Value, keys, hold, focus, execute, json,
             expectedTicks, expectedSha, measureXyz, xyzSettleMilliseconds, measureActorPose, actorPoseSettleMilliseconds,
-            releaseOnly, inspectOnly, expectedHwnd, focusOnly, seen.Contains("--trace-xyz"));
-        if (result.TraceXyz)
+            releaseOnly, inspectOnly, expectedHwnd, focusOnly, seen.Contains("--trace-xyz"),
+            MoveKeyInterlock.Parse(interlock));
+        if (result.TraceXyz || result.Interlock is not null)
             ValidateMeasurementBuild(result, expectedSha ?? "");
         return result;
     }
@@ -420,6 +427,7 @@ internal static class MoveKeyCommand
     // opt the build into actor feedback, route execution or automatic focus.
     internal static void ValidateMeasurementBuild(Options options, string sha)
     {
+        MoveKeyInterlock.Validate(options, sha);
         if (options.TraceXyz && (!CurrentBuildPlayerLookup.Is1182(sha) || !options.MeasureXyz
             || !options.Json || options.XyzSettleMilliseconds is < 1 or > 2000
             || options.FocusOnly || options.ReleaseOnly || options.InspectOnly))
@@ -552,17 +560,28 @@ internal static class MoveKeyCommand
         if (otherInputs.Any())
             throw new InvalidOperationException("Desktop inputs already held: " + string.Join(", ", otherInputs));
         token.ThrowIfCancellationRequested();
+        using var supervisor = options.Interlock is { } ownerPins
+            ? CombatClickCommand.ExactProcess(ownerPins.OwnerPid, ownerPins.OwnerStartTicks, null) : null;
+        if (options.Interlock is { } pins)
+        {
+            if (pins.OwnerPid == Environment.ProcessId
+                || new DriveInfo(Path.GetPathRoot(pins.StopFile)!).DriveType != DriveType.Fixed
+                || MoveKeyInterlock.IsStopped(pins.StopFile))
+                throw new InvalidOperationException("Interlock owner or STOP file blocked movement.");
+            _ = supervisor!.SafeHandle; // Retain this exact process for the whole pulse.
+        }
         // An unavailable BEFORE capture blocks the pulse; an unavailable AFTER
         // capture never conceals a completed action or causes it to be repeated.
         // With tracing enabled, acquire once and let the worker take the required
         // before-sample. Every sample rechecks process identity under the same pin.
-        await using var lease = options.TraceXyz ? await NativeReadFileLease.AcquireAsync(
+        var sharedSession = options.TraceXyz || options.Interlock is not null;
+        await using var lease = sharedSession ? await NativeReadFileLease.AcquireAsync(
             options.Pid, startTicks, sha, TimeSpan.FromSeconds(1), token) : null;
-        await using var pin = options.TraceXyz ? await VerifiedNativeExecutablePin.OpenAsync(
+        await using var pin = sharedSession ? await VerifiedNativeExecutablePin.OpenAsync(
             path, sha, token) : null;
-        await using var session = options.TraceXyz ? await WindowsNativeMemorySession.OpenAsync(
+        await using var session = sharedSession ? await WindowsNativeMemorySession.OpenAsync(
             options.Pid, startTicks, sha, pin, token) : null;
-        await using var trace = session is null ? null : new MoveKeyXyzTrace(
+        await using var trace = !options.TraceXyz || session is null ? null : new MoveKeyXyzTrace(
             () => ReadXyzAsync(session, token), token);
         var before = trace is not null ? await trace.Before : options.MeasureXyz
             ? await CaptureXyzAsync(options.Pid, startTicks, sha, token) : null;
@@ -576,7 +595,18 @@ internal static class MoveKeyCommand
                 throw new InvalidOperationException("Desktop inputs held after native pre-capture.");
         }
         var keySendTimeline = new KeySendTimeline();
-        using var input = new KeyInput(WindowsControlDesktop.PinInputTarget(ready), keySendTimeline);
+        MoveKeyInterlock? interlock = null;
+        if (options.Interlock is { } request)
+        {
+            if (before is not null && before.UnitKey != request.PlayerKey.ToString(CultureInfo.InvariantCulture))
+                throw new InvalidDataException("XYZ before-sample player mismatch.");
+            var idle = await PlayerActionGuard.ReadIdleInSessionAsync(session!, options.Pid,
+                startTicks, request.PlayerKey, request.MaximumHealth, token);
+            interlock = new(request, options.Keys[0], idle, () => !supervisor!.HasExited,
+                () => MoveKeyInterlock.IsStopped(request.StopFile), WindowsControlDesktop.ReadPlayerActionInputs,
+                WindowsControlDesktop.LastInputTick, () => DateTimeOffset.UtcNow);
+        }
+        using var input = new KeyInput(WindowsControlDesktop.PinInputTarget(ready), keySendTimeline, interlock);
         var action = new ControlAction(options.Keys, options.HoldMilliseconds);
         trace?.Begin();
         var callStartedUtc = DateTimeOffset.UtcNow;
@@ -596,7 +626,8 @@ internal static class MoveKeyCommand
         {
             // Never extend an uncertain release or aborted target state with a
             // settling delay. No new key press is ever part of this observation.
-            if (options.XyzSettleMilliseconds > 0 && !MayTakeSettledXyz(result))
+            if (options.XyzSettleMilliseconds > 0 && (!MayTakeSettledXyz(result)
+                || interlock is not null && !input.IsTargetCurrent()))
             {
                 xyzFeedback = new XyzFeedback("unavailable-release-or-target-state", before,
                     null, null, null, false, null,
@@ -608,7 +639,20 @@ internal static class MoveKeyCommand
                 {
                     if (options.XyzSettleMilliseconds > 0)
                     {
-                        await Task.Delay(options.XyzSettleMilliseconds, token);
+                        if (interlock is null)
+                            await Task.Delay(options.XyzSettleMilliseconds, token);
+                        else
+                        {
+                            var settle = Stopwatch.StartNew();
+                            while (true)
+                            {
+                                var remaining = options.XyzSettleMilliseconds - settle.ElapsedMilliseconds;
+                                if (remaining <= 0) break;
+                                await Task.Delay((int)Math.Min(10, remaining), token);
+                                if (!input.IsTargetCurrent())
+                                    throw new InvalidOperationException("Movement interlock stopped settling.");
+                            }
+                        }
                         xyzSettleApplied = true;
                     }
                     if (trace is not null) await trace.StopAsync();
@@ -624,6 +668,8 @@ internal static class MoveKeyCommand
             }
         }
         if (trace is not null) await trace.StopAsync();
+        var interlockReceipt = interlock?.Finish(success, input.CheckForeground());
+        if (interlockReceipt is { Status: "halted" }) success = false;
         var traceReceipt = trace?.Summarize(success, keySendEvents, xyzFeedback);
         PoseFeedback? poseFeedback = null;
         var actorPoseSettleApplied = false;
@@ -695,7 +741,7 @@ internal static class MoveKeyCommand
             turnRateCandidate,
             result.Error,
             keyReleaseFallbacks = input.ReleaseFallbacks
-        }, traceReceipt);
+        }, traceReceipt, interlockReceipt);
         return success ? 0 : 2;
     }
 
@@ -861,10 +907,16 @@ internal static class MoveKeyCommand
     }
 
     internal sealed class KeyInput(
-        WindowsControlDesktop.PinnedInputTarget pinned, KeySendTimeline timeline)
+        WindowsControlDesktop.PinnedInputTarget pinned, KeySendTimeline timeline,
+        MoveKeyInterlock? interlock = null)
         : IControlInput, IDisposable
     {
-        public bool IsTargetCurrent() => pinned.IsCurrent();
+        internal bool CheckForeground()
+        {
+            try { return pinned.IsCurrent(); }
+            catch (Exception) when (interlock is not null) { return false; }
+        }
+        public bool IsTargetCurrent() => interlock?.Current(CheckForeground()) ?? pinned.IsCurrent();
         public int KeyDownAttempts { get; private set; }
         public int KeyDownInsertions { get; private set; }
         public List<object> ReleaseFallbacks { get; } = [];
@@ -873,18 +925,28 @@ internal static class MoveKeyCommand
         public void KeyDown(string key)
         {
             var releaseWindow = pinned.CaptureKeyReleaseWindow();
+            interlock?.BeforeDown(key, CheckForeground());
             if (!pinned.IsCurrent())
                 throw new InvalidOperationException("RIFT window lost identity or foreground before key down.");
             KeyDownAttempts++;
             timeline.Send(key, true, () => WindowsControlDesktop.SendKeys(key, true));
             lock (keyOwnershipGate) ownedDowns[key] = releaseWindow;
             KeyDownInsertions++;
+            interlock?.AfterDown();
         }
         // Never condition key-up on focus or process identity: release is unconditional.
         public void KeyUp(string key)
         {
+            // The bounded scope is armed before KeyDown and may invoke this
+            // even after a veto. Never release somebody else's unattempted key.
+            if (interlock is not null && KeyDownAttempts == 0) return;
             List<Exception> errors = [];
-            try { timeline.Send(key, false, () => WindowsControlDesktop.SendKeys(key, false)); }
+            interlock?.BeforeUp();
+            try
+            {
+                timeline.Send(key, false, () => WindowsControlDesktop.SendKeys(key, false));
+                interlock?.AfterUp();
+            }
             catch (Exception error) { errors.Add(error); }
             lock (keyOwnershipGate)
             {
@@ -908,20 +970,25 @@ internal static class MoveKeyCommand
         public void Dispose() => pinned.Dispose();
     }
 
-    internal static void Report(bool json, object result, MoveKeyXyzTrace.Receipt? trace = null) =>
-        Console.WriteLine(SerializeReceipt(json, result, trace));
+    internal static void Report(bool json, object result, MoveKeyXyzTrace.Receipt? trace = null,
+        MoveKeyInterlock.Receipt? interlock = null) =>
+        Console.WriteLine(SerializeReceipt(json, result, trace, interlock));
 
-    internal static string SerializeReceipt(bool json, object result, MoveKeyXyzTrace.Receipt? trace)
+    internal static string SerializeReceipt(bool json, object result, MoveKeyXyzTrace.Receipt? trace,
+        MoveKeyInterlock.Receipt? interlock = null)
     {
         var format = new JsonSerializerOptions
         {
             WriteIndented = !json,
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase
         };
-        if (trace is null)
+        if (trace is null && interlock is null)
             return JsonSerializer.Serialize(result, format);
         var receipt = JsonSerializer.SerializeToNode(result, format)!.AsObject();
-        receipt.Add("xyzTrace", JsonSerializer.SerializeToNode(trace, format));
+        if (trace is not null)
+            receipt.Add("xyzTrace", JsonSerializer.SerializeToNode(trace, format));
+        if (interlock is not null)
+            receipt.Add("interlock", JsonSerializer.SerializeToNode(interlock, format));
         return receipt.ToJsonString(format);
     }
 
