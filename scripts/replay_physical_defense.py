@@ -74,6 +74,14 @@ def digest(data):
 def _coverage(scope, expected):
     """A saved scope omits location. Check consistency and any supplied pin."""
     mode = scope["mode"]
+    if mode == "publisher-ring":
+        check(expected is None and set(scope) == {"mode", "slotCount", "slotBytes", "frameByteLimit",
+                                                   "frameSearchExhausted", "ringSearchExhausted"}
+              and integer(scope["slotCount"], 8, 8) and integer(scope["slotBytes"], 8, 8)
+              and integer(scope["frameByteLimit"], 8192, 8192)
+              and type(scope["frameSearchExhausted"]) is bool and type(scope["ringSearchExhausted"]) is bool,
+              "invalid-publisher-ring-scope")
+        return None
     seeds, bands = scope["discoveredBands"], scope["readableBands"]
     size = scope["bytesPerScan"]
     if mode in ("compact", "packed"):
@@ -105,6 +113,28 @@ def _coverage(scope, expected):
     return hint
 
 
+def _publisher_ring(row, previous):
+    """Only the selected slot has retained wire bytes. Audit rotation of all eight digests."""
+    info = row["acquisition"]
+    check(set(info) == {"hostReadStartedUtc", "hostReadCompletedUtc", "utcTimingScope",
+                        "elapsedMilliseconds", "selectedSequence", "scans", "scope",
+                        "matchingGenerations", "slotFrameSha256", "selectedSlot"},
+          "invalid-publisher-ring-acquisition")
+    slots, selected = info["slotFrameSha256"], info["selectedSlot"]
+    check(integer(row["sequence"], 8) and integer(info["matchingGenerations"], 8, 8)
+          and integer(selected, 0, 7) and selected == (row["sequence"]-1) % 8
+          and isinstance(slots, list) and len(slots) == 8
+          and all(isinstance(h, str) and len(h) == 64 and all(c in "0123456789ABCDEF" for c in h)
+                  for h in slots)
+          and len(set(slots)) == 8 and slots[selected] == row["wireSha256"],
+          "invalid-publisher-ring-slots")
+    if previous is not None:
+        old = previous["acquisition"]["slotFrameSha256"]
+        check(row["sequence"] == previous["sequence"]+1
+              and all((h != old[i]) == (i == selected) for i, h in enumerate(slots)),
+              "invalid-publisher-ring-rotation")
+
+
 def packets(rows, target, player, session, *, expected_coverage_sha256=None):
     _coverage(rows[0]["acquisition"]["scope"], expected_coverage_sha256)
     watch = CombatWatch(target, session, player)
@@ -129,18 +159,24 @@ def packets(rows, target, player, session, *, expected_coverage_sha256=None):
               and (not i or r["healthMax"] == observations[0][0]["healthMax"]),
               "gap-or-unsafe-observation")
         info = row["acquisition"]
+        scope = info["scope"]
+        check(_json(scope) == _json(rows[0]["acquisition"]["scope"]), "bad-acquisition")
+        if scope["mode"] == "publisher-ring":
+            _publisher_ring(row, rows[i-1] if i else None)
+            check(len(wire) <= scope["frameByteLimit"], "bad-acquisition")
+        else:
+            check(integer(info["matchingBands"], 1, scope["readableBands"])
+                  and (scope["mode"] == "discovered" or scope["bytesPerScan"] >= len(wire)),
+                  "bad-acquisition")
         a, b = number(row["startedAt"]), number(row["sampledAt"])
         begin, end = (ticks(info[k]) for k in ("hostReadStartedUtc", "hostReadCompletedUtc"))
         elapsed = number(info["elapsedMilliseconds"])/1000
-        scope = info["scope"]
         check(0 < elapsed <= b-a <= source.MAX_SECONDS and 0 < end-begin <= source.MAX_SECONDS*T
               and abs((end-begin)-elapsed*T) <= SLACK
               and info["utcTimingScope"] == "host-read-window-not-lua-production-time"
               and integer(info["selectedSequence"]) and info["selectedSequence"] == f["sequence"]
-              and integer(info["scans"], 1, 32) and integer(info["matchingGenerations"], 1, source.MAX_MARKERS)
-              and _json(scope) == _json(rows[0]["acquisition"]["scope"])
-              and integer(info["matchingBands"], 1, scope["readableBands"])
-              and (scope["mode"] == "discovered" or scope["bytesPerScan"] >= len(wire)), "bad-acquisition")
+              and integer(info["scans"], 1, 32) and integer(info["matchingGenerations"], 1, source.MAX_MARKERS),
+              "bad-acquisition")
         low, high = end-round(b*T), begin-round(a*T)
         lower, upper = (max(lower, low), min(upper, high)) if i else (low, high)
         check(lower-upper <= SLACK, "inconsistent-utc-clock")

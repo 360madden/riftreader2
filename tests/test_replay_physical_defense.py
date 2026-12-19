@@ -520,6 +520,74 @@ class ReplayTests(unittest.TestCase):
         self.rejected(self.rows[-1]["acquisition"]["scope"], coverageSha256="FA"*32, spanCount=True,
                       bytesPerScan=replay.source.MAX_SCOPE-1, mode="discovered")
 
+    def publisher_ring(self, *, first=8, encounter=False, count=2, **scope):
+        self.rows.clear()
+        self.doc["actions"].clear()
+        self.source.sparse_setup()
+        self.source.sequence = first-1
+        for _ in range(count):
+            self.push()
+        self.rows[0].update(baseline=True, telemetryReady=False)
+        if encounter:
+            self.encounter()
+        slots = [replay.digest(bytes([i])) for i in range(8)]
+        for row in self.rows:
+            i = (row["sequence"]-1) % 8
+            slots[i] = row["wireSha256"]
+            info = row["acquisition"]
+            del info["matchingBands"]
+            info.update(matchingGenerations=8, selectedSlot=i, slotFrameSha256=slots.copy(),
+                        scope=dict(mode="publisher-ring", slotCount=8, slotBytes=8, frameByteLimit=8192,
+                                   frameSearchExhausted=True, ringSearchExhausted=False))
+            info["scope"].update(scope)
+
+    def test_publisher_ring_wraps_and_retains_hazard_and_receipt_checks(self):
+        self.publisher_ring(count=11, encounter=True)
+        r = self.result()
+        self.assertTrue(r["hazards"] and r["hitCandidate"] and r["strikeReleased"])
+        self.assertFalse(r["movementAuthorized"] or r["coveragePinMatched"])
+        self.assertIsNone(r["coverageSha256"])
+        self.rejected(self.rows[-1], playerId=data.A, sampledAt=self.rows[-2]["sampledAt"])
+        self.rejected(self.doc, hazardous=False)
+        with self.assertRaises(ValueError):
+            replay.replay(self.root, expected_coverage_sha256="AF"*32)
+
+    def test_publisher_ring_scope_and_acquisition_are_exact(self):
+        self.publisher_ring(frameSearchExhausted=False, ringSearchExhausted=True)
+        self.assertEqual(self.result()["status"], "consistent")
+        for change in (dict(slotCount=9), dict(slotBytes=8.), dict(frameByteLimit=8191),
+                       dict(frameSearchExhausted=1), dict(ringSearchExhausted=0),
+                       dict(coverageSha256=None), dict(bytesPerScan=65536)):
+            self.publisher_ring(**change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.result()
+        self.publisher_ring()
+        info = self.rows[1]["acquisition"]
+        self.rejected(info["scope"], ringSearchExhausted=True)
+        self.rejected(info, matchingGenerations=7, selectedSlot=False)
+        for field in ("matchingBands", "coverageSha256"):
+            info[field] = None
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.result()
+            del info[field]
+        self.publisher_ring(first=7)
+        with self.assertRaises(ValueError):
+            self.result()
+
+    def test_publisher_ring_checks_all_slot_hashes_and_single_replacement(self):
+        self.publisher_ring()
+        before, after = (row["acquisition"] for row in self.rows)
+        slots = after["slotFrameSha256"]
+        self.rejected(after, selectedSlot=7, slotFrameSha256=slots[:7])
+        for value in (None, [None]*8, slots+[slots[0]], ["AF"*32]+slots[1:],
+                      [slots[0]]*8, slots[:1]+["FA"*32]+slots[2:],
+                      slots[:1]+[slots[1].lower()]+slots[2:]):
+            self.rejected(after, slotFrameSha256=value)
+        # On the 8 -> 9 transition slot zero is replaced. Its prior value is
+        # never selected, so only the baseline digest and rotation checks see it.
+        for old in ("ac"*32, "GG"*32, "A"*63, 1, slots[0], slots[1]):
+            self.rejected(before, slotFrameSha256=[old]+before["slotFrameSha256"][1:])
+
     def packed(self, **changes):
         scope = dict(mode="packed", discoveredBands=39, readableBands=64, adjacentBands=25,
                      discoveryExhausted=True, spanCount=11, bandBytes=1024*1024,
