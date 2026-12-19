@@ -128,6 +128,31 @@ class EncounterTests(unittest.TestCase):
         self.assertIsNone(self.w.hit)
         return decision
 
+    def check_spent_ready(self, reason):
+        # A real standby accepts only strike or close after its first ready.
+        with self.assertRaisesRegex(window.DefenseError, "^"+reason+"$"):
+            self.w.observe()
+        self.assertEqual(self.commands, ["ready 37 0"])
+        self.assertEqual(self.w.decision["action"], "halt")
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.during_ready = None
+        # Even if the caller catches that exception, a fresh, eligible attack
+        # must not lead to another ready request or a strike on the old one.
+        def reengage(frame):
+            if self.w.last.report["combat"] is not True:
+                frame["combatLatch"].update(engagementSequence=2, lastEngagementClock=frame["frameTime"])
+
+        self.push(incoming=True, edit=reengage)
+        with self.assertRaisesRegex(window.DefenseError, "^"+reason+"$"):
+            self.w.observe()
+        self.assertTrue(self.w.last.report["incoming"])
+        self.assertTrue(self.w.last.report["combat"])
+        self.assertEqual(self.w.decision["action"], "halt")
+        self.assertEqual(self.commands, ["ready 37 0"])
+        self.assertEqual(self.w.policy.attempts, 0)
+        self.assertIsNone(self.w.release)
+        self.assertIsNone(self.w.hit)
+
     def test_sweep_needs_post_release_barrier_and_later_fresh_group(self):
         self.push(incoming=True)
         self.during_strike = lambda: self.push(hit=True)
@@ -155,6 +180,19 @@ class EncounterTests(unittest.TestCase):
         self.push()
         self.push(incoming=True)
         self.assertEqual(self.check_strike()["attackSequence"], 1)
+
+    def test_incoming_on_hit_frame_retains_candidate_without_another_ready(self):
+        self.push(incoming=True)
+        self.check_strike()
+        for _ in range(2):  # in-flight read, then the first post-release read
+            self.push()
+            self.assertEqual(self.w.observe()["action"], "wait-hit")
+        self.push(incoming=True, hit=True)
+        self.assertEqual(self.w.observe()["reason"], "post-release-hit-candidate-with-incoming")
+        self.assertTrue(self.w.hit["candidate"])
+        self.assertFalse(self.w.hit["keyCausalityVerified"])
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.assertEqual(len(self.commands), 2)
 
     def test_attack_during_idle_receipt_revokes_motion(self):
         with self.assertRaisesRegex(window.DefenseError, "motion-interrupted"):
@@ -204,9 +242,7 @@ class EncounterTests(unittest.TestCase):
             self.w.observe()
         self.assertFalse(self.commands)
         self.push()
-        self.w.observe()
-        self.assertFalse(any(c.startswith("strike ") for c in self.commands))
-        self.assertIsNone(self.w.release)
+        self.check_spent_ready("spent-ready-incoming-expired")
 
     def test_hit_timeout_cannot_authorize_repetition(self):
         self.push(incoming=True)
@@ -240,21 +276,12 @@ class EncounterTests(unittest.TestCase):
     def test_inflight_combat_loss_vetoes_the_strike(self):
         self.push(incoming=True)
         self.during_ready = lambda: self.push(combat=False)
-        self.assertEqual(self.w.observe()["action"], "wait")
-        self.assertEqual(self.commands, ["ready 37 0"])
-        self.assertIsNone(self.w.release)
+        self.check_spent_ready("spent-ready-no-directed-incoming-damage")
 
-    def test_blocker_during_ready_requires_new_preflight(self):
+    def test_blocker_during_ready_ends_the_single_preflight(self):
         self.push(incoming=True)
         self.during_ready = lambda: self.push(edit=blocked)
-        self.assertEqual(self.w.observe()["action"], "wait")
-        self.assertEqual(self.commands, ["ready 37 0"])
-        self.during_ready = None
-        self.push()
-        self.assertEqual(self.w.observe()["action"], "wait-hit")
-        self.assertEqual(self.commands[0:2], ["ready 37 0"]*2)
-        self.assertEqual(len(self.commands), 3)
-        self.assertTrue(self.commands[2].startswith("strike "))
+        self.check_spent_ready("spent-ready-ability-blocked")
 
     def test_changed_target_during_preflight_vetoes_strike(self):
         def changed(frame):
