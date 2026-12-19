@@ -502,6 +502,14 @@ class RetainedTests(unittest.TestCase):
         self.assertEqual([s["stages"] for s in r["strips"]], [4, 4, 40])
         self.assertTrue(all(not s["stressedCenterlineShellClear"] for s in r["strips"]))
         self.assertEqual(r["motionOrdinals"], [337, 338, 339, 340, 341, 367, 368])
+        for strip, ordinal, limit in zip(r["strips"], (365, 360, 307),
+                                         (3.60303752, 11.47956180, 5.90582631), strict=True):
+            anchors = strip["obstacles"]["anchorRadii"]
+            self.assertEqual((anchors["pointPlacements"], anchors["motionPlacements"],
+                              anchors["remainingPlacements"]), (311, 7, 304))
+            self.assertEqual(anchors["closestId"].split()[0], f"world_7168_2816.cdr|{ordinal}")
+            self.assertAlmostEqual(anchors["radiusExclusive"], limit)
+            self.assertFalse(anchors["anchorExtentsVerified"])
         for n in r["motionOrdinals"]:
             name = f"motion{n}"
             self.assertTrue(r[name]["marginProved"])
@@ -532,6 +540,9 @@ class RetainedTests(unittest.TestCase):
         self.assertEqual(len(report["seamDetour"]["guides"]), 11)
         self.assertEqual(report["tangentModel"]["gapY"], 0.)
         self.assertAlmostEqual(report["distanceXZ"], 208.085034, places=5)
+        for strip in report["strips"]:
+            anchors = strip["obstacles"]["anchorRadii"]
+            self.assertEqual((anchors["remainingPlacements"], anchors["motionPlacements"]), (311, 0))
         for n, gap, size in ((367, .53358949578, 296), (368, .77611788937, 332)):
             name = f"motion{n}"
             self.assertAlmostEqual(report[name]["minimumGap"], gap)

@@ -19,6 +19,7 @@ from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import Position, planar_distance
 from scripts.physical_position_terrain import OFFSET, REFERENCE
 from scripts.verify_navigation_sweep import _cross, _sub, read_mesh, player_support_sweep
+from scripts.waypoint_bridge_anchors import anchor_radii
 from scripts.waypoint_bridge_contact_calibration import FloorContact, MARGIN as CONTACT_MARGIN
 from scripts.waypoint_bridge_floor import strip_projection
 from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL
@@ -243,7 +244,7 @@ def _motion_gap(line, slope, boxes, *, transverse=None):
                 comparisons=pieces*len(boxes), marginProved=best > MARGIN)
 
 
-def _obstacles(line, corners, slope, rows, meshes, obstacles, boxes):
+def _obstacles(line, corners, slope, rows, meshes, obstacles, boxes, *, motions=()):
     """Check a tall capsule anywhere over the full strip, including each ramp."""
     arc, extra = _tall_arc(line, slope)
     low = min(p[1] for p in arc)-.200001-extra
@@ -276,7 +277,8 @@ def _obstacles(line, corners, slope, rows, meshes, obstacles, boxes):
                         tracking_error=OBSTACLE_SHELL)
     _require(sweep["suppliedSurfaceMarginProved"], "unresolved non-support obstacle")
     return dict(triangles=len(faces), triangleGap=sweep["approximateLowerBound"],
-                minimumBoxGap=min(r["gap"] for r in nearest.values()), nearest=nearest)
+                minimumBoxGap=min(r["gap"] for r in nearest.values()), nearest=nearest,
+                anchorRadii=anchor_radii(rows, corners, low, high, tested=motions))
 
 
 class _Lane(TerrainFeedback):
@@ -329,9 +331,9 @@ def _strip(sources, start, end, count):
     raw = profile(span, floor, offset=0.)
     _require(raw["maxJump"] == 0 and raw["maxSlopeDegrees"] <= grade["maximumDegrees"],
              "unexpected grade or discontinuity")
-    obstacles = _obstacles(raw["pointsXYZ"], corners, slope, sources["rows"], sources["meshes"],
-                           sources["obstacles"], sources["boxes"])
     motions = [f"motion{n}" for n in TRACKS if f"motion{n}" in sources]
+    obstacles = _obstacles(raw["pointsXYZ"], corners, slope, sources["rows"], sources["meshes"],
+                           sources["obstacles"], sources["boxes"], motions=motions)
     if motions:
         cross = _transverse(floor, grade, start, end)
         for name in motions:
