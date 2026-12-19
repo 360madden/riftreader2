@@ -169,6 +169,103 @@ class MotionTerrainTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "release"):
             terrain.compare(self.floor, self.pin, pulse=self.path)
 
+    def traced(self):
+        self.mesh("v 0 2.94 10\nv 20 2.94 10\nv 10 2.94 30\nf 1 2 3\n")
+        doc = timed_receipt()
+        doc.update(executableSha256=terrain.BUILD_1182, holdMilliseconds=100, observedMilliseconds=108.2,
+                   xyzSettleApplied=True, xyzSettleMilliseconds=350, focusAttempt=None)
+        doc["inputCallTiming"].update(monotonicElapsedMilliseconds=120, executorObservedMilliseconds=108.2)
+        doc["keyHoldWindows"][0].update(minimumMillisecondsCandidate=99,
+                                       maximumMillisecondsCandidate=101,
+                                       midpointMillisecondsCandidate=100)
+        doc["xyzFeedback"]["afterXYZ"].update(x=9.5, z=20.)
+        doc["xyzFeedback"].update(deltaXYZ=dict(x=-.5, y=0., z=0.), planarDisplacementCandidate=.5)
+        doc = json.loads(json.dumps(doc).replace("05.6", "05.3"))
+
+        def row(start, end, x, phase):
+            return dict(startedAtUtc=f"2026-11-11T14:54:05.{start}Z",
+                        completedAtUtc=f"2026-11-11T14:54:05.{end}Z",
+                        unitKey="42", x=x, y=3, z=20, phase=phase)
+
+        doc["xyzTrace"] = dict(schema="rr2.move-key-xyz-trace/1", status="candidate", reason=None,
+                               gameResponseVerified=False,
+                               samples=[row(201, 213, 10, "other"),
+                                        row(250, 266, 9.7, "held"),
+                                        row(350, 366, 9.55, "settling")])
+        return doc
+
+    def check_trace(self, doc):
+        self.path.write_text(json.dumps(doc))
+        return terrain.compare(self.floor, self.pin, pulse=self.path, trace_xyz=True)
+
+    def test_trace_replays_all_samples_and_retains_endpoint_only_mode(self):
+        doc = self.traced()
+        r = self.check_trace(doc)
+        self.assertTrue(r["comparisonPassed"])
+        self.assertEqual(r["sampleCount"], 5)
+        self.assertEqual(r["xyzTrace"]["phaseCounts"], dict(held=1, settling=1, other=1))
+        self.assertEqual(r["xyzTrace"]["heldIntermediateCount"], 1)
+        self.assertAlmostEqual(r["samples"][2]["projectedProgressXZ"], .3)
+        self.assertTrue(r["STOP"])
+        self.assertFalse(r["executionEligible"])
+        doc["xyzTrace"]["samples"][-1]["y"] += .04
+        self.assertFalse(self.check_trace(doc)["comparisonPassed"])
+        endpoints = terrain.compare(self.floor, self.pin, pulse=self.path)
+        self.assertTrue(endpoints["comparisonPassed"])
+        self.assertNotIn("xyzTrace", endpoints)
+        self.assertEqual(endpoints["sampleCount"], 2)
+
+    def test_settling_only_or_held_near_endpoints_does_not_prove_a_held_intermediate(self):
+        for change in (dict(phase="other"), dict(x=10), dict(x=9.51), dict(x=9.4), dict(x=10.1)):
+            doc = self.traced()
+            doc["xyzTrace"]["samples"][1].update(change)
+            result = self.check_trace(doc)
+            self.assertTrue(result["allDisksWithinReference"])
+            self.assertFalse(result["comparisonPassed"])
+            self.assertEqual(result["xyzTrace"]["heldIntermediateCount"], 0)
+
+    def test_trace_requires_valid_schema_release_build_and_measured_timing(self):
+        for change in (dict(schema="unknown"), dict(status="unavailable"), dict(reason="owner changed"),
+                       dict(samples=[]), dict(gameResponseVerified=True), dict(samples=[{}]*31)):
+            doc = self.traced()
+            doc["xyzTrace"].update(change)
+            with self.assertRaises(ValueError):
+                self.check_trace(doc)
+        for change in (dict(executableSha256="A"*64), dict(xyzSettleApplied=False), dict(xyzTrace=None),
+                       dict(keySendEvents=[]), dict(releaseSucceeded=False), dict(focusAttempt={})):
+            with self.assertRaises(ValueError):
+                self.check_trace(dict(self.traced(), **change))
+
+    def test_trace_requires_same_unit_valid_xyz_and_strictly_ordered_phases(self):
+        for idx, change in ((1, dict(unitKey="12")), (1, dict(x=True)), (1, dict(phase="unknown")),
+                            (0, dict(phase="held")), (1, dict(phase="settling")),
+                            (1, dict(completedAtUtc="2026-11-11T14:54:05.3050000Z")),
+                            (2, dict(completedAtUtc="2026-11-11T14:54:05.800Z")),
+                            (0, dict(startedAtUtc="2026-11-11T14:54:05.110Z")),
+                            (1, dict(startedAtUtc="2026-11-11T14:54:05.213Z"))):
+            doc = self.traced()
+            doc["xyzTrace"]["samples"][idx].update(change)
+            with self.assertRaises(ValueError):
+                self.check_trace(doc)
+        doc = self.traced()
+        doc["xyzTrace"]["samples"][1].update(completedAtUtc="2026-11-11T14:54:05.3049999Z")
+        self.assertTrue(self.check_trace(doc)["comparisonPassed"])
+
+    def test_trace_cli_distinguishes_absent_unproven_and_verified(self):
+        args = [str(self.floor), "--mesh-sha256", self.pin, "--native", str(self.path), "--trace-xyz"]
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            self.assertEqual(terrain.main(args), 2)
+            doc = self.traced()
+            args[2:4] = [self.pin, "--pulse"]
+            self.path.write_text(json.dumps(doc))
+            self.assertEqual(terrain.main(args), 0)
+            del doc["xyzTrace"]["samples"][1]
+            self.path.write_text(json.dumps(doc))
+            self.assertEqual(terrain.main(args), 1)
+            del doc["xyzTrace"]
+            self.path.write_text(json.dumps(doc))
+            self.assertEqual(terrain.main(args), 2)
+
     def test_cli_distinguishes_fit_motion_and_invalid_sources(self):
         args = [str(self.floor), "--mesh-sha256", self.pin, "--native", str(self.path)]
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):

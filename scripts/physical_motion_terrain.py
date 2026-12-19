@@ -2,7 +2,8 @@
 
 Read-only replay. Exit 0 requires XZ separation beyond two modeled error radii,
 a height match over each sample disk and continuous support under the straight
-chords. Exit 1 is a diagnostic result and 2 indicates invalid evidence.
+chords. --trace-xyz also requires a distinct intermediate held sample.
+Exit 1 is a diagnostic result and 2 indicates invalid evidence.
 """
 from __future__ import annotations
 
@@ -23,11 +24,51 @@ from scripts.physical_move_key_calibration import from_helper_receipt
 from scripts.physical_position_terrain import OFFSET, RADIUS, compare_sample
 from scripts.physical_rift import _utc_tick_order_key as tick
 from scripts.physical_route_preview import _read_native
+from scripts.summarize_native_vitals_burst import BUILD_1182
 from scripts.verify_navigation_sweep import read_mesh
 from scripts.waypoint_surface_profile import profile
 
 
-def _observations(native, pair, pulse):
+def _trace_rows(doc, verified):
+    """Cross-check the helper's monotonic/UTC phase labels against serialized UTC."""
+    trace = doc.get("xyzTrace")
+    if (not isinstance(trace, dict) or trace.get("schema") != "rr2.move-key-xyz-trace/1"
+            or trace.get("status") != "candidate" or trace.get("gameResponseVerified") is not False
+            or "reason" not in trace or trace["reason"] is not None
+            or not isinstance(trace.get("samples"), list) or not 1 <= len(trace["samples"]) <= 30):
+        raise ValueError("missing or unavailable XYZ trace")
+    settle = doc.get("xyzSettleMilliseconds")
+    if (verified["gameBuildSha256"] != BUILD_1182 or not 20 <= doc["holdMilliseconds"] <= 300
+            or doc.get("focusAttempt") is not None or doc.get("xyzSettleApplied") is not True
+            or type(settle) is not int or not 1 <= settle <= 2000
+            or verified["holdMeasurementSource"] != "sendinput-keydown-keyup-bounded-midpoint"):
+        raise ValueError("invalid XYZ trace measurement or timing")
+    down, up = doc["keySendEvents"]
+    timing, fb = doc["inputCallTiming"], doc["xyzFeedback"]
+    held_start, held_end = tick(down["callCompletedAtUtc"]), tick(up["callStartedAtUtc"])
+    released = tick(up["callCompletedAtUtc"])
+    if not (tick(fb["beforeXYZ"]["completedAtUtc"]) <= tick(timing["startedAtUtc"])
+            <= tick(down["callStartedAtUtc"]) <= held_start < held_end <= released
+            <= tick(timing["completedAtUtc"]) <= tick(fb["afterXYZ"]["startedAtUtc"])):
+        raise ValueError("invalid XYZ trace event order")
+    for row in trace["samples"]:
+        if (not isinstance(row, dict) or row.get("unitKey") != verified["unitKey"]
+                or row.get("phase") not in ("held", "settling", "other")
+                or any(type(row.get(k)) not in (int, float) or not -1e7 <= row[k] <= 1e7
+                       for k in "xyz")):
+            raise ValueError("invalid XYZ trace sample or player")
+        start, end = tick(row["startedAtUtc"]), tick(row["completedAtUtc"])
+        # A straddling or otherwise ambiguous read stays "other" even when
+        # its UTC interval alone would appear eligible for a narrower phase.
+        if ((row["phase"] == "held" and not held_start < start < end < held_end)
+                or (row["phase"] == "settling" and not released < start < end)):
+            raise ValueError("inconsistent XYZ trace phase")
+    return trace["samples"]
+
+
+def _observations(native, pair, pulse, trace_xyz):
+    if type(trace_xyz) is not bool or (trace_xyz and pulse is None):
+        raise ValueError("--trace-xyz requires --pulse")
     if sum(value is not None for value in (native, pair, pulse)) != 1:
         raise ValueError("choose one capture type")
     if pulse is not None:
@@ -36,6 +77,8 @@ def _observations(native, pair, pulse):
         identity = {key: doc[key] for key in
                     ("machine", "processId", "processStartUtcTicks", "executableSha256")}
         samples = [doc["xyzFeedback"][side] for side in ("beforeXYZ", "afterXYZ")]
+        if trace_xyz:
+            samples[1:1] = _trace_rows(doc, verified)
         return (identity, verified["unitKey"], [dict(path=str(pulse), sha256=digest,
                 kind="move-key", key=verified["key"])], samples)
 
@@ -82,8 +125,27 @@ def _nearby(mesh, points):
     return [mesh[i] for i in selected], selected
 
 
-def compare(floor, mesh_sha256, *, native=None, pair=None, pulse=None):
-    identity, unit, sources, rows = _observations(native, pair, pulse)
+def _summarize_trace(samples, rows):
+    """Require projected progress between the endpoint disks, not just elapsed time."""
+    start, end = rows[0], rows[-1]
+    dx, dz = end["x"]-start["x"], end["z"]-start["z"]
+    distance = math.hypot(dx, dz)
+    counts = dict(held=0, settling=0, other=0)
+    intermediate = 0
+    for row, sample in zip(rows[1:-1], samples[1:-1]):
+        phase = row["phase"]
+        counts[phase] += 1
+        progress = ((row["x"]-start["x"])*dx + (row["z"]-start["z"])*dz) / distance
+        margin = 2*float(RADIUS)
+        distinct = phase == "held" and margin < progress < distance-margin
+        intermediate += int(distinct)
+        sample.update(phase=phase, projectedProgressXZ=progress, heldIntermediate=distinct)
+    return dict(phaseCounts=counts, heldIntermediateCount=intermediate,
+                scope="Helper phase labels checked against UTC. No exact game response timing or continuous trace.")
+
+
+def compare(floor, mesh_sha256, *, native=None, pair=None, pulse=None, trace_xyz=False):
+    identity, unit, sources, rows = _observations(native, pair, pulse, trace_xyz)
     if not 2 <= len(rows) <= 128:
         raise ValueError("expected 2..128 position observations")
     previous = None
@@ -96,6 +158,10 @@ def compare(floor, mesh_sha256, *, native=None, pair=None, pulse=None):
     result = compare_points(floor, mesh_sha256, points)
     for sample, row in zip(result["samples"], rows):
         sample.update(startedAtUtc=row["startedAtUtc"], completedAtUtc=row["completedAtUtc"])
+    if trace_xyz:
+        summary = _summarize_trace(result["samples"], rows)
+        result["xyzTrace"] = summary
+        result["comparisonPassed"] = result["comparisonPassed"] and summary["heldIntermediateCount"] > 0
     return dict(result, schema="rr2.motion-terrain/1", status="candidate-only",
                 identity=identity, unitKey=unit, sources=sources,
                 scope="Sampled cached XYZ and modeled chords only. No measured path between reads, "
@@ -150,6 +216,8 @@ def main(argv=None):
                         help="sample-current-position report, repeat in time order")
     source.add_argument("--pair", type=Path, help="manual-motion.json beside original source files")
     source.add_argument("--pulse", type=Path, help="move-key receipt with measured XYZ endpoints")
+    parser.add_argument("--trace-xyz", action="store_true",
+                        help="require and replay all XYZ trace samples inside the --pulse receipt")
     args = parser.parse_args(argv)
     try:
         result = compare(**vars(args))
