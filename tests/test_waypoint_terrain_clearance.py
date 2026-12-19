@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.waypoint_corridor import assemble, substitute
+from scripts.waypoint_corridor import assemble, select_strict, substitute
 from scripts.waypoint_terrain_clearance import review, sweep_track
 from tests.test_waypoint_corridor import replay, route
 
@@ -98,6 +98,26 @@ class TerrainClearanceTests(unittest.TestCase):
         self.assertEqual(r["unresolvedFaceIndices"], [400])
         self.assertEqual(r["unresolvedPairs"], 250)
         self.assertTrue(r["positiveSeparationProved"])
+
+
+class ChoiceTests(unittest.TestCase):
+    def test_no_burial_override_no_clear_candidate_and_shortest_clear_choice(self):
+        a, b = [0, .06, -1], [0, .06, 1]
+        original = dict(name="join", kind="modeled", source="fixture", sourceSha256="a"*64,
+                        pointsXYZ=[a, b])
+        doc = dict(route(), segments=[original])
+        longer = dict(original, sourceSha256="b"*64, pointsXYZ=[a, [1, .06, -1], [1, .06, 1], b])
+        buried = [(-.1, -.15, -.1), (.1, -.15, -.1), (0, -.15, .1)]
+        with TemporaryDirectory() as folder:
+            floor, bodies = Path(folder)/"floor.obj", Path(folder)/"obstacles.obj"
+            pin = obj(floor, [pad(0)])
+            for faces, expected in (([buried], "detour"), ([pad(-.15)], None), ([pad(-2)], "original")):
+                review = select_strict(doc, longer, floor=floor, floor_sha256=pin, terrain=floor,
+                                       terrain_sha256=pin, obstacles=bodies, obstacle_sha256=obj(bodies, faces))
+                self.assertEqual(review["selected"], expected)
+                self.assertTrue(review["STOP"])
+                self.assertFalse(review["executionEligible"])
+                self.assertTrue(review["candidates"][0]["evidence"]["terrainModelClear"])
 
 
 class EastTests(unittest.TestCase):

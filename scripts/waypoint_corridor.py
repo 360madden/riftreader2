@@ -114,6 +114,29 @@ def substitute(document, detour):
     raise ValueError("unknown detour section")
 
 
+def select_strict(document, detour, **geometry):
+    """Choose the shorter passing polyline for simulation on the same pinned meshes.
+
+    Keep support separation and the full obstacle margin mandatory. A buried
+    face can explain an unresolved margin but cannot make a route selectable.
+    Bad inputs abort comparison. A valid pair may have no qualifying route.
+    """
+    candidates = []
+    for name, candidate in (("original", document), ("detour", substitute(document, detour))):
+        trip = assemble(candidate)
+        evidence = review(trip["pointsXYZ"], **geometry)
+        passed = evidence["strictDistinctMarginProved"] and evidence["terrainModelClear"]
+        candidates.append(dict(name=name, lengthXYZ=trip["lengthXYZ"], pointCount=trip["pointCount"],
+                               passesGeometry=passed, evidence=evidence))
+    winner = min((row for row in candidates if row["passesGeometry"]),
+                 key=lambda row: row["lengthXYZ"], default=None)
+    return dict(schema="rr2.offline-choice/1", candidates=candidates,
+                selected=None if winner is None else winner["name"],
+                scope="Supplied polylines and triangle subsets only. No controller or cylinder proof.",
+                simulationOnly=True, navigationQualified=False, executionEligible=False,
+                worldCollisionVerified=False, STOP=True, inputSent=False)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("corridor", type=Path)
@@ -125,10 +148,22 @@ def main(argv=None):
     parser.add_argument("--detour", type=Path, help="replacement modeled section with identical XYZ endpoints")
     parser.add_argument("--terrain", type=Path, help="independently exported terrain-only subset of the floor")
     parser.add_argument("--terrain-sha256")
+    parser.add_argument("--select-strict", action="store_true",
+                        help="compare both original and detour using supplied heights, no floor projection")
     args = parser.parse_args(argv)
     try:
         doc, digest = _read_document(args.corridor, MAX_CANDIDATE_BYTES)
         detour_hash = None
+        if args.select_strict:
+            if (not all((args.detour, args.floor, args.mesh_sha256, args.obstacles, args.obstacle_sha256,
+                         args.terrain, args.terrain_sha256)) or args.offset is not None):
+                raise ValueError("strict selection requires detour, pinned floor, obstacles and terrain without offset")
+            detour, detour_hash = _read_document(args.detour, MAX_CANDIDATE_BYTES)
+            choice = select_strict(doc, detour, floor=args.floor, floor_sha256=args.mesh_sha256,
+                                   obstacles=args.obstacles, obstacle_sha256=args.obstacle_sha256,
+                                   terrain=args.terrain, terrain_sha256=args.terrain_sha256)
+            print(json.dumps(dict(choice, corridorSha256=digest, detourSha256=detour_hash), indent=2))
+            return 0 if choice["selected"] is not None else 1
         if args.detour:
             detour, detour_hash = _read_document(args.detour, MAX_CANDIDATE_BYTES)
             doc = substitute(doc, detour)
