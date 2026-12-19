@@ -123,20 +123,26 @@ def _grid(faces, low, high):
 
 
 def review(floor, references, origin, bearing, distance, *, lateral=.60, padding=1.10,
-           west_root: Path | None = None, seam_root: Path | None = None):
+           west_root: Path | None = None, seam_root: Path | None = None, watch_root: Path | None = None):
     """Return a stopped model for a rectangular envelope around one straight leg."""
     _number(distance, .05, 30)
     _number(padding, 0, 10)
     along = [-padding, distance+padding]
     corners = _corners(origin, bearing, along, lateral)
-    if seam_root is not None:
-        from scripts import waypoint_seam_reference as seam
-        if (west_root is not None or not isinstance(seam_root, Path)
-                or lateral != seam.LATERAL or padding != seam.PADDING or not .30 < distance <= 2.95):
-            raise ValueError("invalid seam guide or archive mode")
-        if Path(floor).absolute() != (seam_root/"seam-01/terrain.obj").absolute():
-            raise ValueError("expected pinned seam terrain path")
-        host, mesh_pin, evidence, obstacles = seam.SeamReference(seam_root).obstacles(references, corners)
+    if seam_root is not None or watch_root is not None:
+        from scripts.waypoint_local_course import LATERAL, PADDING
+        if (west_root is not None or (seam_root is not None and watch_root is not None)
+                or lateral != LATERAL or padding != PADDING or not .30 < distance <= 2.95):
+            raise ValueError("invalid guide or mixed archive modes")
+        if seam_root is not None:
+            from scripts import waypoint_seam_reference as seam
+            root, package, reader = seam_root, "seam-01", seam.SeamReference
+        else:
+            from scripts import waypoint_watch_reference as watch
+            root, package, reader = watch_root, "watch-01", watch.WatchReference
+        if not isinstance(root, Path) or Path(floor).absolute() != (root/package/"terrain.obj").absolute():
+            raise ValueError("expected pinned terrain path")
+        host, mesh_pin, evidence, obstacles = reader(root).obstacles(references, corners)
     elif west_root is None:
         host, mesh_pin, evidence, obstacles = _obstacles(references, corners)
     else:
@@ -199,6 +205,10 @@ def review(floor, references, origin, bearing, distance, *, lateral=.60, padding
         result["directSeamSha256"] = seam.INDEX
         result["scope"] += (" Four-tile seam uses direct West mesh and anchors, Watch mesh and East"
                             " bodies and anchors. Other classes retain transferred bounds.")
+    if watch_root is not None:
+        result["directWatchSha256"] = watch.INDEX
+        result["scope"] += (" Watch approach uses the seam's static objects plus direct Watch"
+                            " empty-component anchors and cylinders. No bridge or deck qualification.")
     return result
 
 
@@ -214,6 +224,7 @@ def main(argv=None):
     parser.add_argument("--padding", type=float, default=1.10, help="extra distance at each end")
     parser.add_argument("--west-root", type=Path, help="recheck pinned West meshes and anchors in this archive")
     parser.add_argument("--seam-root", type=Path, help="recheck the pinned four-tile seam in this archive")
+    parser.add_argument("--watch-root", type=Path, help="recheck the pinned Watch approach in this archive")
     try:
         result = review(**vars(parser.parse_args(argv)))
         print(json.dumps(result, allow_nan=False, indent=2))
