@@ -1,0 +1,291 @@
+"""Stopped replay of the two retained 19.1278-unit LEGION courses.
+
+Use only in a standalone simulator. Synthetic poses, time and key receipts feed
+the ordinary controller. No game process or input adapter is instantiated.
+Pose perturbations, midpoint delay and repeated speed are stress scenarios.
+They give neither absolute motion bounds nor permission to follow a course.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import astuple, dataclass
+from functools import lru_cache
+import json
+import math
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import waypoint_turn_sweep as sim
+from scripts.movement_controller import MovementError, MovementHalted, Position, planar_distance
+from scripts.waypoint_heading import heading_error
+from scripts.waypoint_local_course import LIMITS, LATERAL, PADDING, _heading
+from scripts.waypoint_navigation_candidate import _read_document, MAX_CANDIDATE_BYTES
+from scripts.waypoint_terrain_feedback import TerrainFeedback
+
+wp = sim.wp
+PINS = {
+    "straight": "EC847D98313FA1AFEDDB0B5C22150D9A7830236CDD496CD1CD03A6FAFF96E3D1",
+    "turn": "72278009F449E98375295DCC1992DCC16C644546275117D60DDF498354550CDE",
+}
+# Project lane-02 pulse 1 (fast) and 2 (low delay) onto -38.08023773 degrees.
+# The requested 150 ms plus observed midpoint delay is not an engine clock.
+FAST = (6.50278828, 16.62805, -.000208152)
+LOW_DELAY = (5.81635285, 3.6977, -.000501895)
+# navigation-live-02/turn-{03,04}/result.json. Signed displacement, requested
+# duration and midpoint duration. Cycle these D responses in observed order.
+RIGHT = ((-27.25045010770043, 150, 159.1894), (-26.64787262163668, 150, 156.70855),
+         (-26.903539748336357, 150, 163.11075), (-6.181346956940558, 34, 40.66055),
+         (-27.118315415224913, 150, 165.4796), (-28.36472954274393, 150, 163.8305),
+         (-21.650989301375603, 123, 130.35795))
+
+
+@dataclass(frozen=True)
+class Stress:
+    name: str
+    profile: tuple = sim.W_PROFILES[1]
+    phase: int = 0
+    y_bias: float = .010
+    yaw: float = 0.
+    z_axis: bool = False
+    cycle_d: bool = False
+
+
+CASES = (Stress("nominal"), Stress("low-delay", LOW_DELAY), Stress("fast", FAST),
+         Stress("slow", sim.W_PROFILES[3]), Stress("fast-positive", FAST, 1),
+         Stress("fast-negative", FAST, -1), Stress("drift", LOW_DELAY, 1, yaw=.08),
+         Stress("fast-z-positive", FAST, 1, z_axis=True),
+         Stress("fast-z-negative", FAST, -1, z_axis=True),
+         Stress("recent-d", cycle_d=True),
+         Stress("recent-d-fast", FAST, 1, y_bias=.01176, cycle_d=True),
+         Stress("recent-d-low-delay", LOW_DELAY, -1, y_bias=.01176, z_axis=True, cycle_d=True))
+CHALLENGES = (Stress("extra-travel", (sim.W_SEED*1200, 30., 0.)),
+              Stress("prediction-extreme", (sim.W_SEED*1300, 50., 0.)),
+              Stress("full-independent-y", FAST, 1, y_bias=.020327))
+
+
+def _require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def prepare(root, course, subdivisions):
+    _require(course in PINS and type(subdivisions) is int and 3 <= subdivisions <= 5,
+             "unknown course or segment count")
+    data, digest = _read_document(root/"long-corridor"/f"course-{course}-01.json", MAX_CANDIDATE_BYTES)
+    _require(digest == PINS[course] and data["modelPassed"] and all(data[k] is v for k, v in LIMITS.items()),
+             "changed or unstopped course")
+    floor = root/"livecheck-position-01/terrain-6912-3072.obj"
+    refs = [(root/"livecheck-archive-02"/name, pin)
+            for name, pin in zip(("local-square.json", "local-out.json"), data["referenceSha256"])]
+    legs = []
+    origin = Position(*data["origin"])
+    for end in (data["via"], data["terminalXYZ"]):
+        dx, dz = end[0]-origin.x, end[2]-origin.z
+        length = math.hypot(dx, dz)/subdivisions
+        angle = _heading(dx, dz)
+        for _ in range(subdivisions):
+            guard = TerrainFeedback(floor, refs, origin, angle, length, lateral=LATERAL, padding=PADDING)
+            _require(guard.model["meshSha256"] == data["meshSha256"], "terrain changed")
+            # The same rectangle and fixed faces serve the opposite direction.
+            guard.check = lru_cache(maxsize=4096)(guard.check)
+            guard.sample = lru_cache(maxsize=4096)(guard.sample)
+            goal = guard.goal(length)
+            guard.check(origin)
+            guard.check(goal)
+            legs.append((origin, goal, guard))
+            origin = goal
+        _require(math.dist((origin.x, origin.z), end[::2]) < 1e-7, "missed junction")
+    return data, legs
+
+
+class CourseModel(sim.LaneModel):
+    def __init__(self, origin, heading, stress):
+        super().__init__(heading, stress.profile, None, stress.yaw, 0.)
+        self.x, self.z = origin.x, origin.z
+        self.stress = stress
+        self.phase = stress.phase
+        self.maxima = dict(startDistance=0., lateral=0., heightBound=0., observedStepY=0.,
+                           predictedTravel=0., peakDrift=0., pulseOvershoot=0., arrivalXZ=0.,
+                           heldEndpointXZ=0., legSeconds=0., actualTravel=0.)
+        self.latest = self.step = None
+        self.stage = "initial"
+        self.turn_index = 0
+
+    def peak(self, key, value):
+        self.maxima[key] = max(self.maxima[key], value)
+
+    def point(self, x, z):
+        return Position(x, self.guard.sample(x, z), z)
+
+    def read(self):
+        self.clock.sleep(self.read_seconds)
+        point = self.point(self.x, self.z)
+        # Alternate bounded independent read errors, including at rest.
+        phase = self.phase
+        self.phase = -phase
+        dx, dz = (0., .010) if self.stress.z_axis else (.010, 0.)
+        obs = Position(point.x+dx*phase, point.y+self.stress.y_bias*phase, point.z+dz*phase)
+        check = self.guard.check(obs)
+        self.peak("heightBound", check["heightBound"])
+        self.peak("lateral", abs(check["lateral"]))
+        self.latest = wp.Snapshot(obs, heading_error(self.bearing+.1*phase, 0),
+                                  self.clock.monotonic(), "offline")
+        if self.step is not None:
+            self.peak("observedStepY", abs(obs.y-self.step.y))
+            self.step = None
+            _require(wp.spatial_distance(point, obs) < .020, "helper vs facing")
+        return self.latest
+
+    def begin(self, stage, target):
+        self.stage, self.target = stage, target
+        self.started, self.initial = self.clock.monotonic(), len(self.keys)
+        return wp.TripBudget(self.started)
+
+    def pulse(self, action, *, focus):
+        before = self.latest
+        used = len(self.keys)-self.initial
+        angle = abs(heading_error(self.target, before.bearing))
+        _require(used < 5 and self.clock.monotonic()-self.started < (16 if self.stage == "turn" else 15),
+                 "local pulse or time limit")
+        if action.key != "w":
+            _require(angle <= 100 if self.stage == "turn" else angle <= 35 and used < 2, "turn limit")
+            if self.stress.cycle_d and action.key == "d":
+                degrees, requested, midpoint = RIGHT[self.turn_index % len(RIGHT)]
+                self.turn_index += 1
+                start, self.delay = self.bearing, midpoint-requested
+                receipt = super().pulse(action, focus=focus)
+                self.delay = None
+                self.bearing = heading_error(start+degrees*receipt["observedMilliseconds"]/midpoint, 0)
+                return receipt
+            return super().pulse(action, focus=focus)
+        _require(self.stage == "leg" and angle <= 4, "translation heading")
+        estimate = self.guard.predict(before.position, self.goal, action, self.calibrations(before)["w"])
+        self.peak("predictedTravel", estimate["maxTravel"])
+        x, z = self.x, self.z
+        self.step = before.position
+        receipt = super().pulse(action, focus=focus)
+        pts = [self.point(x, z), self.point((x+self.x)/2, (z+self.z)/2), self.point(self.x, self.z)]
+        self.peak("actualTravel", planar_distance(pts[0], pts[-1]))
+        checked = self.guard.trace(before.position, self.goal, pts, leg_start=self.anchor,
+                                   max_travel=estimate["maxTravel"])
+        self.peak("pulseOvershoot", checked["overshoot"])
+        self.peak("heightBound", checked["maxHeightBound"])
+        self.peak("lateral", checked["maxLateral"])
+        return receipt
+
+    def settle(self):
+        check = wp.verify_stopped_pose(self)
+        _require(check["status"] == "pass", check.get("reason", "unsettled"))
+        self.peak("peakDrift", check["xyzDrift"])
+        if self.stage == "leg":
+            for pose in check["samples"]:
+                distance = planar_distance(Position(**pose["position"]), self.goal)
+                self.peak("heldEndpointXZ", distance)
+                _require(distance+sim.BOUNDS.horizontal_error <= .30, "endpoint left arrival disk")
+
+    def turn(self, goal):
+        # Split a reversal at a stationary midpoint, recomputing from current
+        # observations. No 180-degree dispatch under a 100-degree stage cap.
+        stages = []
+        for parts in (2, 1):
+            current = wp.read_stationary(self, self.clock)
+            desired = _heading(goal.x-current.position.x, goal.z-current.position.z)
+            angle = heading_error(desired, current.bearing)/parts
+            _require(abs(angle) <= 100, "standalone heading limit")
+            target = heading_error(current.bearing+angle, 0)
+            budget = self.begin("turn", target)
+            wp.align_heading(self, target, current, self.clock, self.clock, budget,
+                             lambda _: None, focus=False)
+            self.settle()
+            stages.append(dict(target=target, pulses=budget.pulses))
+        return stages
+
+    def leg(self, goal):
+        self.stage = "preflight"
+        current = wp.read_stationary(self, self.clock)
+        self.anchor, self.goal = current.position, goal
+        distance = planar_distance(self.anchor, goal)
+        self.peak("startDistance", distance)
+        _require(.30 < distance <= 3.25, "local distance limit")
+        target = _heading(goal.x-self.anchor.x, goal.z-self.anchor.z)
+        _require(abs(heading_error(target, current.bearing)) <= 35, "heading scope")
+        row = wp.run_leg(self, goal.x, goal.z, self.clock, focus=False, reservation=self.clock,
+                         budget=self.begin("leg", target), face_waypoints=True, goal_y=goal.y,
+                         arrival_bounds=sim.BOUNDS)
+        self.peak("legSeconds", row["elapsedSeconds"])
+        self.settle()
+        error = math.hypot(goal.x-self.x, goal.z-self.z)
+        self.peak("arrivalXZ", error)
+        _require(error <= .30 and row["allPulsesReleased"], "missed true arrival")
+        return dict(actualError=error, reportedError=row["distance"], pulses=row["pulses"],
+                    turnPulses=row["turnPulses"], endpointXYZ=astuple(self.point(self.x, self.z)))
+
+
+def trial(legs, heading, stress):
+    _require(bool(legs) and all(a[1] == b[0] for a, b in zip(legs, legs[1:])), "broken course")
+    stops, turns = [], []
+    route = legs + [(b, a, g) for a, b, g in reversed(legs)]
+    with patch.object(wp, "time", sim.Clock()):
+        model = CourseModel(legs[0][0], heading, stress)
+        reason = None
+        for idx, (_, goal, guard) in enumerate(route):
+            model.guard = guard
+            try:
+                if idx in (0, len(legs)):
+                    turns.append(model.turn(goal))
+                stops.append(model.leg(goal))
+            except (wp.WaypointError, MovementHalted, MovementError, ValueError) as exc:
+                reason = str(exc)
+                break
+        return dict(name=stress.name, completed=len(stops), legs=stops, reversals=turns,
+                    stopReason=reason, stoppedStage=model.stage if reason else None,
+                    stoppedLeg=idx+1 if reason else None, keys="".join(model.keys),
+                    stopGoalXYZ=astuple(goal) if reason else None,
+                    finalXYZ=astuple(model.point(model.x, model.z)), maxima=model.maxima)
+
+
+def review(root, course, subdivisions):
+    data, legs = prepare(Path(root), course, subdivisions)
+    cases = CASES+CHALLENGES
+    results = [trial(legs, data["suppliedHeading"], case) for case in cases]
+    return dict(schema="rr2.local-course-replay/1", courseSha256=PINS[course], course=course,
+                subdivisionsPerSection=subdivisions, legsEachWay=len(legs),
+                guideXYZ=[astuple(p) for _, p, _ in legs], oneWayXZ=data["oneWayXZ"],
+                minimumGrade=data["minimumGrade"]["grade"], maximumGrade=data["maximumGrade"]["grade"],
+                suppliedOriginXYZ=data["origin"], suppliedHeading=data["suppliedHeading"],
+                bendDegrees=data["bendDegrees"],
+                stressProfiles=[vars(case) for case in cases],
+                measuredResponseTrials=len(CASES),
+                measuredResponseCompleted=sum(r["stopReason"] is None for r in results[:len(CASES)]),
+                independentChallenges=[case.name for case in CHALLENGES],
+                obstacleLower=min(g.model["minimumObstacleXZ"] for _, _, g in legs),
+                floorLower=min(g.model["modeledFloorLowerBound"] for _, _, g in legs),
+                completed=sum(r["stopReason"] is None for r in results), results=results,
+                scope="Simulated bidirectional feedback only. Nonzero phase alternates .010 X or Z, "
+                      "signed Y and .1 degree heading read errors. Movement samples include midpoint "
+                      "and settled endpoint without a release-tail model. No hostile review, physical "
+                      "timing bound, terrain contact or input authority.",
+                **LIMITS)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("course", choices=PINS)
+    parser.add_argument("--subdivisions", type=int, choices=(3, 4, 5), default=4)
+    try:
+        args = parser.parse_args(argv)
+        result = review(args.root, args.course, args.subdivisions)
+        print(json.dumps(result, allow_nan=False, indent=2))
+        return int(result["completed"] != len(result["results"]))
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+        print("Invalid local replay:", exc, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
