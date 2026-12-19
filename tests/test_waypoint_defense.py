@@ -21,6 +21,7 @@ class DefenseTests(unittest.TestCase):
         self.attacks = []
         self.events = []
         self.marker = None
+        self.released_at = self.attack_ticks = None
         self.transition = None
 
     def native(self, sent=False, **changes):
@@ -32,14 +33,14 @@ class DefenseTests(unittest.TestCase):
                     playerKey=str(int(PLAYER[1:],16)), selectedTargetKeyBefore="0", health=100,
                     maximumHealth=100, combat=True, sampledAtUtc=self.utc(.1 if sent else .05).isoformat(),
                     inputSent=sent, keyDownInserted=sent, releaseSucceeded=True, desktopInputsDown=[],
-                    holdMilliseconds=40, responseVerified=False)
+                    holdMilliseconds=40, responseVerified=False, attackTicks=self.attack_ticks if sent else None)
         return dict(data, **changes)
 
     def utc(self, delay):
         return UTC + timedelta(seconds=self.clock + delay)
 
     def read(self, *, combat=True, incoming=False, hit=False, hp=100, delay=.25, edit=None,
-             forge=None, age=0., change_hit=None, host_lag=0.):
+             forge=None, age=0., change_hit=None, host_lag=0., read_time=.01, pending=False):
         self.clock += delay
         self.sequence += 1
         if incoming:
@@ -66,20 +67,27 @@ class DefenseTests(unittest.TestCase):
         if edit:
             edit(frame)
         report = self.w.observe(wire(frame), target=TARGET)
+        sampled = self.clock+host_lag
+        started = sampled-read_time if read_time is not None else None
         evidence = self.w.hits(self.marker, ability_id=ABILITY) if self.marker else None
+        if self.released_at is not None and started is not None and started > self.released_at:
+            self.marker = self.w.mark()
+            self.released_at = None
         if change_hit:
             change_hit(evidence)
         if forge:
             forge(report)
-        answer = self.p.update(report, frame, sampled_at=self.clock+host_lag,
-                               now=self.clock+host_lag+age, hit=evidence)
+        answer = self.p.update(report, frame, sampled_at=sampled, started_at=started,
+                               now=sampled+age, hit=evidence, preflight_pending=pending)
         if answer["action"] != "wait-hit":
             self.marker = None
         self.assertFalse(answer["inputSent"] or answer["executionEligible"] or answer["automaticResume"])
         return answer["action"]
 
     def release(self, **changes):
-        return self.p.released(self.native(**changes), now=self.clock+.08, utc_now=self.utc(.08))
+        decision = self.p.released(self.native(**changes), now=self.clock+.08, utc_now=self.utc(.08))
+        self.attack_ticks = decision.get("attackTicksCandidate")
+        return decision
 
     def onset(self, **changes):
         self.assertEqual(self.read(combat=False), "watch")
@@ -92,7 +100,7 @@ class DefenseTests(unittest.TestCase):
                          ("4", ABILITY, 40))
         result = self.p.receipt(self.native(True), now=self.clock+.15, utc_now=self.utc(.15))
         self.assertEqual(result["action"], "wait-hit", result)
-        self.marker = self.w.mark()
+        self.released_at = self.clock+.15
 
     def test_historical_attack_or_only_hp_or_combat_never_initiates(self):
         self.assertEqual(self.read(incoming=True), "release-motion")
@@ -174,6 +182,7 @@ class DefenseTests(unittest.TestCase):
         self.setUp()
         self.onset()
         self.strike()
+        self.assertEqual(self.read(), "wait-hit")
         self.assertEqual(self.read(change_hit=lambda h: h.update(candidate=True)), "halt")
         self.setUp()
         self.onset()
@@ -187,6 +196,7 @@ class DefenseTests(unittest.TestCase):
         # Still inside 600 ms but from before the attack observation.
         self.assertEqual(self.release(sampledAtUtc=self.utc(-.02).isoformat())["action"], "halt")
         for changes in (dict(selectedTargetKeyBefore="7"),
+                        dict(attackTicks=None), dict(attackTicks=42), dict(attackTicks=True),
                         dict(sampledAtUtc=self.utc(.06).isoformat())):
             self.setUp()
             self.onset()
@@ -194,10 +204,75 @@ class DefenseTests(unittest.TestCase):
             result = self.p.receipt(self.native(True, **changes), now=self.clock+.15, utc_now=self.utc(.15))
             self.assertEqual(result["action"], "halt")
 
-    def test_pre_release_frame_cannot_confirm_a_hit(self):
+    def test_drain_queued_and_straddling_frames_without_attributing_hits(self):
         self.onset()
         self.strike()
-        self.assertEqual(self.read(hit=True, delay=.10, age=.10), "halt")
+        self.assertEqual(self.read(hit=True, delay=.10, age=.10), "wait-hit")
+        self.assertEqual(self.read(delay=.10, read_time=.09), "wait-hit")
+        self.assertEqual(self.read(hit=True), "wait-hit")  # barrier read
+        self.assertEqual(self.read(), "wait-hit")          # retained group
+        self.assertEqual(self.read(hit=True), "wait")
+        self.assertEqual(self.p.attempts, 1)
+
+    def test_release_barrier_uses_read_start_and_rejects_spanning_groups(self):
+        self.onset()
+        self.strike()
+        self.assertEqual(self.read(hit=True, read_time=.10), "wait-hit")  # starts at release
+        self.assertIsNone(self.marker)
+        self.assertEqual(self.read(hit=True), "wait-hit")  # first strictly later
+        def continuing_group(f):
+            f["combatLatch"]["lastOutgoing"].update(firstSequence=2, firstClock=self.events[1])
+        self.assertEqual(self.read(hit=True, delay=.20, edit=continuing_group), "wait-hit")
+        self.assertEqual(self.read(hit=True, delay=.30), "wait")
+
+    def test_barrier_never_skips_or_ignores_invalid_rows(self):
+        for options in (dict(read_time=None), dict(age=.61), dict(read_time=.26),
+                        dict(hp=0), dict(pending=True)):
+            self.setUp()
+            self.onset()
+            self.strike()
+            self.assertEqual(self.read(**options), "halt")
+        self.setUp()
+        self.onset()
+        self.strike()
+        self.sequence += 1
+        self.assertEqual(self.read(), "halt")
+        self.setUp()
+        self.onset()
+        self.strike()
+        self.marker = self.w.mark()  # forged early boundary
+        self.assertEqual(self.read(hit=True), "halt")
+
+    def test_ready_check_backlog_preserves_original_approval_boundary(self):
+        self.onset()
+        when = self.utc(.15).isoformat()
+        self.assertEqual(self.read(delay=.15, pending=True, age=.20), "release-motion")
+        self.assertEqual(self.read(delay=.20, pending=True, incoming=True), "release-motion")
+        decision = self.release(sampledAtUtc=when)
+        self.assertEqual(decision["action"], "strike", decision)
+        self.assertEqual(decision["attackSequence"], 1)
+        self.assertAlmostEqual(decision["attackAgeSeconds"], .53)
+        self.setUp()
+        self.onset()
+        when = self.utc(-.01).isoformat()
+        self.assertEqual(self.read(delay=.25, pending=True), "release-motion")
+        self.assertEqual(self.release(sampledAtUtc=when)["action"], "halt")
+
+    def test_ready_backlog_cannot_refresh_or_overrule_lost_combat(self):
+        self.onset()
+        self.assertEqual(self.read(delay=.55, pending=True), "release-motion")
+        self.assertEqual(self.release()["action"], "halt")
+        self.setUp()
+        self.onset()
+        self.assertEqual(self.read(pending=True, combat=False), "release-motion")
+        self.assertEqual(self.release()["action"], "wait")
+        self.setUp()
+        self.onset()
+        self.assertEqual(self.read(pending=True, hp=0), "halt")
+        self.setUp()
+        self.onset()
+        self.assertEqual(self.release()["action"], "strike")
+        self.assertEqual(self.read(pending=True), "halt")
 
     def test_source_age_and_host_preflight_delay_accumulate(self):
         self.assertEqual(self.read(combat=False), "watch")
@@ -240,6 +315,7 @@ class DefenseTests(unittest.TestCase):
     def test_verified_attack_then_stable_recovery_only_replans(self):
         self.onset()
         self.strike()
+        self.assertEqual(self.read(), "wait-hit")
         self.assertEqual(self.read(hit=True), "wait")
         self.assertEqual(self.read(combat=False, hp=90), "wait")
         for _ in range(4):
@@ -251,6 +327,7 @@ class DefenseTests(unittest.TestCase):
         self.onset()
         for n in range(3):
             self.strike()
+            self.assertEqual(self.read(), "wait-hit")
             self.assertEqual(self.read(hit=True), "wait")
             for _ in range(6):
                 self.assertEqual(self.read(), "wait")
@@ -264,8 +341,9 @@ class DefenseTests(unittest.TestCase):
     def test_combat_duration_is_bounded(self):
         self.onset()
         self.strike()
+        self.assertEqual(self.read(), "wait-hit")
         self.assertEqual(self.read(hit=True), "wait")
-        for _ in range(31):
+        for _ in range(30):
             self.assertEqual(self.read(), "wait")
         self.assertEqual(self.read(), "halt")
 

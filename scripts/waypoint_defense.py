@@ -2,8 +2,8 @@
 
 The caller owns STOP, the actual motion release, fresh observations and native
 receipts. A decision sends no input. There is no retreat or route resume path.
-Supply host monotonic seconds for sampled_at and now, and UTC for native receipt
-age. A replan is terminal and requires separate review.
+Supply host monotonic seconds for started_at, sampled_at and now, and UTC for
+native receipt age. A replan is terminal and requires separate review.
 """
 from __future__ import annotations
 
@@ -84,6 +84,7 @@ class WaypointDefense:
         self._now = self._sample = self._frame = self._report = None
         self._start = self._attack = self._strike = self._recovery = None
         self._native_time = self._hit_marker = self._ability = None
+        self._pending_at = None
         self._released = False
 
     def _decision(self, action, reason, **details):
@@ -110,13 +111,31 @@ class WaypointDefense:
         except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError) as exc:
             return self._decision("halt", str(exc)[:160])
 
-    def update(self, report, frame, *, sampled_at, now, stop=False, native=None, hit=None, utc_now=None):
-        """Feed every frame and its CombatWatch result, starting at the same baseline."""
-        return self._step(now, stop, self._update, report, frame, sampled_at, native, hit, utc_now)
+    def update(self, report, frame, *, sampled_at, now, started_at=None, stop=False,
+               native=None, hit=None, utc_now=None, preflight_pending=False):
+        """Feed all generations in order, including those read during native calls.
 
-    def _update(self, report, frame, sampled, native, hit, utc):
-        _require(self.action not in ("strike", "release-motion"), "missing-receipt")
+        Drain pending ready-check rows with preflight_pending=True before released().
+        Check stream.require_current(row) before dispatch. After a press, call
+        receipt() and stream.mark_release() with the same verified completion
+        time before consuming queued rows. Supply their original read boundaries.
+        """
+        return self._step(now, stop, self._update, report, frame, sampled_at, started_at,
+                          native, hit, utc_now, preflight_pending)
+
+    def _update(self, report, frame, sampled, started, native, hit, utc, pending):
+        if pending is True:
+            _require(self.action in ("release-motion", "preflight") and native is None
+                     and hit is None, "unexpected-preflight-frame")
+            if self._pending_at is None:
+                self._pending_at = self._sample
+        else:
+            _require(pending is False and self._pending_at is None
+                     and self.action not in ("strike", "release-motion"), "missing-receipt")
         _require(_number(sampled, 0, self._now) and self._now-sampled <= MAX_AGE, "expired-frame")
+        if started is not None or self.action == "wait-hit" or pending:
+            _require(_number(started, self._sample or 0, sampled)
+                     and sampled-started <= MAX_AGE, "invalid-read-window")
         # Recompute from the decoded source, never trust standalone alert/hit flags.
         verified = self._watch.observe(MARKER+_json(frame).encode()+SUFFIX, target=self.target)
         _require(_json(verified) == _json(report), "report-source-mismatch")
@@ -132,9 +151,17 @@ class WaypointDefense:
         _require(not report["uncertain"] and report["outgoingAvailable"]
                  and report["healthMax"] == self.maximum, "critical-unavailable")
         self._sample, self._frame, self._report = sampled, deepcopy(frame), verified
-        if self._hit_marker is not None:
-            _require(sampled > self._released_at and self._now-self._strike <= HIT_WINDOW,
-                     "stale-hit-frame-or-timeout")
+        if self.action == "wait-hit":
+            _require(native is None and self._now-self._strike <= HIT_WINDOW,
+                     "unexpected-native-or-hit-timeout")
+            # Mirror SurvivalStream's barrier. Reads in flight at release may
+            # still deliver pre-key events. Even the first entirely later read
+            # only establishes history for a subsequent, strictly newer group.
+            if self._hit_marker is None:
+                _require(hit is None, "hit-before-release-barrier")
+                if started > self._released_at:
+                    self._hit_marker = self._watch.mark()
+                return self._decision("wait-hit", "no-new-matching-hit")
             observed = self._watch.hits(self._hit_marker, ability_id=self._ability)
             if hit is not None:
                 _require(_json(observed) == _json(hit), "hit-source-mismatch")
@@ -145,10 +172,18 @@ class WaypointDefense:
             _require(hit is None, "unexpected-hit")
         if report["incoming"]:
             last = report["lastAttack"]
-            self._attack = None
-            if (last["kind"] == "damage" and last.get("caster")
-                    and _unit(last["caster"]) in report["attackers"]):
+            directed = (last["kind"] == "damage" and last.get("caster")
+                        and _unit(last["caster"]) in report["attackers"])
+            if not directed:
+                self._attack = None
+            elif not pending:
                 self._attack = (sampled, last["clock"], report["attackSequence"], clock-last["clock"])
+        if pending:
+            # Never refresh the original trigger or make a second decision
+            # while awaiting independent native evidence for that trigger.
+            if not report["combat"]:
+                self._attack = None
+            return self._decision(self.action, "awaiting-ready-receipt")
         if self._start is None:
             if not report["alert"] and not report["combat"] and report["health"] == self.maximum:
                 return self._decision("watch", "no-new-threat")
@@ -175,6 +210,7 @@ class WaypointDefense:
     def _preflight(self, receipt, utc):
         _require(self.action in ("release-motion", "preflight", "wait"), "unexpected-preflight")
         self._native(receipt, False, utc)
+        self._pending_at = None
         self._released = True
         return self._consider(preflight=True)
 
@@ -206,10 +242,11 @@ class WaypointDefense:
         # older, never substitute the later preflight or submission timestamp.
         delta = self._utc - datetime(1, 1, 1, tzinfo=timezone.utc)
         ticks = ((delta.days*86400 + delta.seconds)*1_000_000 + delta.microseconds)*10
+        self._attack_ticks = ticks-math.ceil(age*10_000_000)
         return self._decision("strike", "directed-incoming-damage", key="4",
                               holdMilliseconds=40, abilityId=ability, abilityName=SWEEP_NAME,
                               attackSampledAt=sampled, attackClock=clock, attackSequence=sequence,
-                              attackAgeSeconds=age, attackTicksCandidate=ticks-math.ceil(age*10_000_000))
+                              attackAgeSeconds=age, attackTicksCandidate=self._attack_ticks)
 
     def receipt(self, receipt, *, now, stop=False, utc_now=None):
         return self._step(now, stop, self._receipt, receipt, utc_now)
@@ -217,7 +254,6 @@ class WaypointDefense:
     def _receipt(self, receipt, utc):
         _require(self.action == "strike" and self._now-self._strike <= MAX_AGE, "unexpected-strike-receipt")
         self._native(receipt, True, utc)
-        self._hit_marker = self._watch.mark()
         self._released_at = self._now
         return self._decision("wait-hit", "strike-released")
 
@@ -234,7 +270,10 @@ class WaypointDefense:
                  and int(selected) < 2**64, "selection-unavailable")
         if sent:
             _require(selected == self._selected, "selection-changed")
+            _require(type(row.get("attackTicks")) is int and row["attackTicks"] == self._attack_ticks,
+                     "attack-time-mismatch")
         else:
+            _require(row.get("attackTicks") is None, "unexpected-attack-time")
             self._selected = selected
         _require(row["status"] == ("completed" if sent else "ready")
                  and row["operation"] == "defend-4" and row["responseVerified"] is False
@@ -249,11 +288,12 @@ class WaypointDefense:
             utc = datetime.now(timezone.utc)
         tick = physical_rift._utc_tick_order_key
         at = tick(row["sampledAtUtc"])
-        boundary = self._strike if sent else self._sample
+        boundary = self._strike if sent else (
+            self._sample if self._pending_at is None else self._pending_at)
         # A nominally fresh receipt might still precede the triggering observation.
         _require(at <= tick(utc.isoformat()) and (utc-at[0]).total_seconds() <= MAX_AGE
                  and (utc-at[0]).total_seconds() <= self._now-boundary
                  and (self._native_time is None or at > self._native_time)
-                 and (sent or self._now-self._sample <= MAX_AGE), "expired-native-sample")
+                 and self._now-boundary <= MAX_AGE, "expired-native-sample")
         self._native_time = at
         self._utc = utc
