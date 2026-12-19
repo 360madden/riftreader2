@@ -1,0 +1,74 @@
+"""Synthetic single-level floor tests with no map or client dependency."""
+import hashlib
+import io
+import json
+import math
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from scripts.waypoint_surface_profile import main, profile
+
+
+def strip(left, right, y=0):
+    a, b = (left, y, 0), (right, y, 0)
+    return [[a, b, (right, y, 1)], [a, (right, y, 1), (left, y, 1)]]
+
+
+class ProfileTests(unittest.TestCase):
+    def test_emerging_ramp_changes_support_inside_overlapping_faces(self):
+        floor = [(0, 0, 0), (2, 0, 0), (0, 0, 2)]
+        ramp = [(0, -.5, 0), (2, 1.5, 0), (0, -.5, 2)]
+        p = profile([[0, .125, .25], [1, .625, .25]], [floor, ramp], offset=.0625)
+        self.assertEqual([s["face"] for s in p["sections"]], [0, 1])
+        self.assertEqual(p["pointsXYZ"][1], [.5, .0625, .25])
+        self.assertEqual(p["maxJump"], 0)
+        self.assertAlmostEqual(p["maxSlopeDegrees"], 45)
+        self.assertEqual((p["minFootDelta"], p["maxFootDelta"]), (.125, .375))
+        self.assertFalse(p["navigationQualified"])
+        self.assertFalse(p["executionEligible"])
+        self.assertTrue(p["STOP"])
+
+    def test_subsample_hole_and_projected_wall_do_not_support_a_path(self):
+        after = math.nextafter(1., math.inf)
+        mesh = strip(0, 1) + strip(after, 2) + [[(1, 0, 0), (1, 0, 1), (1, 8, 1)]]
+        with self.assertRaisesRegex(ValueError, "unsupported floor on segment 1"):
+            profile([[0, 0, .25], [.7, 0, .25], [2, 0, .25]], mesh, offset=.055)
+
+    def test_step_is_kept_and_measured_in_either_direction(self):
+        mesh = strip(0, 1) + strip(1, 2, .25)
+        path = [[0, 0, .5], [1, 0, .5], [2, .25, .5]]
+        a = profile(path, mesh, offset=0)
+        b = profile(path[::-1], mesh, offset=0)
+        self.assertEqual(a["pointsXYZ"], b["pointsXYZ"][::-1])
+        self.assertEqual(a["maxJump"], .25)
+        self.assertEqual(b["maxJump"], .25)
+
+    def test_shared_diagonal_and_repeated_measurement(self):
+        pts = [[0, 1, 0], [.5, 1, .5], [.5, 1.25, .5], [1, 1, 1]]
+        report = profile(pts, strip(0, 1, 1), offset=.0625)
+        self.assertEqual(report["maxFootDelta"], .25)
+        self.assertEqual(report["maxJump"], 0)
+        self.assertEqual(len(report["pointsXYZ"]), 3)
+
+    def test_reject_invalid_inputs(self):
+        for bad in (True, float("inf"), float("nan"), "0", None):
+            with self.assertRaises(ValueError):
+                profile([[0, 0, 0], [1, bad, 1]], strip(0, 1), offset=0)
+            with self.assertRaises(ValueError):
+                profile([[0, 0, 0], [1, 0, 1]], strip(0, 1), offset=bad)
+
+    def test_cli_pins_and_rejects_changed_floor(self):
+        with TemporaryDirectory() as directory:
+            path, obj = Path(directory)/"points.json", Path(directory)/"floor.obj"
+            path.write_bytes(b"[[0,1,0],[1,1,0]]")
+            obj.write_bytes(b"v 0 1 0\nv 2 1 0\nv 0 1 2\nf 1 2 3\n")
+            pin = hashlib.sha256(obj.read_bytes()).hexdigest()
+            args = [str(path), str(obj), "--mesh-sha256", pin, "--offset", ".06"]
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main(args), 0)
+            self.assertEqual(json.loads(output.getvalue())["geometrySha256"], pin.upper())
+            obj.write_bytes(obj.read_bytes()+b"# changed\n")
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args), 2)
