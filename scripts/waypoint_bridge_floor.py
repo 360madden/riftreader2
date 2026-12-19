@@ -6,6 +6,7 @@ physical contact response, player height or movement permission.
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction as F
+from functools import lru_cache
 import math
 
 from scripts.waypoint_buried_faces import _area, _clip
@@ -157,13 +158,7 @@ def _boundary(faces, strip):
     return math.nextafter(float(minimum), 0.) if minimum is not None else None
 
 
-def strip_grade(floors, deck_indices, origin_xz, end_xz, *, width=1.011, padding=1.751):
-    """Bound the continuous upper floor over a closed padded rectangle.
-
-    Width is lateral reach on each side. All returned indices address floors.
-    Hidden faces are strictly buried throughout their intersection with the
-    strip. Unresolvable geometry raises ValueError. No action is authorized.
-    """
+def _prove_strip(floors, deck_indices, origin_xz, end_xz, width, padding):
     if not isinstance(floors, (list, tuple)) or not floors or not isinstance(
             deck_indices, (list, tuple, set, frozenset, range)):
         raise ValueError("expected floors and deck indices")
@@ -178,11 +173,87 @@ def strip_grade(floors, deck_indices, origin_xz, end_xz, *, width=1.011, padding
     burial = _boundary(faces, strip)
     hidden = [f.index for f in faces if f.below and f.covered == f.area]
     excluded = set(hidden)
-    grade2 = max(f.plane[0]**2 + f.plane[1]**2 for f in faces if f.index not in excluded)
+    visible = [f for f in faces if f.index not in excluded]
+    grade2 = max(f.plane[0]**2 + f.plane[1]**2 for f in visible)
     if 3*grade2 > 1:
         raise ValueError("upper floor exceeds 30 degree grade")
     slope = math.sqrt(grade2)+1e-7
-    return dict(maximumSlope=slope, maximumDegrees=math.degrees(math.atan(slope)),
-                terrainFaces=[f.index for f in faces if not f.deck],
-                deckFaces=[f.index for f in faces if f.deck],
-                hidden=hidden, minimumBoundaryBurial=burial)
+    report = dict(maximumSlope=slope, maximumDegrees=math.degrees(math.atan(slope)),
+                  terrainFaces=[f.index for f in faces if not f.deck],
+                  deckFaces=[f.index for f in faces if f.deck],
+                  hidden=hidden, minimumBoundaryBurial=burial)
+    return report, strip, visible, grade2
+
+
+def strip_grade(floors, deck_indices, origin_xz, end_xz, *, width=1.011, padding=1.751):
+    """Bound the continuous upper floor over a closed padded rectangle.
+
+    Width is lateral reach on each side. All returned indices address floors.
+    Hidden faces are strictly buried throughout their intersection with the
+    strip. Unresolvable geometry raises ValueError. No action is authorized.
+    """
+    return _prove_strip(floors, deck_indices, origin_xz, end_xz, width, padding)[0]
+
+
+def _sqrt_bounds(value):
+    # Inputs are <= 4/3, so the two binary-grid endpoints are exact doubles.
+    scale = 1 << 52
+    scaled = value * scale**2
+    n = math.isqrt(int(scaled))
+    return n/scale, (n + int(n*n < scaled))/scale
+
+
+def _disk_face(face, radius):
+    # Expand the clipped XZ box before converting to float, outward on
+    # both sides. The broad phase must retain point and edge tangencies.
+    bounds = tuple(math.nextafter(float(b+s*radius), s*math.inf)
+                   for b, s in zip(face.bounds, (-1, 1, -1, 1)))
+    gx, gz, _ = face.plane
+    slope2 = gx*gx+gz*gz
+    low, high = _sqrt_bounds(1+slope2)
+    return bounds, face, ((low-1)/2, (high-1)/2, _sqrt_bounds(slope2)[1])
+
+
+def strip_projection(floors, deck_indices, origin_xz, end_xz, *, radial, width=1.011, padding=1.751):
+    """Return strip_grade and a cached disk(x, z) query on that same proof.
+
+    The query returns the unlifted upper height at the center (rounded to
+    nearest float), lower and upper .50 planner lifts and maximum slope over
+    the closed disk. Retain the caller's numeric guard for height arithmetic.
+    This does not estimate a physical contact response.
+    """
+    if type(radial) not in (int, float) or not 0 <= radial <= 1e7:
+        raise ValueError("invalid disk radius")
+    report, strip, visible, grade2 = _prove_strip(floors, deck_indices, origin_xz, end_xz, width, padding)
+    radius = F(radial)
+    faces = [_disk_face(face, radius) for face in visible]
+    limits = [(a, b, k, (a*a+b*b)*radius**2) for a, b, k in strip]
+    delta2 = 4*grade2*radius**2
+
+    @lru_cache(maxsize=4096, typed=True)
+    def disk(x, z):
+        u, v = _xz((x, z))
+        for a, b, k, limit in limits:
+            d = a*u+b*v+k
+            if d < 0 or d*d < limit:
+                raise ValueError("disk outside proved strip")
+        top, candidates = None, []
+        for (left, right, near, far), face, bounds in faces:
+            if not (left <= x <= right and near <= z <= far):
+                continue
+            gx, gz, h = face.plane
+            y = gx*u+gz*v+h
+            candidates.append((y, bounds))
+            if (top is None or y > top) and all(a*u+b*v+k >= 0 for a, b, k in face.cuts):
+                top = y
+        if top is None:
+            raise ValueError("unsupported disk center")
+        # A face visible anywhere in the disk meets the continuous upper
+        # floor there. Each can change by at most maximumSlope * radius on
+        # the chord to the center. Extended planes serve only this exclusion,
+        # never the raw height. Retain equality and every possible tie.
+        possible = [bounds for y, bounds in candidates if (y-top)**2 <= delta2]
+        lows, highs, slopes = zip(*possible)
+        return float(top), min(lows), max(highs), max(slopes)
+
+    return report, disk

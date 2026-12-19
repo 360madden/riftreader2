@@ -1,11 +1,13 @@
 """Synthetic grade and discontinuity checks, plus the optional Watch archive."""
+from fractions import Fraction
 import math
 from pathlib import Path
 import unittest
 
 from scripts import waypoint_bridge_fence as pins
 from scripts.verify_navigation_sweep import read_mesh
-from scripts.waypoint_bridge_floor import strip_grade
+from scripts.waypoint_bridge_floor import strip_grade, strip_projection
+from scripts.waypoint_surface_profile import floor_sampler
 
 
 def sheet(left=-3., right=3., height=lambda x, z: 0., width=2.):
@@ -99,6 +101,60 @@ class StripGradeTests(unittest.TestCase):
                 strip_grade(sheet(), [], (0, 0), end, width=w, padding=p)
 
 
+class StripProjectionTests(unittest.TestCase):
+    def project(self, faces, deck=(), radius=.125):
+        grade, disk = strip_projection(faces, deck, (-1., 0.), (1., 0.),
+                                       radial=radius, width=1., padding=.5)
+        self.assertEqual(grade, check(faces, deck))
+        return disk
+
+    def test_swapping_sheets_include_ties_but_exclude_locally_buried_planes(self):
+        ramp = sheet(height=lambda x, z: x/8)
+        disk = self.project(sheet()+ramp, [2, 3])
+        self.assertEqual(disk(-.5, 0), (0., 0., 0., 0.))
+        y, low, high, slope = disk(.5, 0)
+        self.assertEqual((y, slope), (.0625, .125))
+        self.assertGreater(low, 0)
+        self.assertLessEqual((1+2*Fraction(low))**2, Fraction(65, 64))
+        self.assertGreaterEqual((1+2*Fraction(high))**2, Fraction(65, 64))
+        self.assertEqual(disk(0, 0), (0., 0., high, .125))
+        self.assertEqual(disk(-.125, 0), (0., 0., high, .125))
+        self.assertEqual(disk(.125, 0), (.015625, 0., high, .125))
+
+    def test_disk_tangent_to_adjacent_face_retains_its_lift(self):
+        disk = self.project(sheet(right=0.)+sheet(left=0., height=lambda x, z: x/4))
+        self.assertEqual(disk(-.126, 0), (0., 0., 0., 0.))
+        y, low, high, slope = disk(-.125, 0)
+        self.assertEqual((y, low, slope), (0., 0., .25))
+        self.assertGreater(high, .015)
+        self.assertEqual(disk(.125, 0), (.03125, 0., high, .25))
+
+    def test_bounding_box_never_extrapolates_a_plane_for_center_height(self):
+        first, _ = sheet(width=3.)
+        _, second = sheet(width=3., height=lambda x, z: -(x+z)/8)
+        disk = self.project([first, second])
+        # The second plane would give +.015625, outside its triangle.
+        self.assertEqual(disk(-.125, 0)[0], 0.)
+        self.assertEqual(disk(.125, 0)[0], -.015625)
+
+    def test_full_disk_must_fit_in_both_strip_dimensions(self):
+        disk = self.project(sheet()+sheet(height=lambda x, z: x-2.), [2, 3])
+        for sign in (-1., 1.):
+            self.assertEqual(disk(sign*1.375, sign*.875), (0., 0., 0., 0.))
+            for x, z in ((math.nextafter(1.375, 2.), 0), (0, math.nextafter(.875, 1.))):
+                with self.assertRaisesRegex(ValueError, "outside"):
+                    disk(sign*x, sign*z)
+        disk(1, 0)
+        for x in (True, math.nan, math.inf):
+            with self.assertRaises(ValueError):
+                disk(x, 0)
+        for r in (True, -.01, math.inf, math.nan):
+            with self.assertRaisesRegex(ValueError, "radius"):
+                self.project(sheet(), radius=r)
+        with self.assertRaisesRegex(ValueError, "gap"):
+            self.project(sheet(right=-.001)+sheet(left=0.))
+
+
 ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
 MODEL = ROOT/"livecheck-connect-02/west-plaza-model.json"
 MESH = ROOT/"livecheck-archive-02/p0384-body02.obj"
@@ -115,7 +171,24 @@ class WatchGradeTests(unittest.TestCase):
         a, b, c = (7221.450000000005, 3050.), (7225.45, 3052.56), (7346.45, 3050.89)
         for start, end, counts, slope in ((a, b, [23, 4, 7], .14567661162519824),
                                           (b, c, [70, 76, 49], .14567684507758624)):
-            r = strip_grade(floors, deck, start, end)
+            r, disk = strip_projection(floors, deck, start, end, radial=.010)
             self.assertEqual([len(r[k]) for k in ("terrainFaces", "deckFaces", "hidden")], counts)
             self.assertAlmostEqual(r["maximumSlope"], slope, places=12)
             self.assertGreater(r["minimumBoundaryBurial"], .014109)
+            self.assertEqual(disk(*(a if start == a else c)), (871.7161865234375, 0., 0., 0.))
+            y, low, high, local = disk(*b)
+            self.assertAlmostEqual(y, 871.8740474296759)
+            self.assertGreater(low, .00527)
+            self.assertLess(high, .00528)
+            self.assertLess(local, slope)
+            raw = floor_sampler(floors, offset=0.)
+            lifted = floor_sampler(floors, offset=0., slope_adjusted=True)
+            for i in range(21):
+                x, z = (u+(v-u)*i/20 for u, v in zip(start, end))
+                y, low, high, local = disk(x, z)
+                self.assertEqual(y, raw(x, z))
+                for j in range(8):
+                    t = math.pi*j/4
+                    h = lifted(x+.00999*math.cos(t), z+.00999*math.sin(t))
+                    self.assertLessEqual(y+low-local*.010-1e-7, h)
+                    self.assertLessEqual(h, y+high+local*.010+1e-7)
