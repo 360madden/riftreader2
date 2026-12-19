@@ -87,6 +87,29 @@ class FeedbackTests(unittest.TestCase):
         self.guard.predict(self.guard.goal(2), self.origin,
                            MovementAction("s", 100, 2, 1.7), cal)
 
+    def test_forward_overshoot_inside_approach_disk_is_not_reverse_motion(self):
+        # A released observation may be farther from the goal than the
+        # preceding held sample even though travel never reversed.
+        result = self.guard.trace(self.origin, self.guard.goal(.72),
+                                  [self.guard.goal(t) for t in (0, .696, .765, .831)])
+        self.assertAlmostEqual(result["progress"], .609)
+        self.assertAlmostEqual(result["overshoot"], .111)
+        result = self.guard.trace(self.guard.goal(2), self.guard.goal(1),
+                                  [self.guard.goal(t) for t in (2, 1.2, 1.01, .89)])
+        self.assertAlmostEqual(result["overshoot"], .11)
+
+    def test_refuse_real_reversal_even_when_it_ends_closer_to_goal(self):
+        with self.assertRaisesRegex(ValueError, "reversal"):
+            self.guard.trace(self.origin, self.guard.goal(.72),
+                             [self.guard.goal(t) for t in (0, .696, .831, .78)])
+
+    def test_refuse_a_missed_goal_even_when_signed_progress_increases(self):
+        with self.assertRaisesRegex(ValueError, "overshoot"):
+            self.guard.trace(self.origin, self.guard.goal(.72),
+                             [self.guard.goal(t) for t in (0, .696, 1.0)])
+        with self.assertRaisesRegex(ValueError, "start"):
+            self.guard.trace(self.origin, self.origin, [self.origin, self.guard.goal(.1)])
+
     def test_trace_checks_every_sample_and_progress_and_before_pose(self):
         a,b,c = (self.guard.goal(s) for s in (0,.3,.6))
         goal = self.guard.goal(2)

@@ -107,14 +107,27 @@ class TerrainFeedback:
         rows = [self.check(p) for p in points]
         if math.dist(_point(points[0]), _point(start)) > 2*RADIAL:
             raise ValueError("position changed before pulse")
-        best = initial = planar_distance(points[0], goal)
+        origin = points[0]
+        initial = planar_distance(origin, goal)
+        if initial <= 2*RADIAL:
+            raise ValueError("pulse start too close to resolve direction")
+        ux, uz = (goal.x-origin.x)/initial, (goal.z-origin.z)/initial
+        furthest, best = 0., initial
         for point in points[1:]:
+            # Range increases after crossing the goal, even in a perfectly
+            # straight line. Check signed travel as well as approach error.
+            travel = ux*(point.x-origin.x) + uz*(point.z-origin.z)
+            if travel < furthest - 2*RADIAL:
+                raise ValueError("observed reversal along approach")
+            furthest = max(furthest, travel)
             distance = planar_distance(point, goal)
-            if distance > best + 2*RADIAL:
-                raise ValueError("observed reversal away from goal")
+            if travel > initial or distance > best + 2*RADIAL:
+                if distance > .30 - 3*RADIAL:
+                    raise ValueError("observed overshoot or divergence outside approach radius")
             best = min(best, distance)
         if initial - distance < .03:
             raise ValueError("insufficient observed progress")
-        return dict(progress=initial-distance, sampleCount=len(rows),
+        return dict(progress=initial-distance, overshoot=max(0., furthest-initial),
+                    sampleCount=len(rows),
                     maxLateral=max(abs(r["lateral"]) for r in rows),
                     maxHeightBound=max(r["heightBound"] for r in rows))
