@@ -78,8 +78,16 @@ def _bound(spine, face, scale):
     return best, denom
 
 
-def sweep(points, triangles):
-    """Check all segment/face pairs. Segment and OBJ face indices are zero-based."""
+def sweep(points, triangles, *, height_error=0, tracking_error=0):
+    """Check all segment/face pairs. Segment and OBJ face indices are zero-based.
+
+    Error bounds apply everywhere along the path and may vary independently.
+    Extend the vertical spine in both directions for height uncertainty.
+    Enlarge the radius for additional tracking error in any direction.
+    """
+    for error in (height_error, tracking_error):
+        if type(error) not in (int, float) or not 0 <= error <= 1e7:
+            raise ValueError("expected nonnegative bounded error")
     if len(points) < 2 or not triangles or (len(points)-1)*len(triangles) > 100_000:
         raise ValueError("expected 1..100000 segment/triangle pairs")
     if any(len(face) != 3 for face in triangles):
@@ -88,7 +96,8 @@ def sweep(points, triangles):
     # At |coordinate| <= 1e7 a binary64 ULP is at most 2^-29. Even
     # allowing a full ULP per axis on both shapes, their relative error
     # is below 1e-8. Include that guard for decimal input rounded outward.
-    scale = 100_000_000
+    scale = math.lcm(100_000_000, height_error.as_integer_ratio()[1],
+                     tracking_error.as_integer_ratio()[1])
     for v in vertices:
         if len(v) != 3 or any(type(x) not in (int, float) or abs(x) > 1e7
                               or not math.isfinite(x) for x in v):
@@ -99,13 +108,15 @@ def sweep(points, triangles):
     def integer_point(v):
         return tuple(n*(scale//d) for n, d in (x.as_integer_ratio() for x in v))
 
+    dy, drift = integer_point((height_error, tracking_error))
+
     def end_caps(v):
         x, y, z = integer_point(v)
-        return (x, y + scale//2, z), (x, y + 13*scale//10, z)
+        return (x, y + scale//2 - dy, z), (x, y + 13*scale//10 + dy, z)
 
     mesh = [[integer_point(v) for v in face] for face in triangles]
     caps = [end_caps(v) for v in points]
-    threshold = 8*scale//10 + scale//100_000_000
+    threshold = 8*scale//10 + scale//100_000_000 + drift
     weakest = first = None
     unresolved = 0
     for i, ((low, high), (next_low, next_high)) in enumerate(zip(caps, caps[1:])):
@@ -123,7 +134,8 @@ def sweep(points, triangles):
     n, d, i, j = weakest
     return dict(segments=len(points)-1, triangles=len(mesh), unresolvedPairs=unresolved,
                 firstUnresolved=first, weakestBound={"segment": i, "face": j},
-                approximateLowerBound=math.sqrt(n / (d*scale**2)) - 0.5 - 1e-8,
+                approximateLowerBound=math.sqrt(n / (d*scale**2)) - 0.5 - 1e-8 - tracking_error,
+                heightError=height_error, trackingError=tracking_error,
                 radius=0.5, totalHeight=1.8, strictMargin=0.30, roundingGuard=1e-8,
                 suppliedSurfaceMarginProved=unresolved == 0, navigationQualified=False,
                 executionEligible=False, inputSent=False, STOP=True)
@@ -155,7 +167,7 @@ def read_mesh(path, expected_hash):
     return faces, digest
 
 
-def verify(path, obj, mesh_sha256):
+def verify(path, obj, mesh_sha256, *, height_error=0, tracking_error=0):
     """Accept complete candidates, explicitly simulated tracks or bare XYZ arrays."""
     doc, path_hash = candidate._read_document(path, candidate.MAX_CANDIDATE_BYTES)
     if isinstance(doc, list):
@@ -173,7 +185,8 @@ def verify(path, obj, mesh_sha256):
     if not isinstance(points, list) or any(not isinstance(p, list) for p in points):
         raise ValueError("expected a list of XYZ points")
     triangles, mesh_hash = read_mesh(obj, mesh_sha256)
-    return dict(sweep(points, triangles), schema="rr2.offline-sweep/1", pathKind=kind,
+    return dict(sweep(points, triangles, height_error=height_error, tracking_error=tracking_error),
+                schema="rr2.offline-sweep/1", pathKind=kind,
                 pathSha256=path_hash, geometrySha256=mesh_hash,
                 scope="Supplied triangle surfaces only. No support, containment or world proof.")
 
@@ -183,9 +196,12 @@ def main(argv=None):
     parser.add_argument("path", type=Path)
     parser.add_argument("obj", type=Path)
     parser.add_argument("--mesh-sha256", required=True)
+    parser.add_argument("--height-error", type=float, default=0, help="symmetric Y uncertainty")
+    parser.add_argument("--tracking-error", type=float, default=0, help="additional 3D error radius")
     args = parser.parse_args(argv)
     try:
-        report = verify(args.path, args.obj, args.mesh_sha256)
+        report = verify(args.path, args.obj, args.mesh_sha256,
+                        height_error=args.height_error, tracking_error=args.tracking_error)
     except (ValueError, OSError, RecursionError, OverflowError) as error:
         print(f"Invalid sweep input: {error}", file=sys.stderr)
         return 2

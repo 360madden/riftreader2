@@ -40,6 +40,20 @@ class SweepTests(unittest.TestCase):
             report = sweep([(x, 0, 0)]*2, [wall(x + .8)])
             self.assertFalse(report["suppliedSurfaceMarginProved"])
 
+    def test_error_envelopes_are_additive_and_directional(self):
+        path = [(0, 0, 0), (0, 0, 1)]
+        ceiling = [(-5, 2.125, -5), (5, 2.125, -5), (0, 2.125, 6)]
+        self.assertTrue(sweep(path, [ceiling], height_error=.02)["suppliedSurfaceMarginProved"])
+        report = sweep(path, [ceiling], height_error=.02, tracking_error=.01)
+        self.assertFalse(report["suppliedSurfaceMarginProved"])
+        self.assertAlmostEqual(report["approximateLowerBound"], .295, places=6)
+        self.assertTrue(sweep(path, [wall(.81)], height_error=.2)["suppliedSurfaceMarginProved"])
+        self.assertFalse(sweep(path, [wall(.81)], tracking_error=.02)["suppliedSurfaceMarginProved"])
+        for value in (True, -1, math.inf, math.nan):
+            for key in ("height_error", "tracking_error"):
+                with self.assertRaises(ValueError):
+                    sweep(path, [ceiling], **{key: value})
+
     def test_vertical_segment_and_degenerate_face(self):
         point = [(0, 2.5, 0)]*3
         self.assertFalse(sweep([(0, 0, 0), (0, 4, 0)], [point])["suppliedSurfaceMarginProved"])
