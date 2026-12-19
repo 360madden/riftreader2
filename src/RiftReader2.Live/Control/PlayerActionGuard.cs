@@ -15,7 +15,8 @@ internal static class PlayerActionGuard
     private static readonly TimeSpan Limit = TimeSpan.FromMilliseconds(500);
 
     internal static async Task<PlayerActionObservation> ReadAsync(int pid, long startTicks,
-        string expectedSha256, ulong playerKey, long maximumHealth, bool defending, CancellationToken token)
+        string expectedSha256, ulong playerKey, long maximumHealth, bool defending, CancellationToken token,
+        VerifiedNativeExecutablePin? executable = null)
     {
         token.ThrowIfCancellationRequested();
         if (pid <= 0 || startTicks <= 0 || !CurrentBuildPlayerLookup.Is1182(expectedSha256)
@@ -26,7 +27,7 @@ internal static class PlayerActionGuard
         var elapsed = Stopwatch.StartNew();
         const string build = CurrentBuildPlayerLookup.Build1182Sha256;
         await using var lease = await NativeReadFileLease.AcquireAsync(pid, startTicks, build, Limit, token);
-        await using var session = await WindowsNativeMemorySession.OpenAsync(pid, startTicks, build, token);
+        await using var session = await WindowsNativeMemorySession.OpenAsync(pid, startTicks, build, executable, token);
         var identity = session.Identity;
         if (identity.ProcessId != pid || identity.ProcessStartUtcTicks != startTicks
             || !CurrentBuildPlayerLookup.Is1182(identity.ExecutableSha256))

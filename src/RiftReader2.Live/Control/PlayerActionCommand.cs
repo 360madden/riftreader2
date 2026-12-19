@@ -45,7 +45,8 @@ internal static class PlayerActionCommand
         if (!CurrentBuildPlayerLookup.Is1182(pins.Sha) || !pins.OldTarget.HasValue)
             throw new InvalidDataException("Build 1182 and explicit previous selection required.");
         var op = values.GetValueOrDefault("--operation");
-        if (op is not ("open-chat" or "reload-draft" or "bind-draft" or "confirm-reload" or "confirm-bind" or "defend-4"))
+        if (op is not ("open-chat" or "reload-draft" or "bind-draft" or "confirm-reload" or "confirm-bind" or "defend-4" or "idle-check")
+            || op == "idle-check" && pins.Execute)
             throw new InvalidDataException("Invalid player action.");
         var nonce = values.GetValueOrDefault("--nonce");
         if ((op is "bind-draft" or "confirm-bind") != (nonce is not null))
@@ -76,7 +77,8 @@ internal static class PlayerActionCommand
             throw new InvalidOperationException("player-action-state-changed");
     }
 
-    internal static async Task<int> RunAsync(string[] args, CancellationToken token, TextWriter? helpOutput = null)
+    internal static async Task<int> RunAsync(string[] args, CancellationToken token, TextWriter? helpOutput = null,
+        VerifiedNativeExecutablePin? executable = null)
     {
         if (args is ["--help"] or ["-h"])
         {
@@ -95,9 +97,16 @@ internal static class PlayerActionCommand
                 Both bind steps require --nonce. No setup, targeting, movement, or arbitrary text.
                 defend-4 requires combat and a caller-verified fresh incoming attack before one 40 ms
                 press. Supply --attack-ticks only with --execute for defend-4. Verify game response separately.
+                idle-check is read-only. Add --standby to defend-4 with --json and redirected stdin/stdout
+                for a single preflight and optional confirmed press inside the original 30 s review.
+                Start with no attack timestamp or selection. Request 'idle INPUT_TICK' to recheck a released
+                movement, 'ready INPUT_TICK TARGET_KEY' after an attack, then 'strike ATTACK_TICKS' once.
+                --execute must have been supplied for a strike. Send 'close' to exit without input.
                 """);
             return 0;
         }
+        if (args.Contains("--standby"))
+            return await PlayerDefenseWindow.RunAsync(args, token);
 
         Options? options = null;
         DesktopTarget? target = null;
@@ -105,6 +114,9 @@ internal static class PlayerActionCommand
         TargetCycleCommand.PulseInput? pulse = null;
         var draftAttempted = false;
         var draftComplete = false;
+        DateTimeOffset? insertedAtUtc = null;
+        DateTimeOffset? releasedAtUtc = null;
+        uint? releasedInputTick = null;
         string? fallback = null;
         int Report(string status, string? reason, string[] pressed)
         {
@@ -124,6 +136,9 @@ internal static class PlayerActionCommand
                 reviewTicks = options?.ReviewTicks,
                 attackTicks = options?.AttackTicks,
                 reviewedInputTick = options?.InputTick,
+                insertedAtUtc,
+                releasedAtUtc,
+                releasedInputTick,
                 stopFile = options?.Pins.StopFile,
                 owner = options is null ? null : new { processId = options.Pins.OwnerPid, processStartUtcTicks = options.Pins.OwnerStart },
                 inputSent = sent,
@@ -149,7 +164,7 @@ internal static class PlayerActionCommand
             using var owner = CombatClickCommand.ExactProcess(pins.OwnerPid, pins.OwnerStart, null);
             using var game = CombatClickCommand.ExactProcess(pins.Pid, pins.Start, "rift_x64");
             var path = game.MainModule?.FileName ?? throw new InvalidDataException("Game executable unavailable.");
-            var sha = WindowsControlDesktop.GetFreshExecutableSha256(path);
+            var sha = executable?.GetVerifiedSha256(path, pins.Sha) ?? WindowsControlDesktop.GetFreshExecutableSha256(path);
             if (sha != pins.Sha) throw new InvalidDataException("Executable mismatch.");
             target = WindowsControlDesktop.InspectPinned("rift_x64", path, sha, pins.Pid, pins.Start);
             MoveKeyCommand.ValidateExpectedWindow(pins.Hwnd, target.WindowHandle);
@@ -173,7 +188,7 @@ internal static class PlayerActionCommand
                 }
                 if (Safety() is string refused) throw new InvalidOperationException(refused);
                 sample = await PlayerActionGuard.ReadAsync(pins.Pid, pins.Start, pins.Sha, pins.Player,
-                    options.MaximumHealth, options.Defending, token);
+                    options.MaximumHealth, options.Defending, token, executable);
                 void CheckAgeAndInput()
                 {
                     var tick = WindowsControlDesktop.LastInputTick();
@@ -199,10 +214,19 @@ internal static class PlayerActionCommand
                     var key = options.Defending ? "4" : "\r";
                     var releaseWindow = pinned.CaptureKeyReleaseWindow();
                     pulse = new(Safety, WindowsControlDesktop.ReadPlayerActionInputs,
-                        () => WindowsControlDesktop.SendKeys(key, true),
                         () =>
                         {
-                            try { WindowsControlDesktop.SendKeys(key, false); }
+                            WindowsControlDesktop.SendKeys(key, true);
+                            insertedAtUtc = DateTimeOffset.UtcNow;
+                        },
+                        () =>
+                        {
+                            try
+                            {
+                                WindowsControlDesktop.SendKeys(key, false);
+                                releasedAtUtc = DateTimeOffset.UtcNow;
+                                releasedInputTick = WindowsControlDesktop.LastInputTick();
+                            }
                             finally { fallback = pinned.PostOwnedKeyUpIfBackground(key[0], releaseWindow); }
                             if (fallback.StartsWith("unavailable", StringComparison.Ordinal))
                                 throw new InvalidOperationException("background-release-unverified");
