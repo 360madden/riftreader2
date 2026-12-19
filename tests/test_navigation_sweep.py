@@ -61,9 +61,36 @@ class SweepTests(unittest.TestCase):
         self.assertTrue(sweep(path, [wall(.81)], height_error=.2)["suppliedSurfaceMarginProved"])
         self.assertFalse(sweep(path, [wall(.81)], tracking_error=.02)["suppliedSurfaceMarginProved"])
         for value in (True, -1, math.inf, math.nan):
-            for key in ("height_error", "tracking_error"):
+            for key in ("horizontal_error", "height_error", "tracking_error"):
                 with self.assertRaises(ValueError):
                     sweep(path, [ceiling], **{key: value})
+
+    def test_joint_horizontal_and_vertical_error(self):
+        path = [(0, 0, 0), (0, 0, 1)]
+        errors = dict(horizontal_error=.010, height_error=.020326)
+        ceiling = [(-5, 2.125, -5), (5, 2.125, -5), (0, 2.125, 6)]
+        # Horizontal error cannot consume height under a flat ceiling.
+        result = sweep(path, [ceiling], **errors)
+        self.assertTrue(result["suppliedSurfaceMarginProved"])
+        self.assertAlmostEqual(result["approximateLowerBound"], .304674, places=6)
+        self.assertFalse(sweep(path, [ceiling], tracking_error=.005, **errors)["suppliedSurfaceMarginProved"])
+        self.assertFalse(sweep(path, [wall(.81)], **errors)["suppliedSurfaceMarginProved"])
+
+        # Each uncertainty alone passes. Together they put a point within
+        # 0.8 of the spine as the sweep crosses the middle of this segment.
+        point = [(.58, -.08, .5)] * 3
+        for key, value in errors.items():
+            self.assertTrue(sweep(path, [point], **{key: value})["suppliedSurfaceMarginProved"])
+        self.assertLess(math.hypot(.58-.01, .58-.020326), .8)
+        self.assertFalse(sweep(path, [point], **errors)["suppliedSurfaceMarginProved"])
+
+    def test_xz_uncertainty_is_radial_on_an_oblique_wall(self):
+        face = [(0, -5, 1), (0, 6, 1), (4, 1, -2)]
+        for extra, ok in ((.01, False), (.011, True)):
+            path = [(-.6*extra, 0, -.8*extra)]*2
+            result = sweep(path, [face], horizontal_error=.01, height_error=.02)
+            self.assertEqual(result["suppliedSurfaceMarginProved"], ok)
+            self.assertAlmostEqual(result["approximateLowerBound"], .29+extra, places=6)
 
     def test_vertical_segment_and_degenerate_face(self):
         point = [(0, 2.5, 0)]*3

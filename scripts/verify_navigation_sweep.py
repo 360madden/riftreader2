@@ -66,7 +66,7 @@ def _box(vertices):
     return min(x), max(x), min(y), max(y), min(z), max(z)
 
 
-def _bound(spine, face, scale, gap):
+def _bound(spine, face, scale, gap, radial=0):
     # Every positive projection gap divided by axis length is a lower
     # bound on Euclidean separation everywhere on the two convex hulls.
     # Retain the squared ratio as integers, even at exact guard contact.
@@ -77,19 +77,27 @@ def _bound(spine, face, scale, gap):
         norm = _dot(axis, axis)
         if norm:
             gap = _gap([_dot(axis, p) for p in spine], [_dot(axis, p) for p in face])
+            if radial:
+                # Support of an XZ disk on this (unnormalized) axis is
+                # h * hypot(nx, nz). Round the product UP in projection
+                # units so even oblique faces and exact tangencies fail safe.
+                squared = radial**2 * (axis[0]**2 + axis[2]**2)
+                if squared:
+                    gap = max(0, gap - (math.isqrt(squared - 1) + 1))
             if gap*gap*denom > best*norm:
                 best, denom = gap*gap, norm
     return best, denom
 
 
-def sweep(points, triangles, *, height_error=0, tracking_error=0):
+def sweep(points, triangles, *, horizontal_error=0, height_error=0, tracking_error=0):
     """Check all segment/face pairs. Segment and OBJ face indices are zero-based.
 
     Error bounds apply everywhere along the path and may vary independently.
+    Sweep a horizontal disk for radial XZ uncertainty (not per-axis error).
     Extend the vertical spine in both directions for height uncertainty.
     Enlarge the radius for additional tracking error in any direction.
     """
-    for error in (height_error, tracking_error):
+    for error in (horizontal_error, height_error, tracking_error):
         if type(error) not in (int, float) or not 0 <= error <= 1e7:
             raise ValueError("expected nonnegative bounded error")
     if len(points) < 2 or not triangles or (len(points)-1)*len(triangles) > 100_000:
@@ -101,7 +109,7 @@ def sweep(points, triangles, *, height_error=0, tracking_error=0):
     # allowing a full ULP per axis on both shapes, their relative error
     # is below 1e-8. Include that guard for decimal input rounded outward.
     scale = math.lcm(100_000_000, height_error.as_integer_ratio()[1],
-                     tracking_error.as_integer_ratio()[1])
+                     horizontal_error.as_integer_ratio()[1], tracking_error.as_integer_ratio()[1])
     for v in vertices:
         if len(v) != 3 or any(type(x) not in (int, float) or abs(x) > 1e7
                               or not math.isfinite(x) for x in v):
@@ -112,7 +120,7 @@ def sweep(points, triangles, *, height_error=0, tracking_error=0):
     def integer_point(v):
         return tuple(n*(scale//d) for n, d in (x.as_integer_ratio() for x in v))
 
-    dy, drift = integer_point((height_error, tracking_error))
+    dy, drift, radial = integer_point((height_error, tracking_error, horizontal_error))
 
     def end_caps(v):
         x, y, z = integer_point(v)
@@ -134,8 +142,9 @@ def sweep(points, triangles, *, height_error=0, tracking_error=0):
         spine = [low, high, next_high, next_low]
         x0, x1, y0, y1, z0, z1 = _box(spine)
         for j, (left, right, bottom, top, near, far) in enumerate(boxes):
-            gap = max(0, x0-right, left-x1, y0-top, bottom-y1, z0-far, near-z1)
-            n, d = _bound(spine, mesh[j], scale, gap)
+            horizontal = max(x0-right, left-x1, z0-far, near-z1) - radial
+            gap = max(0, horizontal, y0-top, bottom-y1)
+            n, d = _bound(spine, mesh[j], scale, gap, radial)
             if weakest is None or n*weakest[1] < weakest[0]*d:
                 weakest = n, d, i, j
             if n <= threshold**2*d:
@@ -149,7 +158,7 @@ def sweep(points, triangles, *, height_error=0, tracking_error=0):
                 unresolvedFaceIndices=sorted(affected),
                 positiveSeparationProved=n > contact**2*d,
                 approximateLowerBound=math.sqrt(n / (d*scale**2)) - 0.5 - 1e-8 - tracking_error,
-                heightError=height_error, trackingError=tracking_error,
+                horizontalError=horizontal_error, heightError=height_error, trackingError=tracking_error,
                 radius=0.5, totalHeight=1.8, strictMargin=0.30, roundingGuard=1e-8,
                 suppliedSurfaceMarginProved=unresolved == 0, navigationQualified=False,
                 executionEligible=False, inputSent=False, STOP=True)
@@ -181,7 +190,7 @@ def read_mesh(path, expected_hash):
     return faces, digest
 
 
-def verify(path, obj, mesh_sha256, *, height_error=0, tracking_error=0):
+def verify(path, obj, mesh_sha256, *, horizontal_error=0, height_error=0, tracking_error=0):
     """Accept complete candidates, explicitly simulated tracks or bare XYZ arrays."""
     doc, path_hash = candidate._read_document(path, candidate.MAX_CANDIDATE_BYTES)
     if isinstance(doc, list):
@@ -199,7 +208,8 @@ def verify(path, obj, mesh_sha256, *, height_error=0, tracking_error=0):
     if not isinstance(points, list) or any(not isinstance(p, list) for p in points):
         raise ValueError("expected a list of XYZ points")
     triangles, mesh_hash = read_mesh(obj, mesh_sha256)
-    return dict(sweep(points, triangles, height_error=height_error, tracking_error=tracking_error),
+    return dict(sweep(points, triangles, horizontal_error=horizontal_error,
+                      height_error=height_error, tracking_error=tracking_error),
                 schema="rr2.offline-sweep/1", pathKind=kind,
                 pathSha256=path_hash, geometrySha256=mesh_hash,
                 scope="Supplied triangle surfaces only. No support, containment or world proof.")
@@ -210,11 +220,13 @@ def main(argv=None):
     parser.add_argument("path", type=Path)
     parser.add_argument("obj", type=Path)
     parser.add_argument("--mesh-sha256", required=True)
+    parser.add_argument("--horizontal-error", type=float, default=0, help="radial XZ uncertainty")
     parser.add_argument("--height-error", type=float, default=0, help="symmetric Y uncertainty")
     parser.add_argument("--tracking-error", type=float, default=0, help="additional 3D error radius")
     args = parser.parse_args(argv)
     try:
         report = verify(args.path, args.obj, args.mesh_sha256,
+                        horizontal_error=args.horizontal_error,
                         height_error=args.height_error, tracking_error=args.tracking_error)
     except (ValueError, OSError, RecursionError, OverflowError) as error:
         print(f"Invalid sweep input: {error}", file=sys.stderr)
