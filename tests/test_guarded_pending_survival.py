@@ -1,0 +1,136 @@
+"""Exercise the final movement checks with an ordered synthetic survival feed."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import uuid
+
+from scripts import guarded_terrain_waypoint as stage, physical_defense_window as defense
+from scripts import physical_survival_stream as stream
+from scripts.physical_combat_watch import SWEEP_ID, SWEEP_NAME
+from tests.test_physical_survival_stream import A, Feed, PLAYER, TARGET, sparse
+
+
+def frame(sequence, *, attacked=False):
+    data = sparse(sequence, attacks=[(A, 10.04)] if attacked else [])
+    data["player"].update(player=True, relation="friendly", level=45, calling="warrior",
+                          power=40, coordX=3., coordY=10., coordZ=5.)
+    data["catalog"]["entries"] = {SWEEP_ID: SWEEP_NAME}
+    data["sweepingStrike"] = dict(status="learned", abilityId=SWEEP_ID, abilityName=SWEEP_NAME,
+                                  sampledAt=data["frameTime"], catalogAt=data["frameTime"],
+                                  readiness="unknown", castStatus="idle", detailMalformed=False,
+                                  power=40, costPower=22)
+    if attacked:
+        data["player"].update(combat=True, health=96)
+        latch = data["combatLatch"]
+        latch.update(playerCombat=True, playerCombatObserved=True, engagementSequence=1,
+                     lastEngagementClock=10.045)
+        latch["lastAttack"].update(casterStatus="observed", casterRelation="hostile",
+                                   casterLevel=15, casterType="U7EB7DDD94B39589F", damage=4)
+    return data
+
+
+class PendingSurvivalTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        session = uuid.uuid4().hex
+        self.feed = Feed(session)
+        self.enterContext(patch.object(stream, "SurvivalWire", return_value=self.feed))
+        self.enterContext(patch.object(defense, "last_input", return_value=7))
+        self.w = defense.DefenseWindow(TARGET, session, int(PLAYER[1:], 16), 100,
+                                       root, Path(__file__), {}, defend=True)
+        self.feed.closing = self.w.stream._closing
+        self.w.native = SimpleNamespace(tick=7, owner=(99, 100), alert=False)
+        self.w.remaining = Mock(return_value=12.)
+        self.w.monitor = Mock()
+        self.w.idle_check = Mock()
+        self.gate = stage.MotionGate(self.w, Mock())
+
+    def baseline(self):
+        for sequence in (1, 2):
+            self.feed.push(frame(sequence))
+            self.w._next()
+        self.w.stream.require_current(self.w.last)
+
+    def queue(self, attacked):
+        for sequence in (3, 4):
+            self.feed.push(frame(sequence, attacked=attacked))
+        self.feed.requests.get(timeout=1)  # both rows published, next read in flight
+        self.assertEqual(self.w.stream.pending(), 2)
+
+    def move(self):
+        cmd = [str(self.w.reader), "move-key", "--execute", "--no-focus", "--trace-xyz"]
+        pose = SimpleNamespace(position=stage.wp.Position(3., 10., 5.), acquired=time.monotonic())
+        self.gate.move(Mock(), cmd, SimpleNamespace(key="w", hold_ms=100), pose)
+
+    def check_interruption(self):
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.assertFalse(self.w.stop.is_set())
+        self.assertIsNone(self.w.stream.failure)
+        self.assertEqual([entry["sequence"] for entry in self.w.log], [1, 2, 3, 4])
+        self.assertTrue(self.w.policy.directed_attack)
+        self.assertEqual(defense._ready(self.w.last.frame, True), SWEEP_ID)
+        with self.assertRaises(stage.wp.Stopped):
+            self.gate.check()
+        self.w.monitor.assert_called_once_with(6.)
+        self.gate.pool.submit.assert_not_called()
+        self.assertEqual(self.gate.pulses, 0)
+
+    def test_attack_after_idle_reaches_monitor_once_without_motion(self):
+        with self.w.stream:
+            self.baseline()
+            self.gate.watch_entry = lambda _: self.queue(True)
+            with self.assertRaisesRegex(stage.wp.Stopped, "Encounter"):
+                self.move()
+            self.w.idle_check.assert_called_once()
+            self.check_interruption()
+
+    def test_attack_before_checkpoint_never_builds_lane(self):
+        with self.w.stream, patch.object(stage, "MotionGate", return_value=self.gate), \
+                patch.object(stage.checkpoint, "select") as select:
+            self.baseline()
+
+            def zone_read(*args, **kwargs):
+                self.queue(True)
+                return dict(zoneIdCandidate=stage.checkpoint.ZONE)
+
+            self.gate.observe_during = zone_read
+            adapter = SimpleNamespace(host="LEGION", selection={})
+            with self.assertRaisesRegex(stage.wp.Stopped, "Encounter"):
+                stage.run_stage(adapter, self.w, None, stage.checkpoint.ZONE,
+                                approach=True, next_watch_root=self.w.root)
+            select.assert_not_called()
+            self.check_interruption()
+
+    def test_benign_pending_rows_still_cancel_the_pulse(self):
+        with self.w.stream:
+            self.baseline()
+            self.gate.watch_entry = lambda _: self.queue(False)
+            with self.assertRaisesRegex(stage.wp.Stopped, "Observation changed"):
+                self.move()
+            self.assertEqual(self.w.last.report["sequence"], 4)
+            self.w.stream.require_current(self.w.last)
+            self.gate.pool.submit.assert_not_called()
+            self.w.monitor.assert_not_called()
+
+    def test_stale_observation_fails_closed(self):
+        with self.assertRaisesRegex(stream.StreamError, "stale"), self.w.stream:
+            self.baseline()
+            clock = SimpleNamespace(monotonic=lambda: self.w.last.sampled_at+1.)
+            with patch.object(stream, "time", clock):
+                self.gate.require_reviewed_row()
+        self.assertTrue(self.w.stop.is_set())
+        self.w.monitor.assert_not_called()
+        self.gate.pool.submit.assert_not_called()
+
+    def test_sequence_gap_stops_both_even_with_attack(self):
+        with self.assertRaises(stream.StreamError), self.w.stream:
+            self.baseline()
+            self.feed.push(frame(4, attacked=True))
+            self.assertTrue(self.feed.closing.wait(1.))
+            self.gate.require_reviewed_row()
+        self.assertTrue(self.w.stop.is_set())
+        self.w.monitor.assert_not_called()
+        self.gate.pool.submit.assert_not_called()

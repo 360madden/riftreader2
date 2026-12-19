@@ -27,8 +27,11 @@ class CheckpointStageTests(unittest.TestCase):
         self.enterContext(patch.object(cp, "checkpoints", return_value=[ROW]))
         self.build = self.enterContext(patch.object(cp, "TerrainFeedback", return_value=self.lane))
         self.zone = self.enterContext(patch.object(stage, "native_zone", return_value=dict(zoneIdCandidate=cp.ZONE)))
-        self.gate = self.enterContext(patch.object(stage, "MotionGate")).return_value
-        self.gate.observe_during.side_effect = lambda f, *a, **kw: f(*a, **kw)
+        self.gate = stage.MotionGate(self.window, Mock())
+        self.enterContext(patch.object(stage, "MotionGate", return_value=self.gate))
+        self.gate.observe_during = Mock(side_effect=lambda f, *a, **kw: f(*a, **kw))
+        self.gate.idle = Mock()
+        self.window.stream.caught_up.return_value = True
         self.read = self.enterContext(patch.object(stage.wp, "read_stationary", return_value=self.pose))
         for op in ("align_heading", "run_leg"):
             self.enterContext(patch.object(stage.wp, op, side_effect=AssertionError))
@@ -83,7 +86,7 @@ class CheckpointStageTests(unittest.TestCase):
         result = self.run_one()
         self.assertFalse(result["inputSent"])
         self.assertEqual(result["approach"]["action"], "face")
-        self.window.stream.require_current.assert_called_once_with(self.window.last)
+        self.window.stream.caught_up.assert_called_once_with(self.window.last)
         self.adapter.pulse.assert_not_called()
         self.build.assert_called_once()
         self.gate.idle.assert_called_once()
@@ -94,6 +97,28 @@ class CheckpointStageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed Watch checkpoint"):
             replay._checkpoint(self.root, data, self.pose.position, self.lane)
 
+    def test_final_post_idle_attack_is_serviced_before_leaving_stage(self):
+        self.window.defend = True
+        self.window.stream.hazardous = False
+        self.window.stop = Mock()
+        self.window.stop.movement_file.exists.return_value = False
+        self.window._guard, self.window._drain, self.window.monitor = Mock(), Mock(), Mock()
+        self.window.release, self.window.decision = None, {"action": "watch"}
+        self.adapter.latest = self.pose
+        self.gate.pulses = 1
+
+        def finish():
+            self.assertEqual(self.gate.idle.call_count, 2)
+            self.window.stream.hazardous = True
+
+        self.window.finish_motion = Mock(side_effect=finish)
+        with patch.object(stage.wp, "align_heading", return_value=(self.pose, [{}])), \
+                patch.object(stage.wp, "verify_stopped_pose", return_value={"status": "pass"}), \
+                self.assertRaisesRegex(stage.wp.Stopped, "Encounter"):
+            self.run_one()
+        self.window.finish_motion.assert_called_once_with()
+        self.window.monitor.assert_called_once_with(6.)
+
     def test_wrong_zone_or_player_or_missing_telemetry_never_select(self):
         self.zone.return_value = dict(zoneIdCandidate="changed")
         with self.assertRaisesRegex(stage.DefenseError, "zone-changed"):
@@ -102,7 +127,7 @@ class CheckpointStageTests(unittest.TestCase):
         self.window.key = 11
         with self.assertRaisesRegex(stage.DefenseError, "lua-pose"):
             self.run_one()
-        self.window.stream.require_current.side_effect = ValueError("expired")
+        self.window.stream.caught_up.side_effect = ValueError("expired")
         with self.assertRaisesRegex(ValueError, "expired"):
             self.run_one()
         self.build.assert_not_called()

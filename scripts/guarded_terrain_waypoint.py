@@ -85,6 +85,14 @@ class MotionGate:
         self.check()
         return False
 
+    def require_reviewed_row(self):
+        # caught_up checks freshness and ownership atomically without making
+        # a new pending observation fatal to the defense stream. Even a benign
+        # new row invalidates this movement decision.
+        if not self.window.stream.caught_up(self.window.last):
+            self.check()
+            raise wp.Stopped("Observation changed before movement. Review required.")
+
     def idle(self):
         self.check()
         try:
@@ -135,7 +143,7 @@ class MotionGate:
                "--expect-input-tick", str(before), "--owner-pid", str(w.native.owner[0]),
                "--owner-start-ticks", str(w.native.owner[1]), "--expect-player-key", str(w.key),
                "--max-health", str(w.maximum)]
-        w.stream.require_current(w.last)
+        self.require_reviewed_row()
         _check(0 <= time.monotonic()-pose.acquired < 2 and w.remaining() >= 3.5,
                "pose-or-review-expired")
         self.pulses += 1
@@ -315,7 +323,7 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         if next_watch_root is not None:
             # Select once from this window's own addon observation. Recheck
             # both native poses on the reconstructed terrain before any pulse.
-            window.stream.require_current(window.last)
+            gate.require_reviewed_row()
             selected_at = time.monotonic()
             frame = window.last.frame
             point = _lua_position(frame, window.key)
@@ -376,6 +384,8 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         gate.check()
         _verify_player(adapter.latest, window.last.frame, window.key)
         gate.idle()
+        window.finish_motion()
+        gate.check()
         return dict(details, **{k: result[k] for k in ("status", "position", "bearing", "pulses", "distance",
                                                  "headingError", "allPulsesReleased") if k in result})
 
