@@ -1,0 +1,121 @@
+"""Synthetic grade and discontinuity checks, plus the optional Watch archive."""
+import math
+from pathlib import Path
+import unittest
+
+from scripts import waypoint_bridge_fence as pins
+from scripts.verify_navigation_sweep import read_mesh
+from scripts.waypoint_bridge_floor import strip_grade
+
+
+def sheet(left=-3., right=3., height=lambda x, z: 0., width=2.):
+    a, b, c, d = [(x, height(x, z), z) for x in (left, right) for z in (-width, width)]
+    return [(a, b, c), (c, b, d)]
+
+
+def check(faces, deck=()):
+    return strip_grade(faces, deck, (-1., 0.), (1., 0.), width=1., padding=.5)
+
+
+class StripGradeTests(unittest.TestCase):
+    def test_upper_envelope_can_swap_layers_inside_faces(self):
+        terrain = sheet(height=lambda x, z: -.12*x)
+        deck = sheet(height=lambda x, z: .15*x+.2*z)
+        r = check(terrain+deck, [3, 2])
+        self.assertEqual(r["terrainFaces"], [0, 1])
+        self.assertEqual(r["deckFaces"], [2, 3])
+        self.assertEqual(r["hidden"], [])
+        self.assertIsNone(r["minimumBoundaryBurial"])
+        self.assertAlmostEqual(r["maximumSlope"], .25+1e-7, places=12)
+        self.assertAlmostEqual(r["maximumDegrees"], math.degrees(math.atan(r["maximumSlope"])))
+
+    def test_opposite_layers_can_hide_steep_floor_but_not_ties(self):
+        steep = sheet(height=lambda x, z: x-1.51)
+        for layers in (steep+sheet(), sheet()+steep):
+            r = check(layers, range(2))
+            self.assertEqual(r["hidden"], [0, 1] if layers[0] == steep[0] else [2, 3])
+            self.assertEqual(r["maximumSlope"], 1e-7)
+        for edge in (1.50, 1.49):
+            with self.assertRaisesRegex(ValueError, "grade"):
+                check(sheet()+sheet(height=lambda x, z: x-edge), [2, 3])
+
+    def test_partial_ramp_emerges_from_buried_edge(self):
+        r = check(sheet()+sheet(-.5, 3., lambda x, z: x/8), [2, 3])
+        self.assertAlmostEqual(r["minimumBoundaryBurial"], .0625)
+        self.assertGreater(r["maximumSlope"], .125)
+        self.assertFalse(r["hidden"])
+
+    def test_unmatched_edge_must_be_buried_along_its_entire_length(self):
+        # Both ends are below the terrain but the middle crosses a narrow trough.
+        terrain = sheet(-3., 0., lambda x, z: -x/8)+sheet(0., 3., lambda x, z: x/8)
+        island = [((-1., .01, 0.), (1., .01, 0.), (1., .01, .5))]
+        with self.assertRaisesRegex(ValueError, "boundary"):
+            check(terrain+island, [4])
+
+    def test_steps_and_coincident_ledge_boundaries_fail(self):
+        for jump in (1e-10, -1e-10):
+            left = sheet(-3., 0.)
+            right = sheet(0., 3., lambda x, z: jump)
+            for deck in ([], [2, 3]):
+                with self.assertRaisesRegex(ValueError, "boundary"):
+                    check(left+right, deck)
+        with self.assertRaisesRegex(ValueError, "boundary"):
+            check(sheet()+sheet(0., 3.), [2, 3])
+
+    def test_gap_overlap_and_inadequate_endpoint_or_side_padding(self):
+        with self.assertRaisesRegex(ValueError, "gap"):
+            check(sheet(-3., 0.)+sheet(1e-11, 3.))
+        for faces in (sheet(right=1.499), sheet(width=.999)):
+            with self.assertRaisesRegex(ValueError, "gap"):
+                check(faces)
+        for faces in (sheet()+sheet(), sheet(-3., 1e-11)+sheet(0., 3.)):
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                check(faces)
+
+    def test_tangent_spike_and_vertical_face_fail(self):
+        for face in (((0., 3., 1.), (0., 3., 2.), (1., 3., 2.)),
+                     ((0., 0., 0.), (1., 0., 0.), (1., 3., 0.))):
+            with self.assertRaisesRegex(ValueError, "tangent"):
+                check(sheet()+[face], [2])
+
+    def test_reverse_diagonal_matches_and_distant_faces_do_not_contribute(self):
+        faces = sheet(-8., 8., lambda x, z: x/8-z/4, width=8.)+sheet(12., 13.)
+        a, b = (-1., -1.), (1., 2.)
+        r = strip_grade(faces, set(), a, b)
+        self.assertEqual(r, strip_grade(faces, [], b, a))
+        self.assertEqual(r["terrainFaces"], [0, 1])
+        self.assertGreater(r["maximumSlope"], math.hypot(.125, .25))
+
+    def test_invalid_sources_and_parameters(self):
+        for invalid in ([], [[(math.inf, 0, 0)]*3], [(0, 1, 2)]):
+            with self.assertRaises(ValueError):
+                check(invalid)
+        for deck in ([True], [-1], [2], [1, 1], None):
+            with self.assertRaises(ValueError):
+                check(sheet(), deck)
+        for end, w, p in (((0, 0), 1., 1.), ((1, 0), 0., 1.), ((1, 0), 1., -1.),
+                          ((1, 0), math.nan, 1.), ((1, math.inf), 1., 1.)):
+            with self.assertRaises(ValueError):
+                strip_grade(sheet(), [], (0, 0), end, width=w, padding=p)
+
+
+ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
+MODEL = ROOT/"livecheck-connect-02/west-plaza-model.json"
+MESH = ROOT/"livecheck-archive-02/p0384-body02.obj"
+
+
+@unittest.skipUnless(MODEL.is_file() and MESH.is_file(), "optional Watch geometry unavailable")
+class WatchGradeTests(unittest.TestCase):
+    def test_two_padded_strips_from_tip_to_far_flat(self):
+        floors = pins._load(MODEL, pins.MODEL)["supports"]
+        body, _ = read_mesh(MESH, pins.MESH)
+        mesh = {tuple(sorted(face)) for face in body}
+        deck = {i for i, f in enumerate(floors) if tuple(sorted(map(tuple, f))) in mesh}
+        self.assertEqual((len(floors), len(deck)), (930, 76))
+        a, b, c = (7221.450000000005, 3050.), (7225.45, 3052.56), (7346.45, 3050.89)
+        for start, end, counts, slope in ((a, b, [23, 4, 7], .14567661162519824),
+                                          (b, c, [70, 76, 49], .14567684507758624)):
+            r = strip_grade(floors, deck, start, end)
+            self.assertEqual([len(r[k]) for k in ("terrainFaces", "deckFaces", "hidden")], counts)
+            self.assertAlmostEqual(r["maximumSlope"], slope, places=12)
+            self.assertGreater(r["minimumBoundaryBurial"], .014109)
