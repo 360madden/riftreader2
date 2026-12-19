@@ -8,7 +8,7 @@ namespace RiftReader2.Live.Control;
 /// Windows last-input ticks are interference checks, not proof of origin.
 /// </summary>
 internal sealed class MoveKeyInterlock(
-    MoveKeyInterlock.Pins pins, string key, PlayerActionObservation sample,
+    MoveKeyInterlock.Pins pins, DesktopTarget target, string key, PlayerActionObservation sample,
     Func<bool> ownerAlive, Func<bool> stopRequested,
     Func<int?, string[]> pressed, Func<uint> inputTick, Func<DateTimeOffset> utcNow)
 {
@@ -19,7 +19,8 @@ internal sealed class MoveKeyInterlock(
         bool ExternalInput, uint ExpectedInputTick, uint? DownInputTick, uint? UpInputTick,
         DateTimeOffset? UpSampledAtUtc, uint? LastInputTick, DateTimeOffset SampledAtUtc,
         string PlayerKey, string SelectedTargetKey, long Health, long MaximumHealth, bool Combat,
-        int OwnerPid, long OwnerStartTicks, string StopFile, string[]? DesktopInputsDown)
+        int OwnerPid, long OwnerStartTicks, string StopFile, string[]? DesktopInputsDown,
+        string WindowHandle, string ExecutablePath)
     {
         public string Schema => "rr2.move-key-interlock/1";
     }
@@ -72,7 +73,12 @@ internal sealed class MoveKeyInterlock(
     private DateTimeOffset? released;
     private string[]? inputs;
 
-    private void Reject(string code) => Interlocked.CompareExchange(ref reason, code, null);
+    // A simultaneous failure must never look like a safe handoff caused only by STOP.
+    private void Reject(string code)
+    {
+        Interlocked.CompareExchange(ref reason, code, null);
+        if (code != "stop-requested") Interlocked.CompareExchange(ref reason, code, "stop-requested");
+    }
 
     private void Interference(string code)
     {
@@ -165,11 +171,59 @@ internal sealed class MoveKeyInterlock(
         Current(foreground);
         if (!completed || phase != Phase.Released || down is null || up is null || released is null
             || last != up || inputs is not { Length: 0 })
-            Reject("pulse-unconfirmed");
+            Interlocked.CompareExchange(ref reason, "pulse-unconfirmed", null);
         return new(reason is null ? "completed" : "halted", reason, stopped, external,
             pins.ExpectedInputTick, down, up, released, last, sample.SampledAtUtc,
             sample.PlayerKey.ToString(CultureInfo.InvariantCulture),
             sample.TargetKey.ToString(CultureInfo.InvariantCulture), sample.Health, sample.MaximumHealth,
-            sample.Combat, pins.OwnerPid, pins.OwnerStartTicks, pins.StopFile, inputs);
+            sample.Combat, pins.OwnerPid, pins.OwnerStartTicks, pins.StopFile, inputs,
+            target.WindowHandle, target.ExecutablePath);
+    }
+
+    // No player observation or executor call has taken place at this point.
+    internal static object BlockedByStop(MoveKeyCommand.Options options, DesktopTarget ready,
+        uint tick, string[] held, DateTimeOffset checkedAtUtc)
+    {
+        var pins = options.Interlock!;
+        if (!ready.IsForeground || tick != pins.ExpectedInputTick || held.Length != 0)
+            throw new InvalidOperationException("Intervention before movement admission.");
+        return new
+        {
+            status = "blocked",
+            reason = "interlock-stop-before-admission",
+            inputSent = false,
+            machine = ready.MachineName,
+            ready.ProcessId,
+            ready.ProcessStartUtcTicks,
+            ready.ExecutableSha256,
+            options.Keys,
+            options.HoldMilliseconds,
+            options.XyzSettleMilliseconds,
+            windowsInputAttempted = false,
+            windowsInputInserted = false,
+            keyDownAttempts = 0,
+            keyDownInsertions = 0,
+            keySendEvents = Array.Empty<object>(),
+            keyReleaseFallbacks = Array.Empty<object>(),
+            interlock = new
+            {
+                schema = "rr2.move-key-interlock/1",
+                status = "halted",
+                reason = "stop-requested",
+                stopRequested = true,
+                externalInput = false,
+                pins.ExpectedInputTick,
+                lastInputTick = tick,
+                checkedAtUtc,
+                expectedPlayerKey = pins.PlayerKey.ToString(CultureInfo.InvariantCulture),
+                expectedMaximumHealth = pins.MaximumHealth,
+                pins.OwnerPid,
+                pins.OwnerStartTicks,
+                pins.StopFile,
+                desktopInputsDown = held,
+                ready.WindowHandle,
+                ready.ExecutablePath
+            }
+        };
     }
 }

@@ -18,6 +18,8 @@ public sealed class MoveKeyInterlockTests
     private static readonly string[] Walk = ["--key", "w", "--measure-xyz", "--trace-xyz", "--xyz-settle-ms", "200"];
     private static readonly DateTimeOffset At = new(2026, 12, 20, 1, 2, 3, TimeSpan.Zero);
     private static readonly PlayerActionObservation Idle = new(false, 0, 18208, 18208, 789, At);
+    private static readonly DesktopTarget Target = new("LEGION", 456, 789, "0xABC",
+        @"C:\Game\rift_x64.exe", Build, true, 0, 0, 800, 600);
 
     [Fact]
     public void PinGroupIsAtomicAndNarrowerThanLegacyMovement()
@@ -115,7 +117,7 @@ public sealed class MoveKeyInterlockTests
 
         public Pulse(PlayerActionObservation? sample = null)
         {
-            Check = new(new(StopFile: MoveKeyInterlockTests.Stop, 0, 123, 456, 789, 18208), "w", sample ?? Idle,
+            Check = new(new(StopFile: MoveKeyInterlockTests.Stop, 0, 123, 456, 789, 18208), Target, "w", sample ?? Idle,
                 () => !Lost, () => Stop, ignored => { Ignored = ignored; return Held ? ["other"] : []; },
                 () => FailedTick ? throw new IOException() : Tick, () => Now);
         }
@@ -140,6 +142,29 @@ public sealed class MoveKeyInterlockTests
         public void ButtonDown(string button) => throw new NotSupportedException();
         public void ButtonUp(string button) => throw new NotSupportedException();
         public void Wheel(int notches) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public void EarlyStopCannotClaimAnIdleSampleOrHideOtherIntervention()
+    {
+        var options = Parse([.. Common, .. Pins, .. Walk]);
+        var early = MoveKeyInterlock.BlockedByStop(options, Target, 0, [], At);
+        var row = JsonDocument.Parse(SerializeReceipt(true, early, null)).RootElement;
+        Assert.Equal("interlock-stop-before-admission", row.GetProperty("reason").GetString());
+        Assert.Equal(0, row.GetProperty("keyDownAttempts").GetInt32());
+        var check = row.GetProperty("interlock");
+        Assert.False(check.TryGetProperty("sampledAtUtc", out _));
+        Assert.Equal("789", check.GetProperty("expectedPlayerKey").GetString());
+        Assert.Equal(Target.WindowHandle, check.GetProperty("windowHandle").GetString());
+        Assert.Equal(Target.ExecutablePath, check.GetProperty("executablePath").GetString());
+        Assert.Throws<InvalidOperationException>(() =>
+            MoveKeyInterlock.BlockedByStop(options, Target, 1, [], At));
+        Assert.Throws<InvalidOperationException>(() =>
+            MoveKeyInterlock.BlockedByStop(options, Target, 0, ["other"], At));
+        var pulse = new Pulse { Stop = true };
+        Assert.False(pulse.IsTargetCurrent());
+        pulse.Lost = true;
+        Assert.Equal("owner-lost", pulse.Check.Finish(false, true).Reason);
     }
 
     [Fact]

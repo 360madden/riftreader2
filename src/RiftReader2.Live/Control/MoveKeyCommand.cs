@@ -565,10 +565,18 @@ internal static class MoveKeyCommand
         if (options.Interlock is { } pins)
         {
             if (pins.OwnerPid == Environment.ProcessId
-                || new DriveInfo(Path.GetPathRoot(pins.StopFile)!).DriveType != DriveType.Fixed
-                || MoveKeyInterlock.IsStopped(pins.StopFile))
-                throw new InvalidOperationException("Interlock owner or STOP file blocked movement.");
+                || new DriveInfo(Path.GetPathRoot(pins.StopFile)!).DriveType != DriveType.Fixed)
+                throw new InvalidOperationException("Invalid interlock owner or STOP path.");
             _ = supervisor!.SafeHandle; // Retain this exact process for the whole pulse.
+            if (MoveKeyInterlock.IsStopped(pins.StopFile))
+            {
+                if (Inspect() != ready || supervisor.HasExited)
+                    throw new InvalidOperationException("Window or owner lost before admission.");
+                var held = WindowsControlDesktop.ReadPlayerActionInputs();
+                Report(true, MoveKeyInterlock.BlockedByStop(options, ready,
+                    WindowsControlDesktop.LastInputTick(), held, DateTimeOffset.UtcNow));
+                return 2;
+            }
         }
         // An unavailable BEFORE capture blocks the pulse; an unavailable AFTER
         // capture never conceals a completed action or causes it to be repeated.
@@ -602,7 +610,7 @@ internal static class MoveKeyCommand
                 throw new InvalidDataException("XYZ before-sample player mismatch.");
             var idle = await PlayerActionGuard.ReadIdleInSessionAsync(session!, options.Pid,
                 startTicks, request.PlayerKey, request.MaximumHealth, token);
-            interlock = new(request, options.Keys[0], idle, () => !supervisor!.HasExited,
+            interlock = new(request, ready, options.Keys[0], idle, () => !supervisor!.HasExited,
                 () => MoveKeyInterlock.IsStopped(request.StopFile), WindowsControlDesktop.ReadPlayerActionInputs,
                 WindowsControlDesktop.LastInputTick, () => DateTimeOffset.UtcNow);
         }
