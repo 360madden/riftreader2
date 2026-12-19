@@ -116,8 +116,14 @@ def _slope_degrees(gradient2):
     return math.degrees(math.atan(math.sqrt(gradient2)))
 
 
-def profile(points, triangles, *, offset):
-    """Check for geometric gaps and report the original path's Y above the floor."""
+def profile(points, triangles, *, offset, slope_adjusted=False):
+    """Report original Y residuals separately from a simulated foot path.
+
+    On a plane of gradient g, a radius .50 sphere needs its center
+    .50 * sqrt(1 + |g|^2) above that plane along world Y. For the optional
+    model, keep the higher of the two requirements where slopes meet.
+    Neither reconstruction establishes the actual player's height.
+    """
     if (not isinstance(points, (tuple, list)) or len(points) < 2 or not triangles
             or (len(points)-1)*len(triangles) > 2_000_000):
         raise ValueError("expected 1..2000000 segment/face pairs")
@@ -135,6 +141,7 @@ def profile(points, triangles, *, offset):
     out, sections = [], []
     residual_min, residual_max = math.inf, -math.inf
     worst_jump = worst_slope = 0
+    last_xz = None
     previous = None
     for leg, (a, b) in enumerate(pairwise(pts)):
         x0, x1 = sorted((points[leg][0], points[leg+1][0]))
@@ -156,18 +163,34 @@ def profile(points, triangles, *, offset):
             worst_slope = max(worst_slope, gradient2)
             sections.append(dict(segment=leg, face=i, start=float(lo), end=float(hi),
                                  jump=float(jump)))
+            lift = 0.
+            if slope_adjusted:
+                if jump:
+                    raise ValueError("slope model requires continuous support")
+                lift = .5 * (math.sqrt(1 + gradient2) - 1)
             for t in (lo, hi):
                 x, y, z = (s+t*(e-s) for s, e in zip(a, b))
                 previous = base+rise*t
                 residual_min = min(residual_min, y-previous)
                 residual_max = max(residual_max, y-previous)
                 foot = [float(x), float(previous+Fraction(offset)), float(z)]
+                if slope_adjusted:
+                    foot[1] += lift
+                    if not -1e7 <= foot[1] <= 1e7:
+                        raise ValueError("slope model exceeds coordinate bounds")
+                    # Only an exact shared boundary can coalesce. A short
+                    # exposed interval still contributes both endpoints.
+                    if last_xz == (x, z):
+                        out[-1][1] = max(out[-1][1], foot[1])
+                        continue
+                    last_xz = (x, z)
                 if not out or out[-1] != foot:
                     out.append(foot)
 
     # A resolved step still appears explicitly. Never promote a step, steep
     # incline or even a perfectly continuous profile to a traversable route.
     return dict(schema="rr2.floor-profile/1", footOffset=offset, sections=sections,
+                slopeAdjusted=slope_adjusted,
                 maxJump=float(worst_jump), maxSlopeDegrees=_slope_degrees(worst_slope),
                 minFootDelta=float(residual_min), maxFootDelta=float(residual_max),
                 pointsXYZ=out, simulationOnly=True, inputSent=False, executionEligible=False,
@@ -180,11 +203,13 @@ def main(argv=None):
     parser.add_argument("floor", type=Path, help="triangular OBJ for one explicit floor layer")
     parser.add_argument("--mesh-sha256", required=True)
     parser.add_argument("--offset", type=float, required=True)
+    parser.add_argument("--slope-adjusted", action="store_true",
+                        help="simulate a 0.50 radius foot on continuous inclined surfaces")
     args = parser.parse_args(argv)
     try:
         points, digest = _read_document(args.path, MAX_CANDIDATE_BYTES)
         mesh, mesh_hash = read_mesh(args.floor, args.mesh_sha256)
-        report = profile(points, mesh, offset=args.offset)
+        report = profile(points, mesh, offset=args.offset, slope_adjusted=args.slope_adjusted)
     except (OSError, ValueError, OverflowError, RecursionError) as exc:
         print(f"Invalid floor profile: {exc}", file=sys.stderr)
         return 2

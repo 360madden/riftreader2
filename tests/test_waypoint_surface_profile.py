@@ -30,6 +30,23 @@ class ProfileTests(unittest.TestCase):
         self.assertFalse(p["executionEligible"])
         self.assertTrue(p["STOP"])
 
+    def test_slope_model_raises_shared_edge_but_preserves_raw_measurement(self):
+        floor = [(0, 0, 0), (2, 0, 0), (0, 0, 2)]
+        ramp = [(0, -.5, 0), (2, 1.5, 0), (0, -.5, 2)]
+        path = [[0, .125, .25], [1, .625, .25]]
+        raised = profile(path, [floor, ramp], offset=.06, slope_adjusted=True)
+        back = profile(path[::-1], [floor, ramp], offset=.06, slope_adjusted=True)
+        self.assertEqual(raised["pointsXYZ"], back["pointsXYZ"][::-1])
+        self.assertEqual(len(raised["pointsXYZ"]), 3)
+        self.assertAlmostEqual(raised["pointsXYZ"][1][1], .06 + .5*(math.sqrt(2)-1))
+        self.assertEqual(raised["minFootDelta"], .125)
+        self.assertEqual(raised["maxFootDelta"], .375)
+        self.assertFalse(raised["executionEligible"])
+        with self.assertRaisesRegex(ValueError, "continuous support"):
+            profile([[0, 0, .5], [2, 0, .5]], strip(0, 1)+strip(1, 2, .01),
+                    offset=.06, slope_adjusted=True)
+
+
     def test_subsample_hole_and_projected_wall_do_not_support_a_path(self):
         after = math.nextafter(1., math.inf)
         mesh = strip(0, 1) + strip(after, 2) + [[(1, 0, 0), (1, 0, 1), (1, 8, 1)]]
