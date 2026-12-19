@@ -345,7 +345,7 @@ class RetainedTests(unittest.TestCase):
                          "paired motion and West archives unavailable")
     def test_two_bend_detour_keeps_motion_clear_and_support_unverified(self):
         a, b = (ROOT/f"bridge-variant/motion-{n}-01.json" for n in (367, 368))
-        report = course.review(ROOT, motion_367=a, motion_368=b, from_west=True, detour=True)
+        report = course.review(ROOT, motion_367=a, motion_368=b, from_west=True, detour=True, tangent_gap_y=0.)
         self.assertTrue(report["detour"] and report["simulationOnly"] and report["STOP"])
         self.assertFalse(report["inputSent"] or report["executionEligible"] or report["navigationQualified"]
                          or report["anchorExtentsVerified"] or report["worldCollisionVerified"]
@@ -354,7 +354,10 @@ class RetainedTests(unittest.TestCase):
         self.assertEqual([s["stages"] for s in report["strips"]], [4, 4, 40])
         self.assertEqual(report["strips"][0]["originXZ"], course.TIP[::2])
         self.assertEqual(report["strips"][-1]["endXZ"], course.EXIT)
-        self.assertAlmostEqual(report["distanceXZ"], 207.84627836206)
+        self.assertTrue(report["seamDetour"]["STOP"])
+        self.assertEqual(len(report["seamDetour"]["guides"]), 11)
+        self.assertEqual(report["tangentModel"]["gapY"], 0.)
+        self.assertAlmostEqual(report["distanceXZ"], 208.085034, places=5)
         for n, gap, size in ((367, .53358949578, 296), (368, .77611788937, 332)):
             name = f"motion{n}"
             self.assertAlmostEqual(report[name]["minimumGap"], gap)

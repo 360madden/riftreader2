@@ -462,6 +462,9 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
                     liveStopXYZ=TIP, anchorExtentsVerified=False, **LIMITS, **extra)
     if from_west:
         prefix, heading, start = _west(Path(root))
+        if detour:
+            from scripts.waypoint_seam_detour import replace_seam
+            prefix, extra["seamDetour"] = replace_seam(root, prefix)
         _require(len(legs) == 48 and prefix[-1][1] == legs[0][0], "invalid bridge handoff")
         legs = prefix + legs
         distance += math.fsum(planar_distance(p, q) for p, q, _ in prefix)
@@ -502,7 +505,8 @@ def main(argv=None):
     parser.add_argument("--motion-367", type=Path, help="test the pinned Watch 367 motion envelope")
     parser.add_argument("--motion-368", type=Path, help="test the pinned Watch 368 motion envelope")
     parser.add_argument("--detour", action="store_true",
-                        help="test two fixed bends around both tracks, requires --motion-367 and --motion-368")
+                        help="test two bends around the tracks and, with --from-west, skirt the steep seam. "
+                             "Requires --motion-367 and --motion-368.")
     parser.add_argument("--tangent-gap-y", type=float,
                         help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
     try:
