@@ -93,13 +93,29 @@ def compare(floor, mesh_sha256, *, native=None, pair=None, pulse=None):
             raise ValueError("samples overlap or reorder")
         previous = end
     points = [[row[k] for k in "xyz"] for row in rows]
+    result = compare_points(floor, mesh_sha256, points)
+    for sample, row in zip(result["samples"], rows):
+        sample.update(startedAtUtc=row["startedAtUtc"], completedAtUtc=row["completedAtUtc"])
+    return dict(result, schema="rr2.motion-terrain/1", status="candidate-only",
+                identity=identity, unitKey=unit, sources=sources,
+                scope="Sampled cached XYZ and modeled chords only. No measured path between reads, "
+                      "world match, freshness, game response or collision proof.",
+                STOP=True, navigationQualified=False, executionEligible=False,
+                inputSent=False, focusChanged=False, worldCollisionVerified=False)
+
+
+def compare_points(floor, mesh_sha256, points):
+    """Compare ordered sample centers and disks without inferring source timing."""
+    if not 2 <= len(points) <= 128:
+        raise ValueError("expected 2..128 sample positions")
     mesh, digest = read_mesh(floor, mesh_sha256)
     local, indices = _nearby(mesh, points)
     samples = []
-    for row, point in zip(rows, points):
-        check = compare_sample(dict(zip("xyz", point)), local)
-        check.update(face=indices[check["face"]], startedAtUtc=row["startedAtUtc"],
-                     completedAtUtc=row["completedAtUtc"])
+    for point in points:
+        check = compare_sample(dict(zip("xyz", point)), local, allow_shared=True)
+        check["face"] = indices[check["face"]]
+        if "sharedEdgeFaces" in check:
+            check["sharedEdgeFaces"] = [indices[i] for i in check["sharedEdgeFaces"]]
         samples.append(check)
 
     # Check for unsupported gaps or steps even when both endpoints agree.
@@ -115,17 +131,14 @@ def compare(floor, mesh_sha256, *, native=None, pair=None, pulse=None):
     span = max(math.dist(a, b) for a, b in combinations(planar, 2))
     changed = span > 2*float(RADIUS)
     matches = all(s["diskWithinReference"] is True for s in samples)
-    return dict(schema="rr2.motion-terrain/1", status="candidate-only",
-                identity=identity, unitKey=unit, sources=sources, meshSha256=digest,
+    bounds = [s["worstAbsoluteResidualY"] for s in samples]
+    return dict(meshSha256=digest,
                 samples=samples, sampleCount=len(samples), maxSeparationXZ=span,
                 netDisplacementXZ=math.dist(planar[0], planar[-1]),
                 exceedsTwoErrorRadii=changed, allDisksWithinReference=matches,
                 maxAbsoluteResidualY=max(abs(s["residualY"]) for s in samples),
-                chordSupport=support, comparisonPassed=changed and matches and support["continuous"],
-                scope="Sampled cached XYZ and modeled chords only. No measured path between reads, "
-                      "world match, freshness, game response or collision proof.",
-                STOP=True, navigationQualified=False, executionEligible=False,
-                inputSent=False, focusChanged=False, worldCollisionVerified=False)
+                maxDiskResidualY=None if None in bounds else max(bounds),
+                chordSupport=support, comparisonPassed=changed and matches and support["continuous"])
 
 
 def main(argv=None):

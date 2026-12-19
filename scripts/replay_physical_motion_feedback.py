@@ -14,6 +14,7 @@ if __package__ in (None, ""):
 from scripts import physical_route_preview as preview
 from scripts import replay_physical_telemetry_zone as zone
 from scripts import physical_move_key_calibration as calibration
+from scripts.physical_motion_terrain import compare_points
 
 # Diagnostic comparisons only. These do not establish reader accuracy.
 XZ = 0.010
@@ -65,8 +66,9 @@ def lua_points(summary, report, verified):
     return sorted(first.items()), sorted((k, v) for k, v in second.items() if k > boundary)
 
 
-def replay(summary, native, pulse=None, *, after=None):
+def replay(summary, native, pulse=None, *, after=None, floor=None, mesh_sha256=None):
     summary, native = Path(summary), Path(native)
+    require((floor is None) == (mesh_sha256 is None), "terrain-requires-floor-and-sha256")
     paired = after is not None
     require(not paired or pulse is not None, "paired-bursts-require-pulse")
     verified = zone.replay(summary)
@@ -135,6 +137,17 @@ def replay(summary, native, pulse=None, *, after=None):
     changed = min(error(a, b)[0], error(c, d)[0]) >= MIN_CHANGE
     agreement = close(a, c) and close(b, d)
     matched = stable and changed and agreement
+    extra = {}
+    if floor is not None:
+        # The last pass-1 point anchors the change. Keep every newer retained
+        # publisher sequence from pass 2, including repeated XYZ and outliers.
+        frames = l1[-1:] + l2
+        terrain = compare_points(floor, mesh_sha256, [p for _, p in frames])
+        for sample, (sequence, _) in zip(terrain["samples"], frames):
+            sample["sequence"] = sequence
+        terrain["scope"] = "Observed Lua frames and modeled chords only. Missing sequences are not observations."
+        matched = matched and terrain["comparisonPassed"]
+        extra["luaTerrain"] = terrain
     return dict(schema="rr2.motion-feedback/1", status="matching-motion-candidates" if matched
                 else "inconclusive", sourceSha256=sources, host=verified["hostName"],
                 processId=verified["processId"], player=verified["playerUnitId"],
@@ -148,7 +161,7 @@ def replay(summary, native, pulse=None, *, after=None):
                 nativeIntermediateCount=None if paired else sum(
                     not close(xyz(r), a) and not close(xyz(r), b) for r in samples),
                 luaIntermediateCount=sum(not close(p, c) and not close(p, d) for _, p in l2),
-                STOP=True, executionEligible=False, navigationQualified=False,
+                STOP=True, executionEligible=False, navigationQualified=False, **extra,
                 scope=("Separate native bursts with an unobserved gap. " if paired else "") +
                       "Ordered endpoints only. No synchronized clocks, input causation, "
                       "intermediate path agreement, freshness guarantee or collision clearance.")
@@ -160,6 +173,8 @@ def main(argv=None):
     parser.add_argument("native", type=Path, help="native position burst spanning both scans or before scan 1")
     parser.add_argument("--after", type=Path, help="separate native burst after scan 2, requires --pulse")
     parser.add_argument("--pulse", type=Path, help="released move-key XYZ receipt between scans")
+    parser.add_argument("--floor", type=Path, help="also check ordered Lua samples against this single-level OBJ")
+    parser.add_argument("--mesh-sha256", help="required floor SHA256 with --floor")
     try:
         result = replay(**vars(parser.parse_args(argv)))
         print(json.dumps(result, allow_nan=False))

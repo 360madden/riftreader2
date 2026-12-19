@@ -87,6 +87,49 @@ class MotionTerrainTests(unittest.TestCase):
         self.assertIsNone(r["samples"][1]["diskWithinReference"])
         self.assertFalse(r["comparisonPassed"])
 
+    def test_shared_edge_covers_opposite_half_disks_in_either_winding(self):
+        for other in ("4 5 7", "7 5 4"):
+            self.mesh("v 20 0 30\nv 22 0 30\nv 20 0 32\nf 1 2 3\n"
+                      "v -4 0 0\nv 4 0 0\nv 0 .4 -4\nv 0 .2 4\nf 4 5 6\nf "+other+"\n")
+            report = self.result()
+            self.assertTrue(report["comparisonPassed"])
+            check = report["samples"][0]
+            self.assertFalse(check["singleFaceDisk"])
+            self.assertEqual(check["sharedEdgeFaces"], [1, 2])
+            for gradient, bound in zip((.1, .05), check["sharedEdgeBoundsY"]):
+                self.assertAlmostEqual(bound, .5*(math.sqrt(1+gradient**2)-1) + .01*gradient)
+            self.assertEqual(report["maxDiskResidualY"], max(check["sharedEdgeBoundsY"]))
+
+    def test_steeper_center_match_does_not_hide_wrong_height_across_edge(self):
+        self.mesh("v -4 0 0\nv 4 0 0\nv 0 2 -4\nv 0 0 4\nf 1 2 3\nf 1 2 4\n")
+        for row in self.burst["observations"]:
+            row["y"] = .06 + .5*(math.sqrt(1.25)-1)
+        self.write()
+        report = self.result()
+        self.assertAlmostEqual(report["maxAbsoluteResidualY"], 0)
+        self.assertGreater(report["maxDiskResidualY"], .05)
+        self.assertFalse(report["comparisonPassed"])
+
+    def test_steps_same_side_third_face_and_corner_are_unresolved(self):
+        base = "v -4 0 0\nv 4 0 0\nv 0 0 4\nf 1 2 3\n"
+        for extra in ("v -4 -.01 0\nv 4 -.01 0\nv 0 0 -4\nf 4 5 6\n",
+                      "v 0 0 3\nf 1 2 4\n",
+                      "v 0 0 -4\nf 1 2 4\nf 1 2 3\n",
+                      "v 0 0 -.005\nf 1 2 4\n"):
+            self.mesh(base+extra)
+            report = self.result()
+            self.assertIsNone(report["maxDiskResidualY"])
+            self.assertFalse(report["comparisonPassed"])
+
+    def test_off_center_seam_is_not_two_half_disks(self):
+        self.mesh("v -4 0 0\nv 4 0 0\nv 0 0 4\nv 0 0 -4\nf 1 2 3\nf 1 2 4\n")
+        self.burst["observations"][0]["z"] = .005
+        self.write()
+        report = self.result()
+        self.assertIsNone(report["samples"][0]["diskWithinReference"])
+        self.assertTrue(report["samples"][1]["diskWithinReference"])
+        self.assertFalse(report["comparisonPassed"])
+
     def test_manual_pair_and_split_native_refuse_owner_time_and_hash_changes(self):
         target = dict(self.burst["identity"], hostName="SIM", hwnd=1)
         target["processStartUtcTicks"] = str(target["processStartUtcTicks"])

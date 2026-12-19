@@ -28,9 +28,10 @@ RADIUS = Fraction("0.010")
 REFERENCE = .020327
 
 
-def _single_face_disk(mesh, selected, x, z):
-    """Sufficient proof on parsed coordinates. Decline near seams or stacked floors."""
+def _disk_support(mesh, selected, x, z):
+    """Prove a single face or exactly two half-disks meeting at a shared XYZ edge."""
     x, z = Fraction(x), Fraction(z)
+    candidates = []
     for index, triangle in enumerate(mesh):
         xs, _, zs = zip(*triangle)
         if min(xs) > x+RADIUS or max(xs) < x-RADIUS or min(zs) > z+RADIUS or max(zs) < z-RADIUS:
@@ -40,21 +41,34 @@ def _single_face_disk(mesh, selected, x, z):
         if not area:
             continue  # Vertical faces provide no floor support.
         # Cross / edge length is signed distance to the supporting line.
-        # Demand strict containment for the winner and a separating edge
-        # for every competing triangle. A tie leaves sensitivity unknown.
+        # An outside edge farther than the radius separates the whole face.
+        # Otherwise record every supporting line that touches the disk.
+        contacts = []
         for p, q in ((a, b), (b, c), (c, a)):
             dx, dz = q[0]-p[0], q[2]-p[2]
             cross = dx*(z-p[2]) - dz*(x-p[0])
             outside = cross*area < 0
             beyond = cross**2 > RADIUS**2 * (dx**2 + dz**2)
-            if index == selected and (outside or not beyond):
-                return False
             if outside and beyond:
                 break
+            if not beyond:
+                contacts.append((min(p, q), max(p, q), cross, (area > 0) == (p < q)))
         else:
-            if index != selected:
-                return False
-    return True
+            candidates.append((index, contacts))
+            if len(candidates) > 2:
+                return ()
+    if candidates == [(selected, [])]:
+        return (selected,)
+    if len(candidates) != 2 or any(len(edges) != 1 for _, edges in candidates):
+        return ()
+    # Only the shared edge may intersect the disk. Both other edges of
+    # each triangle strictly contain it. Require opposite interior sides
+    # independent of winding, exact XYZ continuity and the center on the edge.
+    a, b = (edges[0] for _, edges in candidates)
+    indices = tuple(i for i, _ in candidates)
+    if selected in indices and a[:2] == b[:2] and a[2] == b[2] == 0 and a[3] != b[3]:
+        return indices
+    return ()
 
 
 def compare(report, floor, mesh_sha256):
@@ -73,7 +87,7 @@ def compare(report, floor, mesh_sha256):
                 inputSent=False, focusChanged=False, worldCollisionVerified=False)
 
 
-def compare_sample(xyz, mesh):
+def compare_sample(xyz, mesh, *, allow_shared=False):
     """Evaluate one observation against the explicit single-level floor."""
     point = [xyz[axis] for axis in "xyz"]
     # The zero-length leg gives the point's actual support face and slope.
@@ -82,12 +96,25 @@ def compare_sample(xyz, mesh):
     slope = support["maxSlopeDegrees"]
     predicted = support["pointsXYZ"][0][1]
     residual = xyz["y"] - predicted
-    single = _single_face_disk(mesh, face, xyz["x"], xyz["z"])
+    faces = _disk_support(mesh, face, xyz["x"], xyz["z"])
+    single = len(faces) == 1
     # The slope correction is constant on one plane. Horizontal perturbation
     # of the fixed observation can change floor Y by r * |gradient|.
     variation = float(RADIUS) * math.tan(math.radians(slope)) if single else None
     worst = abs(residual) + variation if single else None
-    return dict(observedXYZ=xyz, face=face, slopeDegrees=slope, footOffset=OFFSET,
+    extra = {}
+    if allow_shared and len(faces) == 2:
+        # Both planes agree at the center but their slope lifts can differ.
+        # Bound the residual against each plane separately, including its lift.
+        bounds = []
+        for index in faces:
+            branch = profile([point, point], [mesh[index]], offset=OFFSET, slope_adjusted=True)
+            center = branch["pointsXYZ"][0][1]
+            gradient = math.tan(math.radians(branch["maxSlopeDegrees"]))
+            bounds.append(abs(xyz["y"] - center) + float(RADIUS)*gradient)
+        worst = max(bounds)
+        extra.update(sharedEdgeFaces=list(faces), sharedEdgeBoundsY=bounds)
+    return dict(observedXYZ=xyz, face=face, slopeDegrees=slope, footOffset=OFFSET, **extra,
                 floorY=xyz["y"]-support["minFootDelta"], observedAboveFloor=support["minFootDelta"],
                 predictedY=predicted, residualY=residual, historicalReference=REFERENCE,
                 withinReference=abs(residual) <= REFERENCE, horizontalRadius=float(RADIUS),

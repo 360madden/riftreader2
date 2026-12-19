@@ -149,6 +149,39 @@ class MotionFeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "release"):
             motion.replay(self.fixture.summary, self.trace, pulse, after=tail)
 
+    def test_terrain_checks_each_new_lua_frame_including_intermediate_height(self):
+        tail, pulse = self.split(), self.pulse()
+        f = self.fixture
+        floor = f.folder / "floor.obj"
+        floor.write_bytes(b"v 0 2.94 20\nv 20 2.94 20\nv 10 2.94 10\nv 10 2.94 30\n"
+                          b"f 1 2 3\nf 1 2 4\n")
+        pin = motion.zone.digest(floor.read_bytes())
+        # Add a third second-pass frame, keeping the last two observations settled.
+        frames = f.record["passes"][1]
+        dest = f.folder / "pass-02/frame-03.wire"
+        dest.write_bytes(dest.with_name("frame-02.wire").read_bytes())
+        frames["frames"].append(dict(frames["frames"][1], wire=str(dest), addr="0x15000"))
+        frames["hits"] = f.record["newSourceSequenceCount"] = 3
+        f.edit_wire(2, 3, lambda doc: doc.update(sequence=5, frameTime=5.0))
+        f.edit_wire(2, 1, lambda doc: doc["player"].update(coordX=9, coordZ=20.25))
+        args = [str(f.summary), str(self.trace), "--after", str(tail), "--pulse", str(pulse),
+                "--floor", str(floor), "--mesh-sha256", pin]
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(motion.main(args), 0, output.getvalue())
+        terrain = json.loads(output.getvalue())["luaTerrain"]
+        self.assertEqual(terrain["meshSha256"], pin)
+        self.assertEqual([row["sequence"] for row in terrain["samples"]], [2, 3, 4, 5])
+        self.assertEqual(terrain["samples"][0]["sharedEdgeFaces"], [0, 1])
+        f.edit_wire(2, 1, lambda doc: doc["player"].update(coordY=3.1))
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(motion.main(args), 1)
+        r = json.loads(output.getvalue())
+        self.assertTrue(r["agreement"])
+        self.assertFalse(r["luaTerrain"]["comparisonPassed"])
+        with redirect_stdout(StringIO()):
+            self.assertEqual(motion.main(args[:-2]), 2)
+            self.assertEqual(motion.main(args[:-1]+["0"*64]), 2)
+
     def test_paired_identity_and_player_must_match(self):
         for field in ("processStartUtcTicks", "unitKey"):
             tail = self.split()
