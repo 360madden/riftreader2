@@ -76,10 +76,11 @@ def _valid(value):
 
 class SurvivalStream:
     def __init__(self, target, session_id, player_id, start_address=None, *,
-                 on_hazard=None, on_failure=None, allow_sparse=False):
+                 on_hazard=None, on_failure=None, allow_sparse=False, coverage_sha256=None):
         _require(type(allow_sparse) is bool, "invalid-sparse-option")
         self._allow_sparse = allow_sparse
-        self._reader = SurvivalWire(target, session_id, player_id, start_address)
+        self._reader = SurvivalWire(target, session_id, player_id, start_address,
+                                    coverage_sha256=coverage_sha256)
         self._watch = CombatWatch(target, session_id, player_id)
         # Replay delivered generations independently, so a receipt arriving
         # after later samples cannot move the caller's hit boundary forward.

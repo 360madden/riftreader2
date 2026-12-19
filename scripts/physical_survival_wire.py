@@ -54,7 +54,15 @@ def _decode(raw, nonce, player):
     return wire, decoded
 
 
-def _locations(reader, nonce, player, start_address, *, metrics=None):
+def _fingerprint(target, nonce, player, first):
+    # A scope hint carries no frame or process address. It may only select a
+    # fixed four-band envelope around the current independent discovery.
+    payload = json.dumps([target, nonce, player, first, BAND, MAX_SCOPE],
+                         sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest().upper()
+
+
+def _locations(reader, nonce, player, start_address, *, metrics=None, target=None, hint=None):
     if metrics is None:
         metrics = {}
     if start_address is not None:
@@ -78,7 +86,16 @@ def _locations(reader, nonce, player, start_address, *, metrics=None):
 
     # Lua may place the next generation across a band boundary even when
     # discovery found no retained frame there. Never grow the window again.
-    bands = sorted({seed+step for seed in seeds for step in (-1, 0, 1)})
+    if hint is None:
+        bands = sorted({seed+step for seed in seeds for step in (-1, 0, 1)})
+    else:
+        # A sparse publication can leave both outer allocations empty during
+        # a new discovery. Never discard a current seed to fit a prior hint.
+        fits = [i for i in range(max(0, max(seeds)-3), min(seeds)+1)
+                if _fingerprint(target, nonce, player, i) == hint]
+        _require(len(fits) == 1, "changed-scope")
+        bands = list(range(fits[0], fits[0]+4))
+        metrics.update(mode="rediscovered", coverageSha256=hint)
     regions = reader.readable_private_regions()
     _require(isinstance(regions, (list, tuple)) and len(regions) <= 100000, "invalid-regions")
     spans = []
@@ -167,7 +184,7 @@ def _scan(reader, spans, nonce, player, deadline, *, metrics=None):
 class SurvivalWire:
     """Retain one read-only process handle. Failed reads invalidate the session."""
 
-    def __init__(self, target, session_id, player_id, start_address=None):
+    def __init__(self, target, session_id, player_id, start_address=None, *, coverage_sha256=None):
         _require(isinstance(target, dict)
                  and physical_rift.valid_host_name(target.get("hostName"))
                  and physical_rift.is_local_host(target["hostName"])
@@ -185,6 +202,10 @@ class SurvivalWire:
                  and int(player_id[1:], 16), "invalid-player")
         self._target = dict(target)
         self._session, self._player = session_id, player_id
+        _require(coverage_sha256 is None or start_address is None and type(coverage_sha256) is str
+                 and len(coverage_sha256) == 64 and all(c in "0123456789ABCDEF" for c in coverage_sha256),
+                 "invalid-coverage-hint")
+        self._hint, self._observed_bands = coverage_sha256, set()
         self._start_address = zone.canonical_address(start_address) if start_address is not None else None
         _require(self._start_address is None or self._start_address + MAX_SCOPE < locator.MAX_ADDR,
                  "scope-out-of-range")
@@ -199,6 +220,15 @@ class SurvivalWire:
     def scope(self):
         """Aggregate coverage only. No process addresses or session identifiers."""
         return dict(self._scope)
+
+    @property
+    def coverage_sha256(self):
+        """Identify a four-band range visited by advancing generations in this binding."""
+        seen = self._observed_bands
+        if (not self._active or self._start_address is not None or self._count < 3
+                or not seen or max(seen)-min(seen) != 3):
+            return None
+        return _fingerprint(self._target, self._session, self._player, min(seen))
 
     def _pin(self):
         target = self._target
@@ -216,7 +246,7 @@ class SurvivalWire:
             # The retained kernel handle cannot follow PID reuse.
             self._pin()
             self._spans = _locations(self._reader, self._session, self._player, self._start_address,
-                                     metrics=self._scope)
+                                     metrics=self._scope, target=self._target, hint=self._hint)
             self._stack = stack.pop_all()
         self._active = True
         return self
@@ -275,6 +305,8 @@ class SurvivalWire:
             skew = (finished - self._first_host) - (clock - self._first_clock)
             _require(abs(skew) <= MAX_SKEW, "relative-clock-drift")
         self._previous = epoch, seq, clock, wire
+        if previous is not None:
+            self._observed_bands.add(addr//BAND)
         self._last_end = tick(completed)
         self._last_host = finished
         self._count += 1
@@ -299,6 +331,7 @@ def main(argv=None):
     parser.add_argument("--session-id", required=True)
     parser.add_argument("--player-id", required=True)
     parser.add_argument("--start-address", help="Explicit 64 MiB window. Otherwise use bounded discovery.")
+    parser.add_argument("--coverage-sha256", help="A four-band hint from advancing frames on this binding")
     parser.add_argument("--samples", type=int, default=3)
     args = parser.parse_args(argv)
     consumer = None
@@ -310,13 +343,15 @@ def main(argv=None):
         config = json.loads(data, object_pairs_hook=live._strict_object)
         target = config.get("target", config)
         samples = []
-        consumer = SurvivalWire(target, args.session_id, args.player_id, args.start_address)
+        consumer = SurvivalWire(target, args.session_id, args.player_id, args.start_address,
+                                coverage_sha256=args.coverage_sha256)
         with consumer:
             for _ in range(args.samples):
                 report = consumer.snapshot()
                 samples.append({key: report[key] for key in
                                 ("epoch", "sequence", "frameTime", "baseline", "wireSha256", "acquisition")})
         print(json.dumps(dict(status="observed-candidate", samples=samples,
+                              coverageSha256=consumer.coverage_sha256,
                               inputSent=False, STOP=True, executionEligible=False), allow_nan=False))
     except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("survival-wire-") else "invalid-capture"

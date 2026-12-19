@@ -164,6 +164,50 @@ class WireTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     reader.snapshot()
 
+    def test_rediscovery_restores_proven_span_but_never_trusts_a_prior_sample(self):
+        region = self.open.return_value = Bands()
+        region.publish(1, sample())
+        with self.consumer() as reader:
+            reader.snapshot()
+            self.assertIsNone(reader.coverage_sha256)
+            for i, band in enumerate((-1, 2), 1):
+                region.publish(band, sample(10+i, 40+.2*i))
+                self.advance(.2)
+                reader.snapshot()
+            hint = reader.coverage_sha256
+            self.assertRegex(hint, r"^[0-9A-F]{64}$")
+        region = self.open.return_value = Bands()
+        region.publish(1, sample())
+        region.slots[START].clear()
+        region.slots[START] = bytearray(2*CHUNK)
+        with scanner.SurvivalWire(TARGET, NONCE, PLAYER, coverage_sha256=hint) as reader:
+            baseline = reader.snapshot()
+            self.assertTrue(baseline["baseline"])
+            self.assertIsNone(reader.coverage_sha256)
+            self.assertEqual(reader.scope["mode"], "rediscovered")
+            self.assertEqual(reader.scope["discoveredBands"], 1)
+            self.assertEqual(reader.scope["readableBands"], 4)
+            region.publish(-1, sample(11, 40.2))
+            self.advance(.2)
+            self.assertEqual(reader.snapshot()["sequence"], 11)
+            region.publish(2, sample(13, 40.6))
+            with self.assertRaisesRegex(ValueError, "sequence-gap"):
+                reader.snapshot()
+            self.assertIsNone(reader.coverage_sha256)
+
+    def test_hint_cannot_suppress_a_seed_or_cross_client_or_binding(self):
+        b = START//scanner.BAND
+        for hint in (scanner._fingerprint(TARGET, NONCE, PLAYER, b+1),
+                     scanner._fingerprint(TARGET, "0"*32, PLAYER, b),
+                     scanner._fingerprint(dict(TARGET, hwnd=8), NONCE, PLAYER, b)):
+            self.open.return_value = Bands()
+            with self.subTest(hint=hint), self.assertRaisesRegex(ValueError, "changed-scope"):
+                with scanner.SurvivalWire(TARGET, NONCE, PLAYER, coverage_sha256=hint):
+                    self.fail("accepted foreign or excluding hint")
+        for address, hint in [(None, "x"), (f"0x{START:X}", "A"*64)]:
+            with self.assertRaisesRegex(ValueError, "invalid-coverage-hint"):
+                scanner.SurvivalWire(TARGET, NONCE, PLAYER, address, coverage_sha256=hint)
+
     def test_identical_generation_copies_count_all_matching_bands(self):
         region = self.open.return_value = Bands()
         with self.consumer() as reader:

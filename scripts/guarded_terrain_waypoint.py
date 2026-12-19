@@ -309,6 +309,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--session-file", type=Path, required=True)
+    parser.add_argument("--coverage-sha256", help="Matched four-band survival scope hint")
     parser.add_argument("--unit-key", type=int, required=True)
     parser.add_argument("--max-health", type=int, required=True)
     parser.add_argument("--zone-id", required=True)
@@ -343,7 +344,8 @@ def main(argv=None):
         _check(adapter.target == target and adapter.basis_sha == args.basis_sha256.upper()
                and adapter.unit_key == str(args.unit_key), "changed-calibration-or-target")
         with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
-                           physical_rift._native_reader_path().absolute(), review, defend=args.defend) as window:
+                           physical_rift._native_reader_path().absolute(), review, defend=args.defend,
+                           coverage_sha256=args.coverage_sha256) as window:
             result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to)
         _check(not window.stream.hazardous, "post-action-hazard")
         print(json.dumps(dict(result, STOP=True, automaticResume=False, navigationQualified=False)))

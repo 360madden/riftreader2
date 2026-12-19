@@ -256,7 +256,8 @@ class _NativeWindow:
 
 class DefenseWindow:
     """One foreground owner. Process movement synchronously through the same owner."""
-    def __init__(self, target, session_id, key, maximum, root, reader, review, *, defend=False):
+    def __init__(self, target, session_id, key, maximum, root, reader, review, *, defend=False,
+                 coverage_sha256=None):
         self.target, self.key, self.maximum = dict(target), key, maximum
         self.root, self.reader, self.review = root, Path(reader), review
         self.session_id = session_id
@@ -272,6 +273,7 @@ class DefenseWindow:
         self._fresh = None
         self._used = False
         self.stream = SurvivalStream(target, session_id, self.player_id, allow_sparse=True,
+                                     coverage_sha256=coverage_sha256,
                                      on_hazard=self.stop.release_motion, on_failure=self.stop.set)
 
     def _identify(self):
@@ -445,6 +447,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, required=True, help="Pinned select_physical receipt")
     parser.add_argument("--session-file", type=Path, help="Current survival binding")
+    parser.add_argument("--coverage-sha256", help="Matched four-band survival scope hint")
     parser.add_argument("--unit-key", type=int)
     parser.add_argument("--max-health", type=int)
     parser.add_argument("--native-reader", type=Path)
@@ -472,7 +475,8 @@ def main(argv=None):
         session = args.session_file.read_text(encoding="ascii").strip()
         review = verified_review(args.review_dir.absolute(), target, args.reviewed_image_sha256)
         with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
-                           args.native_reader.absolute(), review, defend=args.defend) as controller:
+                           args.native_reader.absolute(), review, defend=args.defend,
+                           coverage_sha256=args.coverage_sha256) as controller:
             result = controller.monitor(args.seconds)
         print(json.dumps(dict(status="ended", **result, STOP=True, automaticResume=False)))
         return 0 if result["action"] == "watch" and not result["hazardous"] else 3
