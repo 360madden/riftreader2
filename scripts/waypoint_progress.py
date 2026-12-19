@@ -269,7 +269,11 @@ class RouteProgress:
         index = payload.get("nextIndex")
         if type(index) is not int or not 0 <= index <= len(result.points):
             raise ProgressError("invalid progress cursor")
-        result.start = _position(payload.get("start"))
+        # The start anchors the unfinished first leg. A valid route digest
+        # says nothing about these separately stored coordinates. Recheck
+        # them at index zero before restoring the saved cursor. Older files
+        # may originate from passage of a nonfinal guide (.50 radius).
+        result.begin(payload.get("start"), pass_through=True)
         result.next_index = index
         result.document = stored_route.document
         return result

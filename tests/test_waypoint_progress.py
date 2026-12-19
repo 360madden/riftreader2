@@ -113,6 +113,41 @@ class ProgressTests(unittest.TestCase):
             with self.assertRaises(ProgressError):
                 RouteProgress.load(path, {"waypoints": [["A", 0, 0], ["B", 4, 0]]}, IDENTITY)
 
+    def test_load_revalidates_first_endpoint_before_trusting_saved_leg(self):
+        route = dict(ROUTE, heights=[1, 1, 1])
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "cursor.json"
+            for direction in ("forward", "reverse"):
+                cursor = RouteProgress(route, direction, IDENTITY)
+                _, x, z = cursor.ordered_points[0]
+                cursor.begin(dict(x=x, y=1, z=z))
+                cursor.save(path)
+                saved = json.loads(path.read_text())
+                for start in (dict(x=x+25, y=1, z=z), dict(x=x, y=6, z=z), dict(x=x, z=z)):
+                    with self.subTest(direction=direction, start=start):
+                        path.write_text(json.dumps(dict(saved, start=start)))
+                        with self.assertRaises(ProgressError):
+                            RouteProgress.load(path, route, IDENTITY)
+
+    def test_restored_start_preserves_passage_but_never_widens_a_stop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "cursor.json"
+            cursor = RouteProgress(ROUTE, identity=IDENTITY)
+            cursor.begin(dict(x=.4, z=0), pass_through=True)
+            cursor.confirm_passage(0, cursor.ordered_points[0], dict(x=.4, z=0))
+            cursor.save(path)
+            self.assertEqual(RouteProgress.load(path, ROUTE, IDENTITY).next_index, 1)
+            for route in (dict(ROUTE, pointKinds=["stop", "pass", "pass"]),
+                          {"waypoints": [["only", 0, 0]]}):
+                cursor = RouteProgress(route, identity=IDENTITY)
+                cursor.begin(dict(x=0, z=0))
+                cursor.save(path)
+                saved = json.loads(path.read_text())
+                path.write_text(json.dumps(dict(saved, start=dict(x=.4, z=0))))
+                with self.assertRaises(ProgressError):
+                    RouteProgress.load(path, route, IDENTITY)
+
+
     def test_initial_near_endpoint_and_resume_endcaps(self):
         p = RouteProgress(ROUTE, identity=IDENTITY)
         with self.assertRaises(ProgressError):
