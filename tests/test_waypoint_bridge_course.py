@@ -320,6 +320,58 @@ class ResponseTests(unittest.TestCase):
         with patch.object(course, "_west_responses", side_effect=AssertionError), redirect_stdout(StringIO()):
             self.assertEqual(course.main([".", "--detour", "--west-responses"]), 2)
 
+    def test_held_out_responses_replace_complete_groups_and_keep_all_control_turns(self):
+        from scripts import waypoint_west_responses as archived
+        base = {("w", True): ((150, 1., 6., 0.),), ("w", False): ((76, 2., 5., 0.),),
+                ("a", False): ((30, 8., .18, 0.),), ("a", True): ((150, 9., .17, 0.),)*3,
+                ("d", False): ((20, 7., -.16, 0.),)*6, ("d", True): ((150, 4., -.15, 0.),)*3}
+        old = dict(base)
+        other = {("w", True): tuple((150, i, 6., -.001) for i in range(5)),
+                 ("w", False): tuple((hold, j, 5., .002) for j, hold in enumerate((86, 82, 51))),
+                 ("a", False): ((20, 6., .127, 0.),)}
+        phases = set()
+
+        def simulate(legs, heading, case, *, foot_height, responses):
+            self.assertEqual(responses("a", 20), (.127, 6., 0.))
+            self.assertEqual(responses("a", 80), (.17, 9., 0.))
+            self.assertEqual(responses("d", 25), (-.16, 7., 0.))
+            self.assertEqual(responses("d", 140), (-.15, 4., 0.))
+            long, short = responses("w", 125), responses("w", 75)
+            phases.add((long[1], short[1], case.phase))
+            self.assertEqual((long[2], short[2]), (-.001, .002))
+            return dict(name=case.name, completed=1, turns=[], maximumPulses=4, stopReason=None,
+                        stoppedLeg=None, stoppedStage=None, maxima={}, turnPulses=4)
+
+        with patch.object(archived, "held_out_groups", return_value=other) as load, \
+                patch.object(course.replay, "approach_trial", side_effect=simulate):
+            trial = course._west_responses(ROOT, [None], 90., None, groups=base, held_out=True)
+        load.assert_called_once_with(ROOT)
+        self.assertEqual(base, old)
+        self.assertEqual((trial["offsets"], trial["completeCases"], len(phases)), (30, 90, 45))
+        self.assertEqual(trial["keyDurations"]["w"], [51, 82, 86, 150])
+        self.assertEqual(trial["heldOutGroups"], ["a-short", "w-long", "w-short"])
+        self.assertEqual(trial["heldOutAuditSha256"], archived.HELD_OUT_AUDIT)
+        self.assertEqual(trial["auditSha256"], archived.AUDIT)
+
+    def test_independent_response_stop_survives_a_passing_control(self):
+        result = dict(westResponses=dict(stoppedCases=0), heldOutResponses=dict(stoppedCases=1),
+                      results=[dict(finished=True)])
+        with patch.object(course, "review", return_value=result) as build, redirect_stdout(StringIO()):
+            self.assertEqual(course.main([".", "--west-responses", "--held-out-responses"]), 1)
+            self.assertIs(build.call_args.kwargs["held_out_responses"], True)
+        with patch.object(course, "prepare", side_effect=AssertionError), \
+                self.assertRaisesRegex(ValueError, "invalid held-out"):
+            course.review(ROOT, held_out_responses=1)
+
+    def test_missing_response_group_emits_only_a_blocked_report(self):
+        with patch.object(course, "review", return_value=dict(results=[dict(finished=True)])), \
+                redirect_stdout(StringIO()) as output:
+            self.assertEqual(course.main([".", "--held-out-responses"]), 2)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["status"], "blocked")
+        self.assertTrue(report["STOP"])
+        self.assertNotIn("results", report)
+
 
 class GeometryTests(unittest.TestCase):
     def test_possible_shell_contact_never_erases_raw_overlap(self):

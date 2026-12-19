@@ -1,7 +1,8 @@
 """Stopped controller replay from the last flat Watch checkpoint across the bridge.
 
 python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-root DIR]
-    [--detour] [--west-bypass] [--tangent-gap-y N] [--west-responses] [--compare-player-height]
+    [--detour] [--west-bypass] [--tangent-gap-y N] [--west-responses] [--held-out-responses]
+    [--compare-player-height]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -519,7 +520,7 @@ def _interruption_check(root, legs):
     return result, observe
 
 
-def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=False):
+def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=False, held_out=False):
     """Keep the timing and displacement of each archived pulse paired."""
     from scripts.waypoint_west_responses import AUDIT, group_key, response_groups
     if groups is None:
@@ -527,12 +528,22 @@ def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=Fal
     extra, options = {}, {}
     if west_bypass:
         extra["interruptions"], options["on_release"] = _interruption_check(root, legs)
+    if held_out:
+        from scripts.waypoint_west_responses import HELD_OUT_AUDIT, HELD_OUT_STAGES, held_out_groups
+        # Replace whole response groups. Keep the original turn groups when
+        # the three earlier independent legs have no such observation.
+        replacement = held_out_groups(root)
+        groups = groups | replacement
+        extra.update(heldOutAuditSha256=HELD_OUT_AUDIT, heldOutStages=HELD_OUT_STAGES,
+                     heldOutGroups=sorted(k+("-long" if long else "-short") for k, long in replacement))
     ranges = {group: (min(r[0] for r in samples), max(r[0] for r in samples))
               for group, samples in groups.items()}
     holds = {}
     for (key, _), seq in groups.items():
         holds.setdefault(key, set()).update(r[0] for r in seq)
-    offsets = max(map(len, groups.values()))
+    # For the held-out lengths 5, 3, 1, 6, 3, 3 a common phase repeats
+    # every 30 offsets. Preserve the original 35-offset control exactly.
+    offsets = math.lcm(*map(len, groups.values())) if held_out else max(map(len, groups.values()))
     results = []
     for offset in range(offsets):
         for phase in (0., .45, -.45):
@@ -553,7 +564,8 @@ def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=Fal
                 _, delay, rate, lateral = samples[index]
                 return rate, delay, lateral
 
-            case = replay.Stress(f"west-{offset}-{phase}", phase=phase, y_bias=.01176, z_axis=phase < 0)
+            name = "held-out" if held_out else "west"
+            case = replay.Stress(f"{name}-{offset}-{phase}", phase=phase, y_bias=.01176, z_axis=phase < 0)
             trial = replay.approach_trial(legs, heading, case, foot_height=height, responses=response, **options)
             row = _trial_row(trial, phase, len(legs))
             results.append(dict(row, offset=offset, pulses=sum(cursor.values()), outsideHoldRange=outside,
@@ -589,7 +601,9 @@ def _compare_player(legs, heading, cases, controls, height, root, groups):
 
 
 def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False,
-           west_responses=False, compare_player_height=False, west_bypass=False, motion_root=None):
+           west_responses=False, compare_player_height=False, west_bypass=False, motion_root=None,
+           held_out_responses=False):
+    _require(type(held_out_responses) is bool, "invalid held-out response choice")
     _require(type(west_bypass) is bool and (not west_bypass or (from_west is True and detour is True)),
              "western bypass requires --from-west and --detour")
     _require(type(compare_player_height) is bool and (not compare_player_height or (from_west and detour)),
@@ -653,12 +667,17 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
                                            "read errors. No measured response or clearance inferred.")
     results = _results(legs, heading, cases, foot_height=height)
     groups = None
-    if west_responses:
+    if west_responses or held_out_responses:
         from scripts.waypoint_west_responses import response_groups
         groups = response_groups(root)
+    if west_responses:
         extra["westResponses"] = _west_responses(root, legs, heading, height, groups=groups, west_bypass=west_bypass)
+    if held_out_responses:
+        extra["heldOutResponses"] = _west_responses(root, legs, heading, height, groups=groups,
+                                                   west_bypass=west_bypass, held_out=True)
     if compare_player_height:
-        extra["playerTerrainTrial"] = _compare_player(legs, heading, cases, controls, height, root, groups)
+        extra["playerTerrainTrial"] = _compare_player(legs, heading, cases, controls, height, root,
+                                                      groups if west_responses else None)
     count = sum(r["finished"] for r in results)
     return dict(schema="rr2.stopped-bridge-course/1", host="LEGION", **LIMITS, **extra,
                 modelSha256=pins.MODEL, playerSha256=player.REPORT, meshSha256=pins.MESH,
@@ -691,23 +710,26 @@ def main(argv=None):
     parser.add_argument("--west-responses", action="store_true",
                         help="cycle the 68 archived West responses with three pose-error profiles. With "
                              "--west-bypass also check independent reentry after each approach W.")
+    parser.add_argument("--held-out-responses", action="store_true",
+                        help="separately replace W and short A responses with nine pulses from three "
+                             "earlier legs. Keep the original long A and both D groups.")
     parser.add_argument("--compare-player-height", action="store_true",
                         help="compare the measured .25 slope correction on terrain only, retaining original "
                              "stops. Requires --from-west and --detour.")
     try:
         args = parser.parse_args(argv)
-        report = review(args.root, from_west=args.from_west, motion_367=args.motion_367,
-                        motion_368=args.motion_368, tangent_gap_y=args.tangent_gap_y, detour=args.detour,
-                        west_responses=args.west_responses, compare_player_height=args.compare_player_height,
-                        west_bypass=args.west_bypass, motion_root=args.motion_root)
-        print(json.dumps(report, allow_nan=False))
+        report = review(**vars(args))
         if report.get("status") == "blocked":
-            return 2
-        if args.west_responses and report["westResponses"]["stoppedCases"]:
-            return 1
-        if args.from_west:
-            return int(bool(report["stoppedCases"] or report["stressStoppedCases"]))
-        return int(not report["results"][0]["finished"])
+            status = 2
+        else:
+            # Resolve every requested result before publishing a single JSON record.
+            west_stop = args.west_responses and report["westResponses"]["stoppedCases"]
+            challenge_stop = args.held_out_responses and report["heldOutResponses"]["stoppedCases"]
+            stopped = (report["stoppedCases"] or report["stressStoppedCases"]) if args.from_west else (
+                not report["results"][0]["finished"])
+            status = int(bool(west_stop or challenge_stop or stopped))
+        print(json.dumps(report, allow_nan=False))
+        return status
     except (ValueError, TypeError, IndexError, KeyError, OSError, ArithmeticError) as exc:
         print(json.dumps(dict(status="blocked", reason=str(exc), **LIMITS)))
         return 2
