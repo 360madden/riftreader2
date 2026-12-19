@@ -5,10 +5,14 @@ python -B -m unittest tests.test_waypoint_watch_reacquire_retained
 """
 from dataclasses import replace
 from functools import lru_cache
+from itertools import count
+import json
 import math
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 from scripts import waypoint_bridge_course as course, waypoint_watch_checkpoint as cp, waypoint_wide_seam as wide
 from scripts.movement_controller import Position
@@ -92,3 +96,95 @@ class RetainedTests(unittest.TestCase):
                                         cp.reacquire(rows, end)
                                     stops += 1
         self.assertEqual((poses, anchors, stops), (324, 15120, 432))
+
+    @unittest.skipUnless((ROOT/"navigation-live-02/stage-leg22/settled.json").is_file(), "West stop unavailable")
+    def test_guarded_stages_follow_settled_feedback_until_the_bridge_stop(self):
+        from scripts import guarded_terrain_waypoint as stage
+
+        clock = course.replay.sim.Clock()
+        self.enterContext(patch.object(stage.wp, "time", clock))
+        self.enterContext(patch.object(stage, "time", clock))
+        self.enterContext(patch.object(stage, "native_zone", return_value=dict(zoneIdCandidate=cp.ZONE)))
+        sequence = count(1)
+
+        def frame(point):
+            player = dict(id="u0000000000000001", player=True, coordX=point.x, coordY=point.y, coordZ=point.z)
+            return dict(sequence=next(sequence), player=player)
+
+        class Adapter(course.replay._ApproachModel):
+            host, selection, binding = "LEGION", None, {}
+            gate = None
+
+            def attach(self, gate, terrain):
+                self.gate, self.guard = gate, terrain
+
+            def read(self):
+                previous = self.latest
+                pose = super().read()
+                current = frame(pose.position)
+                self.gate.window.last.frame = current
+                self.latest = replace(pose, source=f"simulated-{current['sequence']}")
+                stage._new_pose(previous, self.latest)
+                if not self.keys:
+                    self.gate.watch_entry(pose.position)
+                return self.latest
+
+            def pulse(self, action, *, focus):
+                if not self.keys:
+                    self.begin("turn" if self.goal is None else "leg", self.desired)
+                receipt = super().pulse(action, focus=focus)
+                self.gate.pulses += 1
+                return receipt
+
+        stop, _ = course.load(ROOT/"navigation-live-02/stage-leg22/settled.json", course.WEST_STOP)
+        self.assertEqual(stop["status"], "pass")
+        last = stop["samples"][-1]
+        point, bearing = Position(**last["position"]), last["bearing"]
+        height = course._tangent_feedback(0)
+        rows = cp.checkpoints(ROOT, west_bypass=True)
+        self.assertEqual(len(rows), 36)
+        turns = set()
+        index = 0
+        options = dict(approach=True, damp_lane=True, next_watch_root=ROOT, west_bypass=True, watch_reacquire=True)
+        # Each fresh stage may only face or walk. Never feed a planned goal back as a pose.
+        for _ in range(3*len(rows)+1):
+            model = Adapter(point, bearing, course.replay.CASES[0], foot_height=height)
+            with TemporaryDirectory() as folder:
+                window = Mock(root=Path(folder), key=1, review={"imageSha256": "simulated"}, defend=True)
+                window.last.frame = frame(point)
+                gate = Mock(window=window, pulses=0, is_set=clock.is_set, wait=clock.wait)
+                gate.observe_during.side_effect = lambda fn, *a, **kw: fn(*a, **kw)
+                with patch.object(stage, "MotionGate", return_value=gate):
+                    if index == len(rows):
+                        with self.assertRaisesRegex(ValueError, "end of Watch approach, bridge stopped"):
+                            stage.run_stage(model, window, None, cp.ZONE, **options)
+                        self.assertIsNone(model.gate)
+                        self.assertFalse(model.keys)
+                        break
+                    result = stage.run_stage(model, window, None, cp.ZONE, **options)
+                window.finish_motion.assert_called_once_with()
+                self.assertEqual(result["watchCheckpoint"], cp.confirm(rows[index], model.guard, west_bypass=True))
+                self.assertIn("watchAnchor", result)
+                self.assertTrue(result["allPulsesReleased"])
+                self.assertTrue(model.keys)
+                actions = json.loads((window.root/"result.json").read_bytes())["actions"]
+                self.assertEqual(len(actions), len(model.keys))
+                for action in actions:
+                    feedback = action["seedFeedback"]
+                    self.assertNotEqual(feedback["beforeSource"], feedback["afterSource"])
+                settled = json.loads((window.root/"settled.json").read_bytes())
+                self.assertEqual(settled["status"], "pass")
+                first, last = settled["samples"]
+                self.assertLess(first["acquired"], last["acquired"])
+                self.assertEqual(last["source"], model.latest.source)
+                point, bearing = Position(**last["position"]), last["bearing"]
+                if result["status"] == "facing":
+                    self.assertNotIn("w", model.keys)
+                    turns.update(model.keys)
+                else:
+                    self.assertEqual(result["status"], "arrived")
+                    self.assertIn("w", model.keys)
+                    index += 1
+        else:
+            self.fail("did not reach the terminal Watch stop")
+        self.assertEqual(turns, {"a", "d"})
