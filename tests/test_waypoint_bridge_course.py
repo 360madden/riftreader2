@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from scripts import waypoint_bridge_course as course
 from scripts.movement_controller import Position
@@ -73,9 +74,103 @@ class GeometryTests(unittest.TestCase):
         self.assertFalse(result["inputSent"] or result["executionEligible"])
         self.assertNotIn("results", result)
 
+    def test_west_requires_exact_settled_bytes_pass_and_station(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            report = root/"navigation-live-02/stage-leg22/settled.json"
+            report.parent.mkdir(parents=True)
+            report.write_text('{"status":"pass"}')
+            with self.assertRaisesRegex(ValueError, "sha-mismatch"):
+                course._west(root)
+        sample = dict(position=dict(x=11., y=0., z=2.), bearing=90.)
+        for status, message in (("blocked", "unverified"), ("pass", "wrong western")):
+            stop = dict(status=status, samples=[sample, sample])
+            rows = [dict(origin=[10.+i, 0., 2.]) for i in range(32)]
+            with patch.object(course, "load", return_value=(stop, course.WEST_STOP)), \
+                    patch.object(course.checkpoints, "checkpoints", return_value=rows), \
+                    self.assertRaisesRegex(ValueError, message):
+                course._west(ROOT)
+
+    def test_only_nonzero_phases_are_scaled_and_stress_stops_are_separate(self):
+        tip = Position(*course.TIP)
+        leg = (tip, tip, None)
+        held = course.replay.CASES[0]
+
+        def trial(legs, heading, case):
+            self.assertEqual((len(legs), heading), (80, 179.))
+            halted = abs(case.phase) == 1 or case in course.replay.CHALLENGES
+            # A stop flag takes precedence even if a result counted the last leg.
+            return dict(name=case.name, completed=80, turns=[], maximumPulses=1,
+                        stopReason="height" if halted else None,
+                        stoppedLeg=80 if halted else None, stoppedStage="leg" if halted else None,
+                        maxima={}, turnPulses=0)
+
+        with patch.object(course, "prepare", return_value=([leg]*48, [])), \
+                patch.object(course, "_west", return_value=([leg]*32, 179., {})), \
+                patch.object(course.replay, "approach_trial", side_effect=trial) as run, \
+                redirect_stdout(StringIO()) as out:
+            self.assertEqual(course.main([".", "--from-west"]), 1)
+        r = json.loads(out.getvalue())
+        self.assertEqual((r["completeCases"], r["stoppedCases"]), (12, 0))
+        self.assertEqual((r["stressCompleteCases"], r["stressStoppedCases"]), (0, 10))
+        self.assertEqual([row["phase"] for row in r["results"]], [s.phase*.45 for s in course.replay.CASES])
+        original = [c for c in course.replay.CASES if c.phase]+list(course.replay.CHALLENGES)
+        self.assertEqual([t.args[2] for t in run.call_args_list if t.args[2] in original], original)
+        self.assertEqual(run.call_count, 22)
+        self.assertEqual(r["results"][0]["name"], held.name)
+        for row in r["stressResults"]:
+            self.assertFalse(row["finished"])
+            self.assertEqual((row["stoppedLeg"], row["stoppedStage"], row["stopReason"]), (80, "leg", "height"))
+
+    def test_default_cli_remains_the_48_leg_bridge_only_trial(self):
+        trial = dict(name="sample", completed=48, turns=[], maximumPulses=3, stopReason=None,
+                     stoppedLeg=None, stoppedStage=None, maxima={}, turnPulses=1)
+        with patch.object(course, "prepare", return_value=([None]*48, [])), \
+                patch.object(course, "_west") as west, \
+                patch.object(course.replay, "approach_trial", return_value=trial) as run, \
+                redirect_stdout(StringIO()) as out:
+            self.assertEqual(course.main(["."]), 0)
+        west.assert_not_called()
+        self.assertEqual([t.args[1:] for t in run.call_args_list],
+                         [(90., c) for c in course.replay.CASES+course.replay.CHALLENGES])
+        result = json.loads(out.getvalue())
+        self.assertFalse(result["fromWest"])
+        self.assertNotIn("stressResults", result)
+
 
 @unittest.skipUnless((ROOT/course.player.OWNER/"report.json").is_file(), "LEGION archive unavailable")
 class RetainedTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT/"navigation-live-02/stage-leg22/settled.json").is_file(),
+                         "LEGION stopped approach sample unavailable")
+    def test_recorded_west_start_to_far_flat_preserves_full_stress_stops(self):
+        report = course.review(ROOT, from_west=True)
+        self.assertEqual((report["start"]["approachStages"], report["stages"]), (32, 80))
+        self.assertAlmostEqual(report["distanceXZ"], 207.350388142832)
+        self.assertEqual(report["start"]["settledSha256"], course.WEST_STOP)
+        self.assertEqual(report["start"]["bearing"], 179.9383830429258)
+        self.assertAlmostEqual(report["start"]["simulatedStartY"], 871.7767675233903)
+        self.assertNotEqual(report["start"]["recordedXYZ"]["y"], report["start"]["simulatedStartY"])
+        self.assertFalse(report["start"]["automaticResume"])
+        self.assertTrue(report["STOP"] and report["simulationOnly"])
+        self.assertFalse(report["executionEligible"] or report["navigationQualified"] or report["inputSent"])
+        self.assertEqual(report["liveStopXYZ"], course.TIP)
+        self.assertEqual((report["completeCases"], report["stressStoppedCases"]), (12, 10))
+        for r in report["results"]:
+            self.assertTrue(r["finished"])
+            self.assertEqual(r["completed"], 80)
+            self.assertIsNone(r["stopReason"])
+            self.assertIn(len(r["turns"]), (6, 7))
+            self.assertLessEqual(r["maximumPulses"], 5)
+            self.assertLess(r["maxima"]["observedStepY"], .15)
+        stress = report["stressResults"]
+        self.assertFalse(any(r["finished"] for r in stress))
+        self.assertEqual([(r["stoppedLeg"], r["stopReason"]) for r in stress[:7]],
+                         [(2, "turn displacement")]*7)
+        self.assertEqual([r["stoppedLeg"] for r in stress[7:]], [4, 2, 1])
+        self.assertIn("overshoot", stress[7]["stopReason"])
+        self.assertIn("overshoot", stress[8]["stopReason"])
+        self.assertIn("terrain height unresolved", stress[9]["stopReason"])
+
     def test_both_ramps_and_all_stations_replay_under_original_limits(self):
         legs, strips = course.prepare(ROOT)
         self.assertEqual(len(legs), 48)

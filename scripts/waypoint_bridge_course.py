@@ -1,9 +1,10 @@
 """Stopped controller replay from the last flat Watch checkpoint across the bridge.
 
-python -B -m scripts.waypoint_bridge_course PATCH_DIR
+python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
+from dataclasses import replace
 from functools import lru_cache
 import json
 import math
@@ -24,9 +25,11 @@ from scripts.waypoint_local_course import LATERAL, PADDING, LIMITS
 from scripts.waypoint_surface_profile import floor_sampler, profile
 from scripts.waypoint_terrain_clearance import support_roles, sweep_track
 from scripts.waypoint_terrain_feedback import TerrainFeedback, _point
+from scripts import waypoint_watch_checkpoint as checkpoints
 from scripts.waypoint_watch_checkpoint import TIP
 
 MESH_INDEX = "83885E571460CFFB6D5708065765F65CD85693D0A80A7729E746C4631BC3D5F3"
+WEST_STOP = "DFECB7A9BDABE1F2BAB80EA34D4F1EEAAD5DFBE773887D07BF10BA1D24A69518"
 DECK = (384, 31472, "hkpMoppBvTreeShape")
 TURN, EXIT = (7225.45, 3052.56), (7346.45, 3050.89)
 # All centers plus the horizontal observation error and .001 for rounding.
@@ -246,18 +249,73 @@ def prepare(root):
     return first+second, [west, east]
 
 
-def review(root):
-    legs, strips = prepare(root)
+def _west(root):
+    stop, digest = load(root/"navigation-live-02/stage-leg22/settled.json", WEST_STOP)
+    _require(stop["status"] == "pass" and len(stop["samples"]) == 2, "unverified western stop")
+    last = stop["samples"][-1]
+    observed, heading = Position(**last["position"]), last["bearing"]
+    rows = checkpoints.checkpoints(root)
+    _require(len(rows) == 32 and checkpoints.locate(rows, observed) == rows[0],
+             "wrong western station")
+    legs = []
+    for row in rows:
+        origin = Position(*row["origin"])
+        guard, detail = checkpoints.select(root, origin)
+        _require((detail["mode"], detail["index"]) == (row["mode"], row["index"]),
+                 "wrong approach checkpoint")
+        guard.forward_limit = detail["maximumForwardMs"]
+        guard.check = lru_cache(maxsize=4096)(guard.check)
+        guard.sample = lru_cache(maxsize=4096)(guard.sample)
+        legs.append((origin, guard.goal(guard.length), guard))
+    _, goal, first = legs[0]
+    first.check(observed)
+    legs[0] = observed, goal, first
+    _require(legs[-1][1] == Position(*TIP), "approach did not reach the stopped bridge checkpoint")
+    return legs, heading, dict(settledSha256=digest, recordedXYZ=last["position"],
+                               bearing=heading, simulatedStartY=first.sample(observed.x, observed.z),
+                               approachStages=len(legs), automaticResume=False)
+
+
+def _results(legs, heading, cases):
     results = []
-    for case in (*replay.CASES, *replay.CHALLENGES):
-        trial = replay.approach_trial(legs, 90., case)
-        results.append({k: trial[k] for k in ("name", "completed", "turns", "maximumPulses",
-                                               "stopReason", "stoppedLeg", "maxima", "turnPulses")})
-    return dict(schema="rr2.stopped-bridge-course/1", host="LEGION", **LIMITS,
+    for case in cases:
+        trial = replay.approach_trial(legs, heading, case)
+        row = {k: trial[k] for k in ("name", "completed", "turns", "maximumPulses", "stopReason",
+                                     "stoppedLeg", "stoppedStage", "maxima", "turnPulses")}
+        row.update(phase=case.phase, finished=trial["completed"] == len(legs)
+                   and trial["stopReason"] is None and trial["stoppedLeg"] is None)
+        results.append(row)
+    return results
+
+
+def review(root, *, from_west=False):
+    legs, strips = prepare(root)
+    heading = 90.
+    cases = replay.CASES + replay.CHALLENGES
+    distance = sum(s["distanceXZ"] for s in strips)
+    extra = {}
+    if from_west:
+        prefix, heading, start = _west(Path(root))
+        _require(len(legs) == 48 and prefix[-1][1] == legs[0][0], "invalid bridge handoff")
+        legs = prefix + legs
+        distance += math.fsum(planar_distance(p, q) for p, q, _ in prefix)
+        # Scale only alternating pose error. Preserve all response profiles,
+        # turn rates and limits, and replay the original stress cases separately.
+        cases = tuple(replace(c, phase=c.phase*.45) if c.phase else c for c in replay.CASES)
+        controls = tuple(c for c in replay.CASES if c.phase) + replay.CHALLENGES
+        stress = _results(legs, heading, controls)
+        count = sum(r["finished"] for r in stress)
+        extra.update(start=start, phaseScale=.45, stressResults=stress, stressCompleteCases=count,
+                     stressStoppedCases=len(stress)-count,
+                     startScope="Recorded XZ and bearing only. Simulated Y follows the model. "
+                                "No continuity with a live session is inferred.")
+    results = _results(legs, heading, cases)
+    count = sum(r["finished"] for r in results)
+    return dict(schema="rr2.stopped-bridge-course/1", host="LEGION", **LIMITS, **extra,
                 modelSha256=pins.MODEL, playerSha256=player.REPORT, meshSha256=pins.MESH,
                 seamSha256=seam.INDEX, watchSha256=watch.INDEX, meshIndexSha256=MESH_INDEX,
-                strips=strips, stages=len(legs), distanceXZ=sum(s["distanceXZ"] for s in strips),
-                results=results, completeCases=sum(r["completed"] == len(legs) for r in results),
+                fromWest=from_west, strips=strips, stages=len(legs), distanceXZ=distance,
+                results=results, completeCases=count, stoppedCases=len(results)-count,
                 liveStopXYZ=TIP, contactResponseVerified=False, anchorExtentsVerified=False,
                 scope="Offline steering on a continuous upper floor. A cone bounds possible geometric "
                       "contacts only. Unknown anchor sizes, live deck response and control remain unverified.")
@@ -266,10 +324,15 @@ def review(root):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
+    parser.add_argument("--from-west", action="store_true",
+                        help="prepend 32 stopped approach legs and run separate full-drift controls")
     try:
-        report = review(parser.parse_args(argv).root)
+        args = parser.parse_args(argv)
+        report = review(args.root, from_west=args.from_west)
         print(json.dumps(report, allow_nan=False))
-        return 0 if report["results"][0]["completed"] == report["stages"] else 1
+        if args.from_west:
+            return int(bool(report["stoppedCases"] or report["stressStoppedCases"]))
+        return int(not report["results"][0]["finished"])
     except (ValueError, TypeError, IndexError, KeyError, OSError, ArithmeticError) as exc:
         print(json.dumps(dict(status="blocked", reason=str(exc), **LIMITS)))
         return 2
