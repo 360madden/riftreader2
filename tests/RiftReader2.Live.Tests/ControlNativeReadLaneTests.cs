@@ -59,7 +59,9 @@ public sealed class ControlNativeReadLaneTests
         await using var fixture = await Fixture.Create((_, _, _) => Task.FromResult(Result()));
         await fixture.Send("native-vitals", Expected);
         using var response = await fixture.Receive();
-        var actual = response.RootElement.GetProperty("payload").GetProperty("instanceId").GetString();
+        var payload = response.RootElement.GetProperty("payload");
+        Assert.True(payload.TryGetProperty("instanceId", out var id), payload.GetRawText());
+        var actual = id.GetString();
         Assert.Equal(fixture.GetField("instanceId"), actual);
         Assert.True(Guid.TryParseExact(actual, "N", out _));
         await fixture.NativeRead;
@@ -122,8 +124,13 @@ public sealed class ControlNativeReadLaneTests
             CancellationToken, Task<ControlNativeVitalsResponse>> capture)
         {
             var fixture = new Fixture();
+            // Parallel dispatch tests reuse this synthetic PID, epoch and build.
+            // Keep actual lease acquisition and disposal local to one fixture.
             fixture.agent = new(new(1, "192.168.1.1", 12345, new string('T', 32), Environment.MachineName,
-                "rift_x64", @"C:\RIFT\rift_x64.exe", CurrentBuildPlayerLookup.GameSha256, fixture.Directory), capture);
+                "rift_x64", @"C:\RIFT\rift_x64.exe", CurrentBuildPlayerLookup.GameSha256, fixture.Directory), capture,
+                (_, _, _) => throw new InvalidOperationException("Unexpected XYZ capture."),
+                async (id, token) => await NativeReadFileLease.AcquireAsync(id.ProcessId, id.ProcessStartUtcTicks,
+                    id.ExecutableSha256.ToUpperInvariant(), TimeSpan.FromSeconds(1), token, fixture.Directory));
             fixture.listener = new(IPAddress.Loopback, 0);
             fixture.listener.Start();
             fixture.client = new();
