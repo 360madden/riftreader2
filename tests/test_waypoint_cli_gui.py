@@ -146,8 +146,11 @@ def fake_zone(adapter):
             'target': dict(adapter.target), 'playerKey': '1'}
 app.read_route_context = fake_zone
 app.verify_stopped_pose = lambda *args, **kw: {'status': 'pass', 'samples': [{'position': {'x': 1, 'y': 2, 'z': 3}, 'bearing': 45}]}
-pose = SimpleNamespace(position=Position(), bearing=45.0, acquired=time.monotonic(), source='fake-native.json')
-observation.observe_batch = lambda *args, **kw: [pose]
+def read_pose():
+    # A stationary player still produces a new sample on every read. Reusing
+    # the launch timestamp makes playback readiness expire during slow runs.
+    return SimpleNamespace(position=Position(), bearing=45.0, acquired=time.monotonic(), source='fake-native.json')
+observation.observe_batch = lambda *args, **kw: [read_pose()]
 class Recorder:
     def __init__(self, identity): pass
     def observe(self, pose): pass
@@ -159,7 +162,7 @@ class Recorder:
         while (root / 'hold-finish').exists(): time.sleep(.01)
         return {'waypoints': [['Start', 1, 2], ['End', 2, 3]]}
 recording.RouteRecorder = Recorder
-connection.idle_read = lambda adapter, *args, **kw: (adapter, pose, False)
+connection.idle_read = lambda adapter, *args, **kw: (adapter, read_pose(), False)
 def route(adapter, points, stop, emit, **kw):
     (root / 'movement-called').write_text('yes')
     if (root / 'stopped').exists():
@@ -313,6 +316,7 @@ class GuiBridgeTests(unittest.TestCase):
         refreshed=self.call('pose.refresh')
         self.assertTrue(refreshed['ok'],refreshed)
         self.assertEqual('existing-idle-reader',refreshed['data']['source'])
+        self.assertEqual('fresh',refreshed['data']['sampleStatus'])
         self.assertFalse(refreshed['data']['liveEnabled'])
         status=self.call('status')['data']
         self.assertFalse(status['app']['busy'])
