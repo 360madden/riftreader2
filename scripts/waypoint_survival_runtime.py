@@ -19,6 +19,7 @@ import time
 import uuid
 
 from scripts.survival_live import SurvivalLiveConsumer, assess_incoming, assess_outcome
+from scripts.physical_rift import _utc_tick_order_key
 from scripts.survival_actions import SurvivalActionPreInputError
 from scripts.survival_profile import load_survival_profile
 from scripts.survival_route_runner import run_survival_route
@@ -42,9 +43,44 @@ def _finite(value, reason):
     return float(value)
 
 
+def _utc_sample(value):
+    try:
+        return _utc_tick_order_key(value)
+    except (ValueError, OverflowError) as exc:
+        raise WaypointSurvivalRuntimeError("survival-sample-utc-invalid") from exc
+
+
+def _utc_now():
+    return datetime.now(timezone.utc), 0
+
+
+def _frame_generation(report, player, nonce):
+    frame = report.get("snapshot")
+    _require(isinstance(frame, dict) and report.get("sessionId") == frame.get("sessionId") == nonce
+             and _same(report.get("playerId"), player) and _same(frame.get("playerId"), player),
+             "survival-telemetry-identity-mismatch")
+    epoch, seq = frame.get("epoch"), frame.get("sequence")
+    clock = _finite(frame.get("frameTime"), "survival-frame-clock-invalid")
+    _require(type(epoch) is int and epoch > 0 and type(seq) is int and seq > 0 and clock >= 0
+             and type(report.get("epoch")) is int and report["epoch"] == epoch
+             and type(report.get("sequence")) is int and report["sequence"] == seq
+             and _finite(report.get("frameTime"), "survival-frame-clock-invalid") == clock,
+             "survival-frame-generation-invalid")
+    return epoch, seq, clock
+
+
 def _same(left, right):
     return (left.casefold() == right.casefold()
             if isinstance(left, str) and isinstance(right, str) else left == right)
+
+
+def _matches_process(observed, target):
+    return (isinstance(observed, dict)
+            and type(observed.get("processId")) is int
+            and observed["processId"] == target["processId"]
+            and type(observed.get("processStartUtcTicks")) is int
+            and str(observed["processStartUtcTicks"]) == str(target["processStartUtcTicks"])
+            and _same(observed.get("executableSha256"), target["executableSha256"]))
 
 
 def _geometry_only(frame, ability_id, basis, target):
@@ -126,11 +162,31 @@ def _selected_death(frame, scope):
     return deepcopy(event)
 
 
+class _AdmittedFrames:
+    """Bind controls to one preflight, retaining that owner's cleanup source."""
+
+    def __init__(self, runtime, consumer):
+        self.runtime = runtime
+        self.consumer = consumer
+
+    def snapshot(self):
+        with self.runtime._lock:
+            _require(self.runtime._admission is self, "survival-preflight-required")
+            return self.runtime._fresh_action_report()
+
+    def cancel_reference(self, *, max_age_seconds=5.0):
+        # SurvivalActions discovers this hook on the bound snapshot method.
+        # An old owner cannot borrow a replacement session's cancel geometry.
+        with self.runtime._lock:
+            return self.consumer.cancel_reference(max_age_seconds=max_age_seconds)
+
+
 class _PolicyBackend:
     """Complete policy port built over the single protected action owner."""
 
     def __init__(self, runtime, actions):
         self.runtime, self.actions = runtime, actions
+        self.admission = getattr(runtime, "_admission", None)
         self.mode = None
         self.recovery_cast = False
         self.corridor_points = None
@@ -138,6 +194,8 @@ class _PolicyBackend:
         self.no_action_owned_encounter_ended = False
 
     def telemetry(self):
+        if self.admission is not None:
+            _require(self.admission is self.runtime._admission, "survival-preflight-required")
         value = self.runtime._next_telemetry()
         if self.corridor_points:
             player = value["player"]
@@ -170,13 +228,15 @@ class _PolicyBackend:
                      and _same(ability_target, target_id),
                      "survival-selected-target-unavailable")
             outcome_target = target_id
-            if not self.faced_target:
-                target = frame.get("target")
-                _require(isinstance(target, dict), "survival-target-position-unavailable")
-                point = (_finite(target.get("coordX"), "survival-target-position-unavailable"),
-                         _finite(target.get("coordZ"), "survival-target-position-unavailable"))
-                self.runtime._face_target(point)
-                self.faced_target = True
+        _require(self.admission is not None and self.admission is self.runtime._admission
+                 and not self.runtime._stop.is_set(), "survival-preflight-required")
+        if role not in {"heal", "defense"} and not self.faced_target:
+            target = frame.get("target")
+            _require(isinstance(target, dict), "survival-target-position-unavailable")
+            point = (_finite(target.get("coordX"), "survival-target-position-unavailable"),
+                     _finite(target.get("coordZ"), "survival-target-position-unavailable"))
+            self.runtime._face_target(point)
+            self.faced_target = True
         try:
             receipt = self.actions.cast(ability_id)
         except SurvivalActionPreInputError as exc:
@@ -211,6 +271,10 @@ class _PolicyBackend:
             while True:
                 post = self.runtime._next_telemetry()
                 frame = self.runtime._latest_report["snapshot"]
+                _require(frame["epoch"] == receipt["admissionEpoch"]
+                         and frame["sequence"] > receipt["admissionSequence"]
+                         and frame["frameTime"] > baseline_clock,
+                         "survival-outcome-not-after-admission")
                 outcome = assess_outcome(
                     baseline, frame, player_id=self.runtime._player_id,
                     encounter_target_id=target_id, effect_target_id=outcome_target,
@@ -363,6 +427,8 @@ class WaypointSurvivalRuntime:
         self._configured_target = None
         self._basis = None
         self._consumer = None
+        self._generation = self._native_sample = self._last_incoming = None
+        self._admission = None
         self._adapter = None
         self._latest_report = None
         self._latest_telemetry = None
@@ -393,7 +459,7 @@ class WaypointSurvivalRuntime:
                 "profileSource": (self._profile or {}).get("source"),
                 "binding": deepcopy(self._configured_binding),
                 "coordinateBasisQualified": self._basis is not None,
-                "preflightReady": self._backend is not None,
+                "preflightReady": self._backend is not None and self._admission is not None,
                 "active": self._active,
                 "state": self._state,
                 "owner": self._owner,
@@ -427,6 +493,7 @@ class WaypointSurvivalRuntime:
                  "invalid-ui-parent-basis")
         with self._lock:
             self._basis = normalized
+            self._admission = None
             self._backend = None
         return deepcopy(normalized)
 
@@ -446,6 +513,8 @@ class WaypointSurvivalRuntime:
             }
             self._basis = deepcopy(basis)
             self._consumer = self._backend = self._latest_report = None
+            self._admission = None
+            self._generation = self._native_sample = self._last_incoming = None
             self._latest_telemetry = self._latest_native = None
             self._target_id = None
             self._health_observation = None
@@ -524,6 +593,7 @@ class WaypointSurvivalRuntime:
         requested = result.get("requested")
         _require(completed.returncode == 0 and result.get("status") == "complete"
                  and result.get("inputSent") is False and isinstance(requested, dict)
+                 and _matches_process(result.get("identity"), target)
                  and _same(requested.get("host"), self._configured_binding["hostName"])
                  and requested.get("pid") == target["processId"]
                  and str(requested.get("processStartUtcTicks"))
@@ -534,8 +604,79 @@ class WaypointSurvivalRuntime:
                  "native-survival-context-identity-mismatch")
         return result.get("nativeValues")
 
+    def _read_report(self, consumer, *, baseline=False):
+        # The acquisition bounds the host read. Lua production time is
+        # relative to its own clock and cannot be compared directly to UTC.
+        started = _utc_now()
+        report = consumer.snapshot()
+        completed = _utc_now()
+        _require(isinstance(report, dict), "survival-frame-unavailable")
+        _require(_matches_process(report.get("target"), _target(self._adapter)),
+                 "survival-frame-process-mismatch")
+        epoch, seq, clock = _frame_generation(report, self._player_id, self._profile["nonce"])
+        acquisition = report.get("acquisition")
+        _require(isinstance(acquisition, dict)
+                 and acquisition.get("utcTimingScope") == "host-read-window-not-lua-production-time"
+                 and (self._native_sample is None or self._native_sample < started)
+                 and type(acquisition.get("selectedSequence")) is int
+                 and acquisition["selectedSequence"] == seq
+                 and started <= _utc_sample(acquisition.get("hostReadStartedUtc"))
+                 < _utc_sample(acquisition.get("hostReadCompletedUtc")) <= completed
+                 and (completed[0] - started[0]).total_seconds() <= 3,
+                 "survival-frame-outside-acquisition")
+        if self._generation is not None:
+            old_epoch, old_seq, old_clock = self._generation
+            _require(epoch == old_epoch, "survival-frame-epoch-changed")
+            _require((seq > old_seq and clock > old_clock)
+                     or (baseline and seq == old_seq and clock == old_clock),
+                     "survival-frame-not-advanced")
+        frame = report["snapshot"]
+        event = frame.get("lastIncoming")
+        if event is not None:
+            target = frame.get("targetId")
+            _require(isinstance(event, dict) and type(event.get("sequence")) is int
+                     and event["sequence"] > 0 and isinstance(target, str) and target
+                     and _finite(event.get("clock"), "survival-incoming-event-invalid") >= 0
+                     and frame.get("eventScope") == "selected-or-self/1"
+                     and assess_incoming(frame, player_id=self._player_id,
+                                         encounter_target_id=target)["status"] == "incoming-damage-observed",
+                     "survival-incoming-event-invalid")
+            prior = self._last_incoming
+            # The addon retains one event for up to two seconds. Repeated
+            # observations must describe exactly the same event.
+            _require(prior is None or event == prior
+                     or event["sequence"] > prior["sequence"] and event["clock"] >= prior["clock"],
+                     "survival-incoming-event-regressed")
+            self._last_incoming = deepcopy(event)
+        self._generation = epoch, seq, clock
+        return report
+
+    def _read_pair(self, consumer):
+        report = self._read_report(consumer)
+        self._validate_report(report)
+        _require(not self._stop.is_set(), "survival-stopped-during-acquisition")
+        started = _utc_now()
+        native = self._native_context(self._adapter)
+        completed = _utc_now()
+        _require(not self._stop.is_set(), "survival-stopped-during-acquisition")
+        _require(isinstance(native, dict), "native-survival-context-unavailable")
+        stamp = _utc_sample(native.get("sampledAtUtc"))
+        _require(_utc_sample(report["acquisition"]["hostReadCompletedUtc"]) <= started
+                 and started <= stamp <= completed
+                 and (completed[0] - started[0]).total_seconds() <= 3
+                 and (self._native_sample is None or stamp > self._native_sample),
+                 "native-survival-sample-outside-acquisition")
+        self._native_sample = stamp
+        self._assert_identity(self._adapter)
+        telemetry = self._normalize(report, native)
+        telemetry.update(fresh=True, identityValid=True, readinessFresh=True)
+        self._latest_report, self._latest_telemetry = deepcopy(report), telemetry
+        self._latest_native = deepcopy(native)
+        return deepcopy(telemetry)
+
     def _validate_report(self, report):
-        _require(isinstance(report, dict) and report.get("telemetryReady") is True,
+        _require(isinstance(report, dict) and report.get("telemetryReady") is True
+                 and report.get("baseline") is False,
                  "advancing-survival-telemetry-unavailable")
         _require(report.get("sessionId") == self._profile["nonce"]
                  and _same(report.get("playerId"), self._player_id)
@@ -546,7 +687,9 @@ class WaypointSurvivalRuntime:
         catalog = report.get("catalog")
         _require(isinstance(catalog, dict), "learned-ability-catalog-unavailable")
         actions = report.get("actions")
-        _require(isinstance(actions, dict), "profile-action-readiness-unavailable")
+        controls = report["snapshot"].get("controls")
+        _require(isinstance(actions, dict) and isinstance(controls, dict)
+                 and actions == controls.get("actions"), "profile-action-readiness-unavailable")
         for ability_id in self._profile["actions"]:
             action = actions.get(ability_id)
             ability = action.get("ability") if isinstance(action, dict) else None
@@ -582,8 +725,11 @@ class WaypointSurvivalRuntime:
             native_target_number = 0
         native_target = (f"u{native_target_number:016X}"
                          if 0 < native_target_number < 2**64 else None)
-        combat = (native_player.get("combat") or {}).get("value")
-        _require(type(combat) is bool, "native-survival-combat-unavailable")
+        combat_value = native_player.get("combat")
+        _require(native_player.get("available") is True and isinstance(combat_value, dict)
+                 and combat_value.get("available") is True and type(combat_value.get("value")) is bool,
+                 "native-survival-combat-unavailable")
+        combat = combat_value["value"]
         api_target_id = frame.get("targetId")
         selection_cleared = bool(
             native_target is None and isinstance(api_target_id, str)
@@ -680,7 +826,10 @@ class WaypointSurvivalRuntime:
             target_dead = False
         relation = target.get("relation")
         hostile = isinstance(relation, str) and relation.casefold() == "hostile"
-        incoming_exact = bool(isinstance(target_id, str) and assess_incoming(
+        incoming = frame.get("lastIncoming")
+        incoming_exact = bool(frame.get("eventScope") == "selected-or-self/1"
+            and isinstance(incoming, dict) and type(incoming.get("sequence")) is int
+            and incoming["sequence"] > 0 and isinstance(target_id, str) and assess_incoming(
             frame, player_id=self._player_id,
             encounter_target_id=target_id).get("status") == "incoming-damage-observed")
         # Combat without the configured live hostile target is deliberately an
@@ -705,6 +854,8 @@ class WaypointSurvivalRuntime:
                      "levelDelta": (float(target_level - player_level)
                                     if threat_known else None),
                      "losing": False, "incomingDamageObserved": incoming_exact,
+                     "incomingDamageEvidence": ("selected-hostile-to-player" if incoming_exact
+                                                else "unavailable"),
                      "targetHealthReconciliation": target_reconciliation,
                      "selectionReconciliation": (
                          "cleared-during-acquisition" if selection_cleared else "matched")}
@@ -754,20 +905,24 @@ class WaypointSurvivalRuntime:
         encounter["losing"] = declining or no_action_timeout
         encounter["healthDeclining"] = declining
         encounter["noActionTimedOut"] = no_action_timeout
-        return {"fresh": True, "identityValid": True, "readinessFresh": True,
+        # Normalization alone is not an observation. Only _read_pair may
+        # qualify freshness after verifying both independent acquisitions.
+        return {"fresh": False, "identityValid": False, "readinessFresh": False,
                 "player": result_player, "encounter": encounter,
                 "abilities": abilities}
 
     def _next_telemetry(self):
-        _require(self._consumer is not None and self._adapter is not None,
-                 "survival-preflight-required")
-        report = self._consumer.snapshot()
-        self._validate_report(report)
-        native = self._native_context(self._adapter)
-        telemetry = self._normalize(report, native)
-        self._latest_report, self._latest_telemetry = report, telemetry
-        self._latest_native = deepcopy(native)
-        return deepcopy(telemetry)
+        with self._lock:
+            _require(self._admission is not None and self._consumer is not None,
+                     "survival-preflight-required")
+            try:
+                _require(not self._stop.is_set(), "survival-stopped-before-acquisition")
+                self._assert_identity(self._adapter)
+                return self._read_pair(self._consumer)
+            except Exception:
+                # Keep the existing backend for owned cleanup only.
+                self._admission = None
+                raise
 
     def selection_observation(self, adapter, stop):
         """Return one fresh, read-only API/native selection observation."""
@@ -820,14 +975,14 @@ class WaypointSurvivalRuntime:
                  "survival-action-encounter-ended")
         return deepcopy(self._latest_report)
 
-    def _build_actions(self, adapter, stop):
+    def _build_actions(self, adapter, stop, admission):
         if self.action_factory is not None:
             return self.action_factory(
-                adapter=adapter, snapshot=self._fresh_action_report,
+                adapter=adapter, snapshot=admission.snapshot,
                 profile=deepcopy(self._profile), stop=stop)
         from scripts.survival_actions import build_survival_actions
         return build_survival_actions(
-            adapter, self._fresh_action_report, deepcopy(self._profile), stop)
+            adapter, admission.snapshot, deepcopy(self._profile), stop)
 
     def _face_target(self, point):
         _require(self._adapter is not None and self._stop is not None
@@ -855,28 +1010,26 @@ class WaypointSurvivalRuntime:
                 "inputSent": (receipt or {}).get("inputSent", False), "reason": reason}
 
     def preflight(self, adapter, stop):
-        _require(hasattr(stop, "is_set") and not stop.is_set(),
-                 "survival-stopped-before-preflight")
         with self._lock:
+            self._admission = None
+            if self._state == "ready":
+                self._state = "configured"
+            _require(hasattr(stop, "is_set") and not stop.is_set(),
+                     "survival-stopped-before-preflight")
             _require(self._profile is not None, "survival-profile-not-configured")
             _require(self._basis is not None, "ui-parent-client-basis-unqualified")
             self._assert_identity(adapter)
             self._adapter, self._player_id = adapter, _player_id(adapter)
             self._stop = stop
             consumer = self._consumer_for(adapter)
-            baseline = consumer.snapshot()
+            baseline = self._read_report(consumer, baseline=True)
             _require(baseline.get("baseline") is True
                      and baseline.get("telemetryReady") is False,
                      "survival-baseline-unavailable")
             _require(not stop.is_set(), "survival-stopped-during-preflight")
-            current = consumer.snapshot()
+            self._read_pair(consumer)
             self._consumer = consumer
-            self._latest_report = current
-            self._validate_report(current)
-            native = self._native_context(adapter)
-            telemetry = self._normalize(current, native)
-            self._latest_native = deepcopy(native)
-            self._latest_telemetry = telemetry
+            current = self._latest_report
             frame = current["snapshot"]
             controls = frame.get("controls") or {}
             _require(controls.get("viewportWidth") == self._basis["viewportWidth"]
@@ -885,7 +1038,10 @@ class WaypointSurvivalRuntime:
             target = self._action_target(adapter)
             for ability_id in self._profile["actions"]:
                 _geometry_only(frame, ability_id, self._basis, target)
-            actions = self._build_actions(adapter, stop)
+            admission = _AdmittedFrames(self, consumer)
+            actions = self._build_actions(adapter, stop, admission)
+            _require(not stop.is_set(), "survival-stopped-during-preflight")
+            self._admission = admission
             self._backend = _PolicyBackend(self, actions)
             self._active = False
             self._state = "ready"

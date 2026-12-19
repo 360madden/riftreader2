@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
@@ -52,13 +53,16 @@ def frame(sequence, *, event=None):
                              "viewportHeight": 1024.0, "actions": {ABILITY: action}},
                 "lastEvent": event}
     return {"telemetryReady": sequence > 1, "baseline": sequence == 1,
+            "target": deepcopy(Adapter.target),
+            "epoch": snapshot["epoch"], "frameTime": snapshot["frameTime"],
             "sessionId": NONCE, "playerId": PLAYER, "sequence": sequence,
             "snapshot": snapshot, "catalog": {"complete": True,
                 "entries": {ABILITY: "Spark"}}, "actions": {ABILITY: action}}
 
 
 def native():
-    return {"player": {"key": PLAYER_KEY,
+    return {"sampledAtUtc": datetime.now(timezone.utc).isoformat(),
+            "player": {"available": True, "key": PLAYER_KEY,
                        "health": {"available": True, "current": 100,
                                   "maximum": 100, "deadAvailable": True, "dead": False},
                        "combat": {"available": True, "value": True},
@@ -95,9 +99,14 @@ class Consumer:
         type(self).constructions.append(values)
 
     def snapshot(self):
-        if len(self.items) > 1:
-            return self.items.pop(0)
-        return deepcopy(self.items[0])
+        start = datetime.now(timezone.utc).isoformat()
+        report = deepcopy(self.items.pop(0))
+        report.setdefault("acquisition", {
+            "hostReadStartedUtc": start,
+            "hostReadCompletedUtc": datetime.now(timezone.utc).isoformat(),
+            "utcTimingScope": "host-read-window-not-lua-production-time",
+            "selectedSequence": report["sequence"]})
+        return report
 
     def cancel_reference(self, *, max_age_seconds=5.0):
         type(self).cancel_calls.append(max_age_seconds)
@@ -139,7 +148,7 @@ class RuntimeTests(unittest.TestCase):
             "retreat": {"maximumSeconds":20, "minimumTrailPoints":1},
             "timing": {"pollMilliseconds":100, "actionDeadlineMilliseconds":3000},
         }), encoding="utf-8")
-        Consumer.reports = [frame(1), frame(2)]
+        Consumer.reports = [frame(1), frame(2), frame(3)]
         Consumer.constructions = []
         Consumer.cancel_calls = []
         self.actions = Actions()
@@ -273,6 +282,170 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(value["telemetry"]["fresh"])
         self.assertFalse(value["releaseFault"])
 
+    def test_frame_clock_epoch_sequence_and_action_mirror_cannot_be_replayed(self):
+        for name, value in (("epoch", 8), ("sequence", 1), ("frameTime", 1.0),
+                            ("sequence", True), ("frameTime", float("nan")),
+                            ("sessionId", "other"), ("playerId", TARGET), ("actions", {}),
+                            ("target", dict(Adapter.target, processStartUtcTicks=1))):
+            with self.subTest(name=name, value=value):
+                current = frame(2)
+                current[name] = value
+                if name in ("epoch", "sequence", "frameTime"):
+                    current["snapshot"][name] = value
+                Consumer.reports = [frame(1), current]
+                adapter = Adapter()
+                self.runtime.configure(self.profile, adapter)
+                with self.assertRaises(WaypointSurvivalRuntimeError):
+                    self.runtime.preflight(adapter, threading.Event())
+                self.assertFalse(self.runtime.status()["preflightReady"])
+                self.assertFalse(self.factory_calls)
+
+    def test_host_window_must_be_acquired_inside_this_read(self):
+        current = frame(2)
+        now = datetime.now(timezone.utc)
+        current["acquisition"] = {
+            "hostReadStartedUtc": (now - timedelta(milliseconds=30)).isoformat(),
+            "hostReadCompletedUtc": (now - timedelta(milliseconds=20)).isoformat(),
+            "utcTimingScope": "host-read-window-not-lua-production-time",
+            "selectedSequence": 2}
+        Consumer.reports = [frame(1), current]
+        adapter = Adapter()
+        self.runtime.configure(self.profile, adapter)
+        with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "outside-acquisition"):
+            self.runtime.preflight(adapter, threading.Event())
+        self.assertEqual([], self.factory_calls)
+
+    def test_stop_during_preflight_never_builds_or_publishes_a_ready_backend(self):
+        stop = threading.Event()
+        self.runtime.configure(self.profile, Adapter())
+        self.runtime.native_context_reader = lambda _: stop.set() or native()
+        with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "stopped-during"):
+            self.runtime.preflight(Adapter(), stop)
+        self.assertEqual([], self.factory_calls)
+        self.assertFalse(self.runtime.status()["preflightReady"])
+
+    def test_native_identity_must_match_even_when_request_echoes_the_right_target(self):
+        adapter = Adapter()
+        self.runtime.native_context_reader = None
+        self.runtime.configure(self.profile, adapter)
+        identity = dict(Adapter.target)
+
+        def receipt(*args, **kwargs):
+            requested = dict(host=adapter.host, pid=adapter.pid, playerKey=adapter.unit_key,
+                             processStartUtcTicks=adapter.target["processStartUtcTicks"],
+                             executableSha256=adapter.target["executableSha256"])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(dict(
+                status="complete", inputSent=False, requested=requested,
+                identity=identity, nativeValues=native())))
+
+        with patch("scripts.physical_rift._native_reader_path", return_value=Path("fake")), \
+                patch("scripts.waypoint_survival_runtime.subprocess.run", side_effect=receipt):
+            self.runtime.preflight(adapter, threading.Event())
+            identity["processStartUtcTicks"] += 1
+            with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "context-identity-mismatch"):
+                self.runtime._backend.telemetry()
+        self.assertFalse(self.runtime.status()["preflightReady"])
+
+    def test_repeated_native_and_future_or_missing_utc_block_even_with_new_controls(self):
+        for kind in ("replay", "future", "missing", "local-time"):
+            with self.subTest(kind=kind):
+                adapter = Adapter()
+                self.runtime.native_context_reader = lambda _: native()
+                self.runtime.configure(self.profile, adapter)
+                self.runtime.preflight(adapter, threading.Event())
+                sample = deepcopy(self.runtime._latest_native)
+                if kind == "future":
+                    sample["sampledAtUtc"] = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat()
+                elif kind == "missing":
+                    del sample["sampledAtUtc"]
+                elif kind == "local-time":
+                    sample["sampledAtUtc"] = datetime.now().isoformat()
+                self.runtime.native_context_reader = lambda _: sample
+                with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "acquisition|utc-invalid"):
+                    self.runtime._backend.telemetry()
+                self.assertFalse(self.runtime.status()["preflightReady"])
+                self.assertEqual([], self.actions.calls)
+
+    def test_unavailable_combat_does_not_become_an_idle_candidate(self):
+        def unavailable(_):
+            sample = native()
+            sample["player"]["combat"].update(available=False, value=False)
+            return sample
+        self.runtime.native_context_reader = unavailable
+        self.runtime.configure(self.profile, Adapter())
+        with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "combat-unavailable"):
+            self.runtime.preflight(Adapter(), threading.Event())
+        self.assertFalse(self.factory_calls)
+
+    def test_valid_incoming_can_persist_but_cannot_mutate_or_rollback(self):
+        event = dict(sequence=3, clock=1.9, kind="damage", damage=6,
+                     caster=TARGET, selectedTargetId=TARGET, target=PLAYER)
+        for invalid in (dict(damage=7), dict(sequence=2), dict(clock=5.0),
+                        dict(target=TARGET), dict(sequence=True), dict(clock=0.2)):
+            with self.subTest(invalid=invalid):
+                Consumer.reports = [frame(i) for i in range(1, 5)]
+                for report in Consumer.reports:
+                    report["snapshot"]["target"]["relation"] = "unknown"
+                for report in Consumer.reports[1:]:
+                    report["snapshot"]["lastIncoming"] = dict(event)
+                Consumer.reports[-1].update(frameTime=3.5)
+                Consumer.reports[-1]["snapshot"].update(frameTime=3.5)
+                Consumer.reports[-1]["snapshot"]["lastIncoming"].update(invalid)
+                self.runtime.configure(self.profile, Adapter())
+                self.runtime.preflight(Adapter(), threading.Event())
+                self.assertTrue(self.runtime._latest_telemetry["encounter"]["threatKnown"])
+                encounter = self.runtime._backend.telemetry()["encounter"]
+                self.assertTrue(encounter["incomingDamageObserved"])
+                self.assertEqual("selected-hostile-to-player", encounter["incomingDamageEvidence"])
+                with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "incoming-event"):
+                    self.runtime._backend.telemetry()
+
+    def test_readmission_does_not_reactivate_old_controls_or_borrow_new_cleanup_geometry(self):
+        adapter, stop = Adapter(), threading.Event()
+        self.runtime.configure(self.profile, adapter)
+        Consumer.reports = [frame(1), frame(2), frame(2)]
+        self.runtime.preflight(adapter, stop)
+        owner = self.runtime._backend
+        provider = self.factory_calls[-1]["snapshot"]
+        with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "not-advanced"):
+            provider()
+        self.assertFalse(self.runtime.status()["preflightReady"])
+        with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "not-advanced"):
+            self.runtime.preflight(adapter, stop)
+        baseline = frame(3)
+        baseline.update(baseline=True, telemetryReady=False)
+        Consumer.reports = [baseline, frame(4), frame(5)]
+        self.runtime.preflight(adapter, stop)
+        self.assertTrue(self.runtime.status()["preflightReady"])
+        with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "preflight-required"):
+            provider()
+        with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "preflight-required"):
+            owner.cast(ABILITY)
+        with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "preflight-required"):
+            owner.telemetry()
+        self.assertEqual([], self.facing_calls)
+        self.assertEqual([], self.actions.calls)
+        with patch.object(self.runtime._consumer, "cancel_reference") as current:
+            provider.__self__.cancel_reference(max_age_seconds=4)
+            current.assert_not_called()
+        self.assertEqual([4], Consumer.cancel_calls)
+        self.assertEqual(5, self.factory_calls[-1]["snapshot"]()["sequence"])
+
+    def test_outcome_must_follow_exact_admitted_epoch_sequence_and_clock(self):
+        event = dict(sequence=1, clock=3.0, kind="damage", caster=PLAYER,
+                     target=TARGET, selectedTargetId=TARGET, normalizedAbilityId=ABILITY, damage=5)
+        Consumer.reports = [frame(1), frame(2), frame(3, event=event)]
+        for change in (dict(admissionEpoch=8), dict(admissionSequence=3), dict(admissionFrameTime=3.0)):
+            with self.subTest(change=change):
+                self.runtime.configure(self.profile, Adapter())
+                self.runtime.preflight(Adapter(), threading.Event())
+                receipt = dict(admissionEpoch=7, admissionSequence=2, admissionFrameTime=2.0)
+                receipt.update(change)
+                with patch.object(self.actions, "cast", return_value=receipt):
+                    with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "not-after-admission"):
+                        self.runtime._backend.cast(ABILITY)
+                self.assertEqual(("cancel",), self.actions.calls[-1])
+
     def test_selection_observation_refuses_busy_fault_and_stop_during_read(self):
         adapter=Adapter(); stop=threading.Event()
         self.runtime.configure(self.profile,adapter); self.runtime.preflight(adapter,stop)
@@ -343,6 +516,7 @@ class RuntimeTests(unittest.TestCase):
                "normalizedAbilityId": ABILITY, "damage": 9}
         post = frame(13, event=hit)
         post["snapshot"]["frameTime"] = 51.0
+        post["frameTime"] = 51.0
         self.actions.cast = lambda ability_id: {
             "trustedReceipt": True, "admissionEpoch": 7,
             "admissionSequence": 12, "admissionFrameTime": 50.0,
@@ -412,7 +586,7 @@ class RuntimeTests(unittest.TestCase):
         bad["player"]["health"]["maximum"] = 99
         runtime = WaypointSurvivalRuntime(
             consumer_factory=Consumer, action_factory=lambda **_values: Actions(),
-            native_context_reader=lambda _adapter: bad,
+            native_context_reader=lambda _adapter: dict(bad, sampledAtUtc=native()["sampledAtUtc"]),
             artifact_root=self.root / "other")
         runtime.configure(self.profile, Adapter())
         with self.assertRaisesRegex(WaypointSurvivalRuntimeError, "health-mismatch"):
@@ -603,8 +777,11 @@ class RuntimeTests(unittest.TestCase):
             "normalizedAbilityId": "enemy-hit"}
         telemetry = self.runtime._normalize(report, native())
         self.assertTrue(telemetry["encounter"]["threatKnown"])
+        self.assertFalse(telemetry["fresh"])
+        self.assertFalse(telemetry["readinessFresh"])
         report["snapshot"]["lastIncoming"]["clock"] = -1
         telemetry = self.runtime._normalize(report, native())
+        self.assertEqual("unavailable", telemetry["encounter"]["incomingDamageEvidence"])
         self.assertFalse(telemetry["encounter"]["threatKnown"])
 
     def test_health_decline_and_three_second_no_action_window_mark_losing(self):
@@ -667,7 +844,7 @@ class RuntimeTests(unittest.TestCase):
             "level": {"available": False}}
         runtime = WaypointSurvivalRuntime(
             consumer_factory=Consumer, action_factory=lambda **_values: Actions(),
-            native_context_reader=lambda _adapter: no_target,
+            native_context_reader=lambda _adapter: dict(no_target, sampledAtUtc=native()["sampledAtUtc"]),
             artifact_root=self.root / "idle")
         runtime.configure(self.profile, Adapter())
         result = runtime.preflight(Adapter(), threading.Event())
