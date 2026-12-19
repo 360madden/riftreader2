@@ -1,9 +1,15 @@
 """Offline handoff fixtures only. A positive idle veto is not a movement release."""
 from copy import deepcopy
 from datetime import timedelta
+import json
+from pathlib import Path
+import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import MagicMock, Mock, patch
 
 from scripts.waypoint_motion_interlock import validate_release, validate_withheld
+from scripts import guarded_terrain_waypoint as guarded
 from tests.test_waypoint_motion_interlock import BASE, at, fixture
 
 
@@ -20,6 +26,103 @@ def withheld(key="w", *, combat=True, hp=18208):
 
 
 class HandoffTests(unittest.TestCase):
+    def test_inflight_hazard_waits_for_release_and_rejects_mixed_evidence(self):
+        for kind in ("normal", "stop-during-hold", "stop-during-settle", "external", "gap", "lost",
+                     "failed-exit", "unexpected-success"):
+            interrupted = kind not in ("normal", "failed-exit")
+            row, args = fixture("w", stopped=interrupted, completed=kind != "stop-during-hold")
+            if kind == "lost":
+                row["releaseSucceeded"] = False
+            window, pool = Mock(), Mock()
+            window.reader, window.root = Path("native"), Path(".")
+            window.decision, window.release = dict(action="watch"), None
+            window.remaining.return_value = 10
+            window.native.tick, window.native.owner = args["input_tick"], args["owner"]
+            window.native.alert = window.stream.hazardous = False
+            window.target, window.key, window.maximum = args["target"], args["unit_key"], args["max_health"]
+            window.stop.movement_file = stop = MagicMock()
+            stop.__fspath__.return_value = str(args["stop_file"])
+            stop.exists.side_effect = lambda: window.stream.hazardous
+            task = pool.submit.return_value
+            task.done.side_effect = [False, True]
+            status = 2 if interrupted else 0
+            if kind == "failed-exit":
+                status = 2
+            elif kind == "unexpected-success":
+                status = 0
+            task.result.return_value = SimpleNamespace(stdout=json.dumps(row), returncode=status)
+
+            def drain():
+                if pool.submit.called:
+                    window.stream.hazardous = interrupted
+                    if kind == "gap":
+                        raise ValueError("sequence-gap")
+
+            window._drain.side_effect = drain
+            window.monitor.side_effect = lambda _: task.result.assert_called_once()
+            gate = guarded.MotionGate(window, pool)
+            command = ["native", "move-key", "--no-focus", "--execute", "--trace-xyz"]
+            action = SimpleNamespace(key="w", hold_ms=100)
+            pose = SimpleNamespace(acquired=time.monotonic())
+            with self.subTest(kind=kind), patch.object(guarded, "_save"), \
+                    patch.object(guarded, "datetime") as dt, patch.object(guarded, "last_input") as tick:
+                dt.now.return_value = args["now"]
+                tick.return_value = 301 if kind == "external" else 300
+                if kind == "normal":
+                    self.assertIs(gate.move(Mock(), command, action, pose), task.result.return_value)
+                elif kind in ("stop-during-hold", "stop-during-settle"):
+                    with self.assertRaises(guarded.wp.Stopped):
+                        gate.move(Mock(), command, action, pose)
+                    with self.assertRaises(guarded.wp.Stopped):
+                        gate.check()
+                    window.monitor.assert_called_once()
+                else:
+                    with self.assertRaises(ValueError):
+                        gate.move(Mock(), command, action, pose)
+                task.result.assert_called_once()
+                self.assertEqual(window.stop.set.called, kind == "gap")
+                if kind in ("gap", "external", "lost", "failed-exit", "unexpected-success"):
+                    self.assertEqual(window.native.tick, args["input_tick"])
+                    window.monitor.assert_not_called()
+                else:
+                    self.assertEqual(window.native.tick, 300)
+                if kind == "normal":
+                    window.monitor.assert_not_called()
+
+    def test_gate_only_monitors_authenticated_withheld_receipt_after_rechecking_input(self):
+        for kind in ("stable", "changed-tick", "mixed", "abnormal-exit"):
+            row, args = withheld()
+            if kind == "mixed":
+                row["keyDownAttempts"] = 1
+            window, pool = Mock(), Mock()
+            window.reader, window.root = Path("native"), Path(".")
+            window.remaining.return_value = 10
+            window.native.tick, window.native.owner = args["input_tick"], args["owner"]
+            window.stop.movement_file = args["stop_file"]
+            window.stream.hazardous = False
+            window.target, window.key, window.maximum = args["target"], args["unit_key"], args["max_health"]
+            pool.submit.return_value.result.return_value = SimpleNamespace(
+                stdout=json.dumps(row), returncode=3 if kind == "abnormal-exit" else 2)
+            gate = guarded.MotionGate(window, pool)
+            command = ["native", "move-key", "--no-focus", "--execute", "--trace-xyz"]
+            exception = (guarded.wp.Stopped if kind == "stable" else
+                         guarded.DefenseError if kind == "changed-tick" else ValueError)
+            with self.subTest(kind=kind), patch.object(gate, "check"), patch.object(guarded, "_save"), \
+                    patch.object(guarded, "datetime") as dt, patch.object(guarded, "last_input") as tick, \
+                    patch.object(guarded, "validate_release") as normal:
+                dt.now.return_value = args["now"]
+                tick.return_value = args["input_tick"]+int(kind == "changed-tick")
+                with self.assertRaises(exception):
+                    gate.move(Mock(), command, SimpleNamespace(key="w", hold_ms=100),
+                              SimpleNamespace(acquired=time.monotonic()))
+                normal.assert_not_called()
+                pool.submit.assert_called_once()
+                if kind != "abnormal-exit":
+                    window.stop.release_motion.assert_called_once()
+                self.assertEqual(window.monitor.call_count, int(kind == "stable"))
+                self.assertEqual(window.native.tick, args["input_tick"])
+                self.assertEqual(gate.interrupted, kind == "stable")
+
     def test_verified_change_preserves_tick_but_is_not_a_normal_release(self):
         for key in "adw":
             for combat, hp in ((True, 18208), (True, 18000), (False, 18000)):
