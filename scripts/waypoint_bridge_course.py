@@ -20,7 +20,7 @@ from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import Position, planar_distance
 from scripts.physical_position_terrain import OFFSET, REFERENCE
 from scripts.verify_navigation_sweep import _cross, _sub, read_mesh, player_support_sweep
-from scripts.waypoint_bridge_anchors import anchor_radii
+from scripts.waypoint_bridge_anchors import anchor_radii, approach_radii
 from scripts.waypoint_bridge_contact_calibration import FloorContact, MARGIN as CONTACT_MARGIN
 from scripts.waypoint_bridge_floor import strip_projection
 from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL
@@ -108,6 +108,10 @@ def _extra(archive):
     return rows
 
 
+def _placement_rows(root):
+    return seam._rows(root)+watch._additional(root)+_extra(root/"livecheck-archive-02")
+
+
 def _sources(root):
     archive = root/"livecheck-archive-02"
     model = pins._load(root/"livecheck-connect-02/west-plaza-model.json", pins.MODEL)
@@ -123,7 +127,7 @@ def _sources(root):
     index, _ = load(seam.ARCHIVE/"watch-source-body-index-map-bound-20261128-r1.json", MESH_INDEX)
     meshes = {(r["ordinal"], r["bodyOffset"], r["shapeClass"]): r
               for r in index["bodies"] if r.get("mesh")}
-    rows = seam._rows(root)+watch._additional(root)+_extra(archive)
+    rows = _placement_rows(root)
     _require(len(meshes) == 498 and meshes[DECK]["mesh"]["sha256"] == pins.MESH,
              "changed mesh inventory")
     obstacles = [f for i, f in enumerate(body) if i not in ids]+model["distinct"]
@@ -646,6 +650,8 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
             for _, _, guard in prefix:
                 guard.split_long_turns = True
         _require(len(legs) == 48 and prefix[-1][1] == legs[0][0], "invalid bridge handoff")
+        if west_bypass:
+            extra["approachAnchorRadii"] = approach_radii(_placement_rows(Path(root)), prefix)
         legs = prefix + legs
         distance += math.fsum(planar_distance(p, q) for p, q, _ in prefix)
         # Scale only alternating pose error. Preserve all response profiles,

@@ -63,8 +63,8 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(legs[-1][1], Position(*wide.route.HANDOFF))
         self.assertTrue(all(a[1] == b[0] for a, b in zip(legs, legs[1:])))
         self.assertTrue(all(report[k] is v for k, v in wide.LIMITS.items()))
-        self.assertAlmostEqual(report["distanceXZ"], 40.37580771065557)
-        self.assertAlmostEqual(report["minimumObstacleXZ"], .563361673687988)
+        self.assertAlmostEqual(report["distanceXZ"], 41.257356246222045)
+        self.assertAlmostEqual(report["minimumObstacleXZ"], .8479559237365256)
         self.assertAlmostEqual(report["maxDiskHeightChange"], .00692995046784924)
         self.assertEqual(report["modelsSha256"], wide.MODELS)
         for p, q, guard in legs:

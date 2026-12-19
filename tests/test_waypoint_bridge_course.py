@@ -549,6 +549,11 @@ class RetainedTests(unittest.TestCase):
         self.assertFalse(r["inputSent"] or r["executionEligible"] or r["contactResponseVerified"]
                          or r["anchorExtentsVerified"] or r["worldCollisionVerified"])
         self.assertEqual((r["start"]["approachStages"], r["stages"]), (36, 84))
+        closest = r["approachAnchorRadii"]
+        self.assertEqual((closest["legs"], closest["remainingPlacements"]), (36, 311))
+        self.assertEqual(closest["closestId"].split()[0], "world_6912_3072.cdr|183")
+        self.assertAlmostEqual(closest["radiusExclusive"], 1.28903571)
+        self.assertFalse(closest["anchorExtentsVerified"])
         self.assertEqual(len(r["seamDetour"]["guides"]), 16)
         self.assertEqual(r["liveStopXYZ"], course.TIP)
         self.assertEqual([s["stages"] for s in r["strips"]], [4, 4, 40])

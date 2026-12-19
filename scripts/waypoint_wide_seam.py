@@ -26,8 +26,11 @@ from scripts.waypoint_watch_checkpoint import WEST
 ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
 FLOOR = Path("seam-wide-01/terrain.obj")
 SOUTHWEST = "8BA770CD14F871A10D611856C62ABFD2D26C85A0225E60699AAB33E77151AB08"
-MODELS = "29DA40DAFFD115ED1F2318EE9ECBDFC81412E94C8EB7F32B117BAE6DFFAAA140"
-LEGS = ((7155.5, 3070.8, 4), (7155.5, 3062.25, 3), (7159.5, 3053., 4), (7171.45, 3050., 5))
+MODELS = "EE644C9318CEBA9A509F57DFD2D00D7E6C72A8AD9AD2919F7F454878258A57F6"
+# Finish the southbound approach before turning past placement 183. Keep
+# stations 8–16 and the Watch handoff unchanged.
+LEGS = ((7164.1, 3072.8, 1), (7155.6, 3070.7, 3), (7155.5, 3062.25, 3),
+        (7159.5, 3053., 4), (7171.45, 3050., 5))
 
 
 def _require(ok, reason):

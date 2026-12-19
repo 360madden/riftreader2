@@ -9,15 +9,16 @@ from scripts.waypoint_navigation_candidate import _finite_number
 _TRACKS = (337, 338, 339, 340, 341, 367, 368)
 
 
-def anchor_radii(rows, corners, low, high, *, tested=()):
+def anchor_radii(rows, corners, low=None, high=None, *, tested=()):
     """Bound an additional isotropic radius, strictly excluding the reported limit.
 
-    Use the already padded strip and tall vertical envelope. Only separate the
+    Omit both heights for XZ-only comparisons on the approach. Only separate the
     seven Watch motion placements when their entire set was checked on this strip.
     Their render bounds and this calculation cannot establish physical extents.
     """
+    horizontal_only = low is None and high is None
     if (len(corners) != 4 or any(len(p) != 2 or not all(map(_finite_number, p)) for p in corners)
-            or not all(map(_finite_number, (low, high))) or low > high):
+            or (not horizontal_only and (not all(map(_finite_number, (low, high))) or low > high))):
         raise ValueError("invalid bridge anchor envelope")
     x, z = corners[0]
     dx, dz = corners[2][0]-x, corners[2][1]-z
@@ -50,7 +51,10 @@ def anchor_radii(rows, corners, low, high, *, tested=()):
         a, b = project(u, w)
         distance = math.hypot(max(left-a, a-right, 0.), max(near-b, b-far, 0.))
         # As in the course obstacle check, either axis can separate the bodies.
-        gap = max(distance-.50-RADIAL, low-y, y-high)-max(OBSTACLE_SHELL, margin)-GUARD
+        separation = distance-.50-RADIAL
+        if not horizontal_only:
+            separation = max(separation, low-y, y-high)
+        gap = separation-max(OBSTACLE_SHELL, margin)-GUARD
         if gap < best:
             best, closest, identity = gap, kind, key
     if tracked or not math.isfinite(best):
@@ -58,3 +62,14 @@ def anchor_radii(rows, corners, low, high, *, tested=()):
     return dict(pointPlacements=total, motionPlacements=skipped, remainingPlacements=total-skipped,
                 closestKind=closest, closestId=identity, gap=best, radiusExclusive=best-MARGIN,
                 marginRequired=MARGIN, anchorExtentsVerified=False)
+
+
+def approach_radii(rows, legs):
+    """Report the tightest point allowance over every padded approach guide."""
+    limits = [dict(anchor_radii(rows, guard.model["envelopeXZ"]), leg=i)
+              for i, (_, _, guard) in enumerate(legs, 1)]
+    if not limits or any(row["remainingPlacements"] != 311 for row in limits):
+        raise ValueError("incomplete Watch approach inventory")
+    return dict(min(limits, key=lambda row: row["radiusExclusive"]), legs=len(legs),
+                scope="XZ only. All point placements, including animation origins. "
+                      "No motion, physical extent or traversal inference.")

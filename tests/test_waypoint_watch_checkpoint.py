@@ -327,7 +327,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse(result["automaticResume"] or result["inputSent"] or result["executionEligible"])
         self.assertEqual(result["checkpoint"], selection)
         self.assertEqual(result["projection"], cp.interior_projection(row, at))
-        with patch.object(wide, "LEGS", ((7155.51, 3070.8, 4), *wide.LEGS[1:])):
+        with patch.object(wide, "LEGS", ((7164.11, 3072.8, 1), *wide.LEGS[1:])):
             with self.assertRaisesRegex(ValueError, "geometry"):
                 cp.checkpoints(ROOT, west_bypass=True)
 

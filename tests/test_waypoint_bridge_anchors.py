@@ -1,9 +1,10 @@
 """Synthetic padded bridge strips. No client or movement."""
 import math
+from types import SimpleNamespace
 import unittest
 
 from scripts import waypoint_bridge_course as course
-from scripts.waypoint_bridge_anchors import anchor_radii
+from scripts.waypoint_bridge_anchors import anchor_radii, approach_radii
 
 
 STRIP = [(0., 1.), (0., -1.), (10., 1.), (10., -1.)]
@@ -14,6 +15,20 @@ def point(key, position, *, kind="watch-empty-7318", margin=0.):
 
 
 class AnchorTests(unittest.TestCase):
+    def test_approach_charges_all_points_even_above_the_player_and_checks_later_guides(self):
+        rows = [point(i, [5., 14., 10.+i]) for i in range(311)]
+        legs = [(None, None, SimpleNamespace(model=dict(envelopeXZ=[(x, z+d) for x, z in STRIP])))
+                for d in (0., 3., 1.)]
+        result = approach_radii(rows, legs)
+        self.assertEqual((result["leg"], result["legs"], result["closestId"]), (2, 3, 0))
+        self.assertEqual(result["motionPlacements"], 0)
+        self.assertAlmostEqual(result["radiusExclusive"],
+                               6.-.50-course.RADIAL-course.OBSTACLE_SHELL-course.GUARD-course.MARGIN)
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            approach_radii(rows[:-1], legs)
+        with self.assertRaisesRegex(ValueError, "envelope"):
+            anchor_radii(rows, STRIP, low=0.)
+
     def test_rotated_strip_uses_distance_to_corner_and_preserves_all_allowances(self):
         def rotate(x, z):
             return 100+.6*x-.8*z, 200+.8*x+.6*z

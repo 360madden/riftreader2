@@ -274,7 +274,7 @@ class RetainedTests(unittest.TestCase):
         lane = audit._lane_reader(ROOT)(tuple(row["origin"]), row["bearing"], row["distanceXZ"], "seam-wide")
         point = lane.goal(lane.length/2)
         selected = cp.confirm(row, lane, west_bypass=True)
-        self.assertEqual(selected["modelSha256"], "F8849FA9BFAF1C08CC79F1812873BD0D8F7D4A323F1ED43C6E5C59223E05148F")
+        self.assertEqual(selected["modelSha256"], "D64760B12D2D2161799C98BAD5EA8A105B78FD2DF7BBCABCB8F83DFD9DB34D4D")
         rates = dict(a=.17, d=-.17)
         pose = replace(snapshot(point, 20.), bearing=158.)
         goal = lane.goal(lane.length)
@@ -287,6 +287,11 @@ class RetainedTests(unittest.TestCase):
         self.assertEqual(audit._stage_source(start), "seam-wide")
         audit._approach(start, pose, lane, rates)
         audit._checkpoint(ROOT, start, point, lane, lua=point, preinput=[point, point])
+        # An earlier western bypass used a different approach to boulder 106.
+        stale = dict(selected, modelSha256="F8849FA9BFAF1C08CC79F1812873BD0D8F7D4A323F1ED43C6E5C59223E05148F")
+        with self.assertRaisesRegex(ValueError, "changed Watch checkpoint"):
+            audit._checkpoint(ROOT, dict(start, watchCheckpoint=stale), point, lane,
+                              lua=point, preinput=[point, point])
         del selected["westBypass"]
         with self.assertRaisesRegex(ValueError, "changed approach"):
             audit._approach(start, pose, lane, rates)

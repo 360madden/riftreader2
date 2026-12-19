@@ -56,7 +56,7 @@ class PlayerSupportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "seam-overlap"):
                 support._seam_projection(ARCHIVE, wrong, west_bypass=wide)
         rows = checkpoint.checkpoints(ARCHIVE, west_bypass=True)
-        for index, face, angle in ((3, 335, 4.131943762), (6, 315, 2.666609210)):
+        for index, face, angle in ((3, 333, 4.526853468), (6, 315, 2.666609210)):
             # Offset the nominal checkpoint to exercise the .30 disk. A synthetic
             # vertical normal deliberately disagrees with the actual slope.
             x, y, z = rows[index]["goalXYZ"]
