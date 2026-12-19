@@ -1,5 +1,6 @@
 """No client, live input, elapsed game time or bridge permission."""
 from contextlib import redirect_stdout
+import hashlib
 from io import StringIO
 import json
 import math
@@ -14,6 +15,91 @@ from scripts.waypoint_grade_pulse import grade_pulse_limit, slope_pulse_limit
 
 
 ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
+
+
+class MotionTests(unittest.TestCase):
+    def setUp(self):
+        self.file = Path(self.enterContext(TemporaryDirectory()))/"motion.json"
+        self.box = [[1., 1., 5.], [1.1, 1.1, 5.1]]
+        self.doc = dict(schema="riftworld.watch-motion-367/1", host="LEGION", ordinal=367,
+                        STOP=True, navigationQualified=False, worldCollisionVerified=False,
+                        placementKey="world_7168_2816.cdr|367", skinAllowance=.26,
+                        inputSent=False, physicsExtentVerified=False, boxesXYZ=[self.box]*296)
+
+    def save(self, doc):
+        raw = json.dumps(doc).encode()
+        self.file.write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest().upper()
+
+    def test_motion_file_requires_fixed_bytes_identity_and_complete_finite_boxes(self):
+        digest = self.save(self.doc)
+        with patch.object(course, "MOTION_367", digest):
+            self.assertEqual(course._motion_boxes(self.file), self.doc["boxesXYZ"])
+            self.file.write_bytes(self.file.read_bytes()+b" ")
+            with self.assertRaisesRegex(ValueError, "sha-mismatch"):
+                course._motion_boxes(self.file)
+        for edit in (dict(host="other"), dict(ordinal=368), dict(STOP=1), dict(inputSent=True),
+                     dict(navigationQualified=True), dict(executionEligible=True), dict(skinAllowance=0.),
+                     dict(physicsExtentVerified=True), dict(placementKey="other"),
+                     dict(worldCollisionVerified=True), dict(boxesXYZ=[self.box]*295),
+                     dict(boxesXYZ=[self.box[::-1]]*296), dict(boxesXYZ=[[[0., 0., 0.], [1., True, 1.]]]*296),
+                     dict(boxesXYZ=[[[0., 0., 0.], [1., math.inf, 1.]]]*296)):
+            with patch.object(course, "MOTION_367", self.save(dict(self.doc, **edit))), self.assertRaises(ValueError):
+                course._motion_boxes(self.file)
+
+    def test_whole_padded_width_and_motion_interval_include_shell_and_strict_margin(self):
+        line = [[0., 0., 0.], [10., 0., 0.]]
+        limit = course.WIDTH+.50+course.OBSTACLE_SHELL+course.MARGIN
+        for offset, clear in ((0., False), (.01, True)):
+            # Endpoints are distant, only a middle box beside the lane can block.
+            box = [[4.04, 1., limit+offset], [4.06, 1.2, limit+offset+.5]]
+            row = course._motion_gap(line, 0., [self.box]*295+[box])
+            self.assertEqual(row["boxIndex"], 295)
+            self.assertEqual(row["marginProved"], clear)
+            self.assertAlmostEqual(row["minimumGap"], .30+offset-course.GUARD)
+            self.assertEqual(row["comparisons"], 296*row["pieces"])
+
+    def test_local_floor_height_protects_upper_body_and_lift_at_grade(self):
+        line = [[0., 0., 0.], [10., 1., 0.], [30., 3., 0.]]
+        # A global min/max would lose separation near x=0. Conversely an
+        # obstacle over the tall capsule near the high end must still block.
+        def ceiling(x, y):
+            return [[x, y, 0.], [x+.01, y+.3, .5]]
+        early = course._motion_gap(line, .1, [ceiling(.3, 3.)])
+        self.assertGreater(early["minimumGap"], .30)
+        self.assertGreaterEqual(early["pieces"], 600)
+        self.assertFalse(course._motion_gap(line, .1, [ceiling(29., 5.60)])["marginProved"])
+
+    def test_perpendicular_grade_uses_all_visible_faces_and_full_radial_error(self):
+        # y=.12*x+.16*z rises along (3,4). Its transverse slope is zero.
+        def plane(a, b):
+            return [(0., 0., 0.), (1., a, 0.), (0., b, 1.)]
+        faces = [plane(.12, .16), plane(.1, 0.), plane(0., .4)]
+        grade = dict(terrainFaces=[0, 2], deckFaces=[1], hidden=[2], maximumSlope=.21)
+        for a, b in (((0., 0.), (3., 4.)), ((30., 40.), (0., 0.))):
+            cross = course._transverse(faces, grade, a, b)
+            self.assertAlmostEqual(cross, .08+course.GUARD)
+        with self.assertRaisesRegex(ValueError, "transverse"):
+            course._transverse(faces, dict(grade, hidden=[]), (0., 0.), (3., 4.))
+        line = [[0., 0., 0.], [3., 1., 4.]]
+        _, full = course._tall_arc(line, .21)
+        _, tight = course._tall_arc(line, .21, cross)
+        self.assertAlmostEqual(full-tight, (.21-cross)*(course.WIDTH-course.RADIAL))
+
+    def test_motion_veto_reports_both_strips_before_controller_or_west_replay(self):
+        strips = [dict(distanceXZ=2., obstacles=dict(motion367=dict(minimumGap=gap, marginProved=gap > .3)))
+                  for gap in (.45, .29)]
+        with patch.object(course, "prepare", return_value=([], strips)) as prepare, \
+                patch.object(course, "_west", side_effect=AssertionError), \
+                patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+            self.assertEqual(course.main([".", "--from-west", "--motion-367", str(self.file)]), 2)
+        prepare.assert_called_once_with(Path("."), motion_367=self.file)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["status"], "blocked")
+        self.assertTrue(result["STOP"])
+        self.assertEqual(result["motion367"]["minimumGap"], .29)
+        self.assertFalse(result["motion367"]["marginProved"] or result["motion367"]["physicsExtentVerified"])
+        self.assertNotIn("results", result)
 
 
 class GeometryTests(unittest.TestCase):
@@ -140,6 +226,22 @@ class GeometryTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/course.player.OWNER/"report.json").is_file(), "LEGION archive unavailable")
 class RetainedTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT/"bridge-variant/motion-367-01.json").is_file(), "motion archive unavailable")
+    def test_pinned_render_motion_retains_original_full_grade_veto(self):
+        report = course.review(ROOT, motion_367=ROOT/"bridge-variant/motion-367-01.json")
+        proof = report["motion367"]
+        self.assertTrue(report["STOP"] and proof["marginProved"])
+        self.assertFalse(report["anchorExtentsVerified"] or report["worldCollisionVerified"]
+                         or report["executionEligible"] or proof["physicsExtentVerified"])
+        self.assertAlmostEqual(proof["minimumGap"], .38699537019)
+        west, east = [s["obstacles"]["motion367"] for s in report["strips"]]
+        self.assertEqual((west["boxIndex"], east["boxIndex"]), (210, 195))
+        self.assertAlmostEqual(west["minimumGap"], .98928142252)
+        self.assertAlmostEqual(east["fullSlopeBound"]["minimumGap"], .28318166549)
+        self.assertFalse(east["fullSlopeBound"]["marginProved"])
+        self.assertEqual(west["comparisons"]+east["comparisons"], 804232)
+        self.assertFalse(any(s["stressedCenterlineShellClear"] for s in report["strips"]))
+
     @unittest.skipUnless((ROOT/"navigation-live-02/stage-leg22/settled.json").is_file(),
                          "LEGION stopped approach sample unavailable")
     def test_recorded_west_start_to_far_flat_preserves_full_stress_stops(self):

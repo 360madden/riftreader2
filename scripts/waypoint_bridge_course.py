@@ -1,10 +1,11 @@
 """Stopped controller replay from the last flat Watch checkpoint across the bridge.
 
-python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west]
+python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
 from dataclasses import replace
+from fractions import Fraction
 from functools import lru_cache
 import json
 import math
@@ -16,7 +17,7 @@ from scripts import waypoint_seam_reference as seam, waypoint_watch_reference as
 from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import Position, planar_distance
 from scripts.physical_position_terrain import OFFSET, REFERENCE
-from scripts.verify_navigation_sweep import read_mesh, player_support_sweep
+from scripts.verify_navigation_sweep import _cross, _sub, read_mesh, player_support_sweep
 from scripts.waypoint_bridge_floor import strip_grade
 from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL
 from scripts.waypoint_grade_pulse import slope_pulse_limit
@@ -30,6 +31,7 @@ from scripts.waypoint_watch_checkpoint import TIP
 
 MESH_INDEX = "83885E571460CFFB6D5708065765F65CD85693D0A80A7729E746C4631BC3D5F3"
 WEST_STOP = "DFECB7A9BDABE1F2BAB80EA34D4F1EEAAD5DFBE773887D07BF10BA1D24A69518"
+MOTION_367 = "49C20A736B022E5C44CA4683466FF03DA33F5FE79C993D9D137F713ECB5BD4E6"
 DECK = (384, 31472, "hkpMoppBvTreeShape")
 TURN, EXIT = (7225.45, 3052.56), (7346.45, 3050.89)
 # All centers plus the horizontal observation error and .001 for rounding.
@@ -121,14 +123,93 @@ def _mesh(key, box, meshes):
     return faces
 
 
-def _obstacles(line, corners, slope, rows, meshes, obstacles, boxes):
-    """Check a tall capsule anywhere over the full strip, including each ramp."""
+def _motion_boxes(path):
+    doc, _ = load(path, MOTION_367)
+    _require(doc["schema"] == "riftworld.watch-motion-367/1" and doc["host"] == "LEGION"
+             and type(doc["ordinal"]) is int and doc["ordinal"] == 367 and doc["STOP"] is True
+             and doc["placementKey"] == "world_7168_2816.cdr|367" and doc["skinAllowance"] == .26
+             and doc["physicsExtentVerified"] is False
+             and all(doc[k] is False for k in ("inputSent", "worldCollisionVerified", "navigationQualified"))
+             and doc.get("executionEligible", False) is False, "invalid motion 367 identity")
+    boxes = doc["boxesXYZ"]
+    _require(type(boxes) is list and len(boxes) == 296, "incomplete motion 367 intervals")
+    for box in boxes:
+        _require(type(box) is list and len(box) == 2
+                 and all(type(p) is list and len(p) == 3 and
+                         all(type(x) in (int, float) and -1e7 <= x <= 1e7 for x in p) for p in box)
+                 and all(lo <= hi for lo, hi in zip(*box)), "invalid motion 367 box")
+    return boxes
+
+
+def _transverse(floor, grade, start, end):
+    """Upper bound the height rate along a perpendicular to the strip.
+
+    strip_grade proved continuity on the expanded rectangle. A transverse
+    chord therefore follows finitely many affine pieces. Include even tied
+    faces and omit only those proven strictly buried throughout their patch.
+    """
+    dx, dz = (Fraction(b)-Fraction(a) for a, b in zip(start, end))
+    norm = dx*dx+dz*dz
+    _require(norm, "empty motion strip")
+    visible = set(grade["terrainFaces"]+grade["deckFaces"])-set(grade["hidden"])
+    _require(visible, "missing motion floor")
+    maximum = Fraction(0)
+    for i in visible:
+        a, b, c = (tuple(map(Fraction, v)) for v in floor[i])
+        nx, ny, nz = _cross(_sub(b, a), _sub(c, a))
+        _require(ny, "vertical motion floor")
+        maximum = max(maximum, (nx*dz-nz*dx)**2/(ny*ny*norm))
+    _require(maximum <= Fraction(grade["maximumSlope"])**2, "unexpected transverse slope")
+    return min(grade["maximumSlope"], math.sqrt(maximum)+GUARD)
+
+
+def _tall_arc(line, slope, transverse=None):
     # The .5 radius planner spine shifted up .20 and extended .200001
     # each way encloses the measured 2.200000048 tall capsule. Enclose every
     # off-axis floor height and any permitted slope correction as well.
     lift = .5*(math.hypot(1., slope)-1)
-    extra = REFERENCE+slope*WIDTH+lift+GUARD
-    arc = [[x, y+OFFSET+.20, z] for x, y, z in line]
+    variation = slope*WIDTH
+    if transverse is not None:
+        # The observation error may point in any direction. Only the
+        # remaining, purely lateral displacement gets the tighter bound.
+        _require(0 <= transverse <= slope, "invalid transverse slope")
+        variation = transverse*(WIDTH-RADIAL)+slope*RADIAL
+    extra = REFERENCE+variation+lift+GUARD
+    return [[x, y+OFFSET+.20, z] for x, y, z in line], extra
+
+
+def _motion_gap(line, slope, boxes, *, transverse=None):
+    """Check every animation interval against every complete padded floor piece."""
+    arc, extra = _tall_arc(line, slope, transverse)
+    best, pieces = math.inf, 0
+    for a, b in zip(arc, arc[1:]):
+        steps = max(1, math.ceil(math.dist(a, b)/.05))
+        p = a
+        for i in range(1, steps+1):
+            q = [u+(v-u)*i/steps for u, v in zip(a, b)]
+            pieces += 1
+            left, bottom, near = map(min, zip(p, q))
+            right, top, far = map(max, zip(p, q))
+            # The expanded spine stays inside this Y range. In XZ, the
+            # centerline AABB plus a WIDTH disk contains the whole piece.
+            low = bottom+.5-.200001-extra
+            high = top+1.3+.200001+extra
+            for j, ((x, y, z), (u, v, w)) in enumerate(boxes):
+                dx, dz = max(left-u, x-right, 0.), max(near-w, z-far, 0.)
+                horizontal = max(0., math.hypot(dx, dz)-WIDTH)
+                vertical = max(0., low-v, y-high)
+                gap = math.hypot(horizontal, vertical)-.50-OBSTACLE_SHELL-GUARD
+                if gap < best:
+                    best, index, segment = gap, j, [p[::2], q[::2]]
+            p = q
+    _require(math.isfinite(best), "missing motion 367 comparison")
+    return dict(minimumGap=best, boxIndex=index, pieceXZ=segment, pieces=pieces,
+                comparisons=pieces*len(boxes), marginProved=best > MARGIN)
+
+
+def _obstacles(line, corners, slope, rows, meshes, obstacles, boxes):
+    """Check a tall capsule anywhere over the full strip, including each ramp."""
+    arc, extra = _tall_arc(line, slope)
     low = min(p[1] for p in arc)-.200001-extra
     high = max(p[1] for p in arc)+2.000001+extra
     xs, zs = zip(*corners)
@@ -205,6 +286,12 @@ def _strip(sources, start, end, count):
              "unexpected grade or discontinuity")
     obstacles = _obstacles(raw["pointsXYZ"], corners, slope, sources["rows"], sources["meshes"],
                            sources["obstacles"], sources["boxes"])
+    if "motion367" in sources:
+        boxes = sources["motion367"]
+        cross = _transverse(floor, grade, start, end)
+        original = _motion_gap(raw["pointsXYZ"], slope, boxes)
+        refined = _motion_gap(raw["pointsXYZ"], slope, boxes, transverse=cross)
+        obstacles["motion367"] = dict(refined, transverseSlope=cross, fullSlopeBound=original)
     # A slope correction can jump at a face change. Enclose the full range
     # over the raw continuous floor instead of interpolating the larger lift
     # backward across a flat. Also cover the displaced XZ center's floor.
@@ -234,18 +321,23 @@ def _strip(sources, start, end, count):
                       stressedCenterlineShellGap=shell["approximateLowerBound"])
 
 
-def prepare(root):
+def prepare(root, *, motion_367=None):
     root = Path(root)
+    boxes = _motion_boxes(motion_367) if motion_367 is not None else None
     capsule = player.review(root)["capsule"]
     _require(capsule["radius"] == .25 and capsule["height"] == 2.200000047683716
              and capsule["lowerCenterLocalXYZ"] == [0., .25, 0.]
              and capsule["upperCenterLocalXYZ"] == [0., 1.9500000476837158, 0.],
              "changed 1182 capsule")
     sources = _sources(root)
+    if boxes is not None:
+        sources["motion367"] = boxes
     first, west = _strip(sources, TIP[::2], TURN, 2)
     second, east = _strip(sources, TURN, EXIT, 46)
     _require(first[0][0] == Position(*TIP) and first[-1][1] == second[0][0],
              "bridge course did not join exactly")
+    if boxes is not None and not all(s["obstacles"]["motion367"]["marginProved"] for s in (west, east)):
+        return [], [west, east]
     return first+second, [west, east]
 
 
@@ -288,12 +380,25 @@ def _results(legs, heading, cases):
     return results
 
 
-def review(root, *, from_west=False):
-    legs, strips = prepare(root)
+def review(root, *, from_west=False, motion_367=None):
+    legs, strips = prepare(root, motion_367=motion_367)
     heading = 90.
     cases = replay.CASES + replay.CHALLENGES
     distance = sum(s["distanceXZ"] for s in strips)
     extra = {}
+    if motion_367 is not None:
+        bounds = [s["obstacles"]["motion367"] for s in strips]
+        _require(len(bounds) == 2, "missing motion 367 strip")
+        extra["motion367"] = dict(sha256=MOTION_367, boxes=296, skinAllowance=.26,
+                                  minimumGap=min(r["minimumGap"] for r in bounds),
+                                  marginRequired=MARGIN, obstacleShell=OBSTACLE_SHELL,
+                                  marginProved=all(r["marginProved"] for r in bounds),
+                                  physicsExtentVerified=False,
+                                  scope="Conditional render motion on the two bridge strips only. "
+                                        "No physical extent or collision response inferred.")
+        if not extra["motion367"]["marginProved"]:
+            return dict(status="blocked", reason="unresolved motion 367", strips=strips,
+                        liveStopXYZ=TIP, anchorExtentsVerified=False, **LIMITS, **extra)
     if from_west:
         prefix, heading, start = _west(Path(root))
         _require(len(legs) == 48 and prefix[-1][1] == legs[0][0], "invalid bridge handoff")
@@ -326,10 +431,13 @@ def main(argv=None):
     parser.add_argument("root", type=Path)
     parser.add_argument("--from-west", action="store_true",
                         help="prepend 32 stopped approach legs and run separate full-drift controls")
+    parser.add_argument("--motion-367", type=Path, help="test the pinned Watch 367 motion envelope")
     try:
         args = parser.parse_args(argv)
-        report = review(args.root, from_west=args.from_west)
+        report = review(args.root, from_west=args.from_west, motion_367=args.motion_367)
         print(json.dumps(report, allow_nan=False))
+        if report.get("status") == "blocked":
+            return 2
         if args.from_west:
             return int(bool(report["stoppedCases"] or report["stressStoppedCases"]))
         return int(not report["results"][0]["finished"])
