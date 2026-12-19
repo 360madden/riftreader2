@@ -46,7 +46,7 @@ class ReplayTests(unittest.TestCase):
         self.doc["actions"].append(dict(sequence=self.source.sequence,
                                         now=self.source.clock+dt, **decision))
 
-    def push(self, *, attack=False, hit=False, tail=False, pending_loss=False):
+    def push(self, *, attack=False, hit=False, tail=False, pending_loss=False, avoidance=None):
         s = self.source
         s.clock += .25
         s.sequence += 1
@@ -66,6 +66,13 @@ class ReplayTests(unittest.TestCase):
                 distinctTargets=2, targetOverflow=False, firstSequence=1, sequence=2,
                 firstClock=t-.05, clock=t-.04))
         s.omit_flags(f)
+        if avoidance:
+            group = f["combatLatch"]
+            last = group["lastAttack"]
+            group["precedingDamage"] = dict(last, clock=t-.14, sequence=group["attackSequence"])
+            group["attackSequence"] += 1
+            last.update(kind=avoidance)
+            del last["damage"]
         raw = data.wire(f).split(b"\0")[0]
         report = s.w.observe(raw, target=data.TARGET)
         self.rows.append(dict(schema="rr2.physical-survival-wire/1", target=deepcopy(data.TARGET),
@@ -131,6 +138,14 @@ class ReplayTests(unittest.TestCase):
         self.assertIsNone(r["defenseEnabled"])
         self.assertFalse(r["hazards"] or r["strikeReleased"] or r["hitCandidate"])
         self.assertNotIn(data.NONCE, json.dumps(r))
+
+    def test_damage_before_avoidance_is_counted_separately_and_never_implies_a_strike(self):
+        self.push(attack=True, avoidance="dodge", tail=True)
+        r = self.result()
+        self.assertEqual((r["incoming"], r["distinctLowerLevelNpcAttackers"]), (2, 1))
+        self.assertTrue(r["hazards"][-1]["precedingLowerLevelHostileNpcDamage"])
+        self.assertFalse(r["hazards"][-1]["latestLowerLevelHostileNpcDamage"])
+        self.assertFalse(r["strikeReleased"] or r["hitCandidate"])
 
     def test_hazard_on_unconsumed_tail_cannot_be_erased(self):
         self.push(attack=True, tail=True)

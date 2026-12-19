@@ -21,7 +21,7 @@ from scripts import physical_defense_window as window
 from scripts import physical_survival_wire as source
 from scripts import survival_live as live
 from scripts.physical_combat_watch import CombatWatch, WINDOW, _unit, sparse_observation
-from scripts.waypoint_defense import WaypointDefense, _npc_damage, _json, _ready
+from scripts.waypoint_defense import WaypointDefense, incoming_damage, _json, _ready
 from scripts.waypoint_motion_interlock import validate_release, validate_withheld
 
 T = window.TICKS_PER_SECOND
@@ -141,14 +141,14 @@ def packets(rows, target, player, session, *, expected_coverage_sha256=None):
                   "acquisition-gap")
         last = end
         if r["alert"] or r["combat"] or r["health"] < r["healthMax"]:
-            attack = r["lastAttack"] if r["incoming"] else None
-            identified = bool(attack and attack["kind"] == "damage" and attack.get("caster")
-                              and _npc_damage(f, attack))
-            if identified:
+            pair = incoming_damage(f, r)
+            if pair is not None:
+                _, attack = pair
                 npc.setdefault(_unit(attack["caster"]), attack["clock"])
             hazards.append(dict(sequence=f["sequence"], events=r["newEvents"], health=r["health"],
                                 combat=r["combat"], incoming=r["incomingCount"],
-                                latestLowerLevelHostileNpcDamage=identified))
+                                latestLowerLevelHostileNpcDamage=pair is not None and pair[0] == r["attackSequence"],
+                                precedingLowerLevelHostileNpcDamage=pair is not None and pair[0] < r["attackSequence"]))
         observations.append((r, f))
     return observations, hazards, npc, (lower+upper)//2
 
