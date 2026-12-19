@@ -22,6 +22,7 @@ LANES = {
         "tests.test_waypoint_heading",
         "tests.test_waypoint_surface_profile",
         "tests.test_waypoint_buried_faces",
+        "tests.test_corridor_resume",
         "tests.test_waypoint_corridor",
         "tests.test_navigation_sweep",
         "tests.test_waypoint_pulse_heights",
