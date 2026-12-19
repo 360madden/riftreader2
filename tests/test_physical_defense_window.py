@@ -69,6 +69,15 @@ class DefenseWindowTests(unittest.TestCase):
             with self.subTest(edit=edit), self.assertRaises(window.DefenseError):
                 verify(dict(r, **edit))
 
+    def test_new_native_alert_is_a_separate_no_input_receipt(self):
+        alert = dict(native(), status="guard-alert", reason="combat-or-health-changed", combat=True)
+        verify(alert)
+        verify(dict(alert, combat=False, health=80))
+        for edit in (dict(combat=False), dict(reason=None), dict(health=0), dict(combat=1),
+                     dict(inputSent=True), dict(selectedTargetKeyBefore="3"), dict(keyDownInserted=True)):
+            with self.subTest(edit=edit), self.assertRaises(window.DefenseError):
+                verify(dict(alert, **edit))
+
     def test_actual_press_has_timing_and_foreground_release(self):
         r = native(True)
         verify(r, True)

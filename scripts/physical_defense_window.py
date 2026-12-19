@@ -140,7 +140,9 @@ def _same_receipt(r, target, key, maximum, review, tick, owner, stop_file, *, op
            and r["stopFile"] == str(stop_file) and r["operation"] == operation
            and r["reviewTicks"] == review["reviewTicks"] and r["reviewedInputTick"] == tick,
            "foreign-defense-receipt")
-    _check(r["status"] == ("completed" if sent else "ready") and r["reason"] is None
+    alert = r["status"] == "guard-alert"
+    _check((alert and not sent and operation == "idle-check" and r["reason"] == "combat-or-health-changed"
+            or r["status"] == ("completed" if sent else "ready") and r["reason"] is None)
            and r["inputSent"] is sent and r["keyDownInserted"] is sent
            and r["releaseSucceeded"] is True and r["desktopInputsDown"] == []
            and r["responseVerified"] is False and r["holdMilliseconds"] == 40, "unconfirmed-release")
@@ -149,8 +151,8 @@ def _same_receipt(r, target, key, maximum, review, tick, owner, stop_file, *, op
     _check(r["maximumHealth"] == maximum and type(r["health"]) is int
            and 0 < r["health"] <= maximum, "invalid-health")
     if operation == "idle-check":
-        _check(not sent and r["selectedTargetKeyBefore"] == "0" and r["combat"] is False
-               and r["health"] == maximum, "not-idle")
+        _check(not sent and r["selectedTargetKeyBefore"] == "0" and type(r["combat"]) is bool
+               and (r["combat"] or r["health"] < maximum) == alert, "not-idle")
     else:
         _check(operation == "defend-4" and r["combat"] is True, "not-in-combat")
     if sent:
@@ -168,6 +170,7 @@ class _NativeWindow:
         self.tick = review["inputTick"]
         self.logs = []
         self.ended = False
+        self.alert = False
         self.process = None
         self.args = [str(reader), "player-action", "--operation", "defend-4", "--standby", "--json",
                      "--expected-host", target["hostName"], "--pid", str(target["processId"]),
@@ -221,6 +224,7 @@ class _NativeWindow:
 
     def call(self, message):
         _check(not self.stop.is_set() and not self.stop.stop_file.exists() and not self.ended, "stopped")
+        _check(not self.alert or message is not None and not message.startswith("idle "), "motion-revoked")
         _check(last_input() == self.tick, "external-input")
         now = time.monotonic()
         if message is not None:
@@ -237,13 +241,16 @@ class _NativeWindow:
         idle = message is None or message.startswith("idle ")
         self.ended = sent or receipt.get("status") in ("blocked", "halted")
         self.logs.append({"elapsedSeconds": time.monotonic()-now, "receipt": receipt})
-        _check(receipt["status"] in ("ready", "completed"), receipt.get("reason") or "native-veto")
+        _check(receipt["status"] in ("ready", "completed", "guard-alert"), receipt.get("reason") or "native-veto")
         _same_receipt(receipt, self.target, self.key, self.maximum, self.review, self.tick,
                       self.owner, self.stop.stop_file, operation="idle-check" if idle else "defend-4",
                       sent=sent, now=datetime.now(timezone.utc))
         if sent:
             self.tick = receipt["releasedInputTick"]
         _check(last_input() == self.tick and not self.stop.is_set(), "intervening-input")
+        if receipt["status"] == "guard-alert":
+            self.alert = True
+            self.stop.release_motion()
         return receipt
 
 
@@ -312,6 +319,7 @@ class DefenseWindow:
     def _save(self):
         with (self.root / "receipts.json").open("x", encoding="utf-8") as out:
             json.dump(dict(target=self.target, playerId=self.player_id,
+                           defenseEnabled=self.defend, releasedAtMonotonic=self.release,
                            stopped=self.stop.is_set(), hazardous=self.stream.hazardous,
                            failure=self.stream.failure, inputs=self.native.logs if self.native else [],
                            actions=self.log, hit=self.hit, automaticResume=False), out, indent=2, allow_nan=False)
@@ -393,7 +401,8 @@ class DefenseWindow:
 
     def idle_check(self, *, monitoring=False):
         """Also require an independent current idle bracket before each movement."""
-        if self.observe()["action"] != "watch" or self.stream.hazardous:
+        if (self.observe()["action"] != "watch" or self.stream.hazardous
+                or self.stop.movement_file.exists()):
             if monitoring:
                 return None
             raise DefenseError("active-hazard")
@@ -401,7 +410,7 @@ class DefenseWindow:
         completed = time.monotonic()
         self._drain()
         self._pin(native, completed)
-        if monitoring and self.stream.hazardous:
+        if monitoring and (self.stream.hazardous or self.stop.movement_file.exists()):
             return native
         _check(self.decision["action"] == "watch" and not self.stream.hazardous
                and not self.stop.movement_file.exists(), "motion-interrupted")
@@ -417,7 +426,8 @@ class DefenseWindow:
         checks = 0
         while time.monotonic()-start < seconds and self.remaining() > 1.5:
             decision = self.observe()
-            if decision["action"] == "watch" and time.monotonic()-start >= checks*.75:
+            if (decision["action"] == "watch" and not self.stop.movement_file.exists()
+                    and time.monotonic()-start >= checks*.75):
                 if self.idle_check(monitoring=True) is not None:
                     checks += 1
                 if self.stream.hazardous:
@@ -428,7 +438,8 @@ class DefenseWindow:
             self._next()
         return dict(samples=len(self.stream.records()), nativeChecks=checks, action=self.decision["action"],
                     reason=self.decision["reason"], release=self.release is not None, hitCandidate=bool(self.hit),
-                    hazardous=self.stream.hazardous, seconds=time.monotonic()-start)
+                    hazardous=self.stream.hazardous or self.stop.movement_file.exists(),
+                    seconds=time.monotonic()-start)
 
 
 def main(argv=None):
