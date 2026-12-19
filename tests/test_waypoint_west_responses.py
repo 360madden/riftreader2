@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from scripts import waypoint_west_responses as west
 
@@ -97,12 +97,53 @@ class ResponseTests(unittest.TestCase):
                 west.response_groups(root)
             replay.assert_called_once_with(path.parent, ["stage-leg01"])
 
+    def test_held_out_audit_pins_three_independent_results_before_loading_pulses(self):
+        directory = Path("archive")/"navigation-live-02"
+        names = ("stage-leg01", "stage-leg02a", "stage-leg03")
+        audits = [dict(stages=[dict(name=name)], status="consistent") for name in names]
+        pin = west.digest(json.dumps(audits, sort_keys=True, separators=(",", ":")).encode())
+        changed = [audits[0], dict(audits[1], status="changed"), audits[2]]
+        for replies in (changed, audits[::-1]):
+            with patch.object(west, "HELD_OUT_AUDIT", pin), \
+                    patch.object(west.course, "replay", side_effect=replies) as replay, \
+                    patch.object(west, "_stage", side_effect=AssertionError), \
+                    self.assertRaisesRegex(ValueError, "changed held-out West replay"):
+                west.held_out_groups(directory.parent)
+            self.assertEqual(replay.call_args_list, [call(directory, [name]) for name in names])
+
+    def test_held_out_responses_never_fill_or_substitute_a_missing_group(self):
+        audits = [dict(stages=[dict(name=name)]) for name in west.HELD_OUT_STAGES]
+        pin = west.digest(json.dumps(audits, sort_keys=True, separators=(",", ":")).encode())
+        long_w = (("w", True), (150, 5., 6., .001))
+        short_w = [(("w", False), (ms, 4., 5., -.001)) for ms in (86, 82, 51)]
+        for wrong in ([], [(("d", False), (20, 6., -.16, 0.))]):
+            pulses = [[long_w, long_w, short_w[0]], [long_w, short_w[1]], [*wrong, long_w, long_w, short_w[2]]]
+            with patch.object(west, "HELD_OUT_AUDIT", pin), patch.object(west.course, "replay", side_effect=audits), \
+                    patch.object(west, "response_groups", side_effect=AssertionError), \
+                    patch.object(west, "_stage", side_effect=pulses), \
+                    self.assertRaisesRegex(ValueError, "incomplete held-out"):
+                west.held_out_groups(Path("archive"))
+
 
 ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
 
 
 @unittest.skipUnless((ROOT/"navigation-live-02/audit-fence01.json").is_file(), "LEGION archive unavailable")
 class RetainedResponseTests(unittest.TestCase):
+    @unittest.skipUnless(all((ROOT/"navigation-live-02"/name/"result.json").is_file()
+                             for name in west.HELD_OUT_STAGES), "LEGION held-out stages unavailable")
+    def test_nine_held_out_responses_are_distinct_from_the_original_course(self):
+        audit, _ = west.load(ROOT/"navigation-live-02/audit-fence01.json", west.AUDIT)
+        self.assertTrue(set(west.HELD_OUT_STAGES).isdisjoint(row["name"] for row in audit["stages"]))
+        groups = west.held_out_groups(ROOT)
+        self.assertEqual({k: [row[0] for row in v] for k, v in groups.items()},
+                         {("w", True): [150]*5, ("w", False): [86, 82, 51], ("a", False): [20]})
+        self.assertTrue(all(isinstance(v, tuple) for v in groups.values()))
+        self.assertAlmostEqual(groups["w", True][0][3], -.00124722334258448)
+        self.assertAlmostEqual(groups["w", False][1][2], 6.70406429580061)
+        self.assertAlmostEqual(groups["a", False][0][1], 6.2926)
+        self.assertAlmostEqual(groups["a", False][0][2], .12730537323184235)
+
     def test_full_replay_retains_paired_pulses_in_recorded_order(self):
         groups = west.response_groups(ROOT)
         expected = {("d", True): 3, ("d", False): 6, ("w", True): 35, ("w", False): 16,

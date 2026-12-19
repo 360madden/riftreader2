@@ -4,6 +4,7 @@ Each row retains a single pulse's requested ms, candidate midpoint minus
 request in ms, rate (W units/s or A/D signed degrees/ms), and signed lateral
 displacement in game units. Timing midpoints are estimates.
 """
+import json
 import math
 from pathlib import Path
 
@@ -14,6 +15,12 @@ from scripts.replay_physical_telemetry_zone import exact_json
 from scripts.waypoint_heading import heading_error
 from scripts.waypoint_seed_feedback import _hold
 from scripts.waypoint_west_contact_observations import AUDIT
+
+
+# Three separately replayed walking legs outside the 68-pulse West audit.
+# Only the last leg recorded input handoffs. No continuity is implied.
+HELD_OUT_STAGES = ("stage-leg01", "stage-leg02a", "stage-leg03")
+HELD_OUT_AUDIT = "0FCA18FBA02C54D4915B38B2031D04AF62AFFC4FF16F91F6BBB6E231CA77CA67"
 
 
 def group_key(key, requested_ms):
@@ -70,16 +77,34 @@ def _stage(directory, stage):
         yield _response(action, poses[i], poses[i+1])
 
 
+def _groups(directory, stages):
+    groups = {}
+    for stage in stages:
+        for group, response in _stage(directory, stage):
+            groups.setdefault(group, []).append(response)
+    return {group: tuple(rows) for group, rows in groups.items()}
+
+
+def held_out_groups(root):
+    """Challenge response estimates with nine other pulses, preserving absent groups."""
+    directory = Path(root)/"navigation-live-02"
+    audits = [course.replay(directory, [name]) for name in HELD_OUT_STAGES]
+    raw = json.dumps(audits, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    check(digest(raw) == HELD_OUT_AUDIT, "changed held-out West replay")
+    groups = _groups(directory, [audit["stages"][0] for audit in audits])
+    requested = {group: tuple(row[0] for row in rows) for group, rows in groups.items()}
+    check(requested == {("w", True): (150,)*5, ("w", False): (86, 82, 51), ("a", False): (20,)},
+          "incomplete held-out West responses")
+    return groups
+
+
 def response_groups(root):
     """Return chronological tuples keyed by (key, long), using requests >100 ms W or >40 ms A/D."""
     directory = Path(root)/"navigation-live-02"
     audit, _ = load(directory/"audit-fence01.json", AUDIT)
     current = course.replay(directory, [stage["name"] for stage in audit["stages"]])
     course._same(current, audit, "changed West replay")
-    groups = {}
-    for stage in audit["stages"]:
-        for group, response in _stage(directory, stage):
-            groups.setdefault(group, []).append(response)
+    groups = _groups(directory, audit["stages"])
     check(groups.keys() == {(key, long) for key in "wad" for long in (False, True)}
           and sum(map(len, groups.values())) == audit["pulses"], "incomplete West responses")
-    return {group: tuple(rows) for group, rows in groups.items()}
+    return groups
