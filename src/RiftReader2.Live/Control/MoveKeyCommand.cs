@@ -217,7 +217,7 @@ internal static class MoveKeyCommand
     private const string Usage =
         "move-key --pid PID --key w[,e] [--hold-ms 1000] [--no-focus] [--execute] [--json] [--measure-xyz] [--trace-xyz] [--xyz-settle-ms 250] [--measure-actor-pose] [--actor-pose-settle-ms 500]"
         + " [--expect-start-ticks TICKS] [--expect-sha256 HASH] [--expect-hwnd HWND] [--release-only] [--inspect]"
-        + " [--interlock-stop-file ABSOLUTE --expect-input-tick UINT --owner-pid PID --owner-start-ticks TICKS --expect-player-key DECIMAL --max-health DECIMAL]"
+        + " [--interlock-stop-file ABSOLUTE --expect-input-tick UINT --owner-pid PID --owner-start-ticks TICKS --expect-player-key DECIMAL --max-health DECIMAL [--expect-xyz X,Y,Z]]"
         + " | move-key --focus-only --pid PID --expect-start-ticks TICKS --expect-sha256 HASH --expect-hwnd HWND [--json]";
 
     internal static long ParseWindowHandle(string value)
@@ -279,7 +279,7 @@ internal static class MoveKeyCommand
             switch (option)
             {
                 case "--interlock-stop-file" or "--expect-input-tick" or "--owner-pid"
-                    or "--owner-start-ticks" or "--expect-player-key" or "--max-health":
+                    or "--owner-start-ticks" or "--expect-player-key" or "--max-health" or "--expect-xyz":
                     interlock.Add(option, value);
                     break;
                 case "--pid":
@@ -581,7 +581,7 @@ internal static class MoveKeyCommand
         token.ThrowIfCancellationRequested();
         using var supervisor = options.Interlock is { } ownerPins
             ? CombatClickCommand.ExactProcess(ownerPins.OwnerPid, ownerPins.OwnerStartTicks, null) : null;
-        int Withhold(PlayerActionObservation? changed)
+        int Withhold(PlayerActionObservation? changed, MoveKeyPositionCheck? drift = null)
         {
             token.ThrowIfCancellationRequested();
             if (Inspect() != ready || supervisor!.HasExited)
@@ -591,7 +591,7 @@ internal static class MoveKeyCommand
             var tick = WindowsControlDesktop.LastInputTick();
             token.ThrowIfCancellationRequested();
             Report(true, MoveKeyInterlock.Withheld(options, ready, tick, held,
-                DateTimeOffset.UtcNow, stopped, changed));
+                DateTimeOffset.UtcNow, stopped, stopped ? null : changed, stopped ? null : drift));
             return 2;
         }
         if (options.Interlock is { } pins)
@@ -636,15 +636,26 @@ internal static class MoveKeyCommand
         {
             if (before is not null && before.UnitKey != request.PlayerKey.ToString(CultureInfo.InvariantCulture))
                 throw new InvalidDataException("XYZ before-sample player mismatch.");
+            // W already has a before-sample. A/D use the same pinned native
+            // session without requesting movement feedback or a second lease.
+            var position = request.ExpectedPosition is { } expected
+                ? MoveKeyPositionCheck.From(expected, before ?? await ReadXyzAsync(session!, token, tracing: true))
+                : null;
             var (idle, changed) = await CheckIdleBeforeMotionAsync(
                 () => MoveKeyInterlock.IsStopped(request.StopFile),
                 () => PlayerActionGuard.ReadIdleInSessionAsync(session!, options.Pid,
                     startTicks, request.PlayerKey, request.MaximumHealth, token), token);
             if (idle is null) return Withhold(changed);
+            if (position is not null)
+            {
+                if (!position.Current(request, ready, idle, DateTimeOffset.UtcNow))
+                    throw new InvalidDataException("Unverified motion position or sample age.");
+                if (!position.Matches) return Withhold(idle, position);
+            }
             interlock = new(request, ready, options.Keys[0], idle, () => !supervisor!.HasExited,
                 () => MoveKeyInterlock.IsStopped(request.StopFile), WindowsControlDesktop.ReadPlayerActionInputs,
                 WindowsControlDesktop.LastInputTick, () => DateTimeOffset.UtcNow,
-                trace is null ? null : () => trace.Failed);
+                trace is null ? null : () => trace.Failed, position);
         }
         using var input = new KeyInput(WindowsControlDesktop.PinInputTarget(ready), keySendTimeline, interlock);
         var action = new ControlAction(options.Keys, options.HoldMilliseconds);

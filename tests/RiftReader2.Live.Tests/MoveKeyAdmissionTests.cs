@@ -21,6 +21,77 @@ public sealed class MoveKeyAdmissionTests
     private static readonly DateTimeOffset At = new(2026, 12, 20, 1, 2, 3, TimeSpan.Zero);
     private static readonly PlayerActionObservation Idle = new(false, 0, 18208, 18208, 789, At);
 
+    private static readonly MoveKeyPositionCheck.Point Expected = new(7164.19189453125, 871.771484375, 3075.890625);
+    private static readonly MoveKeyPositionCheck Check = MoveKeyPositionCheck.From(Expected,
+        new(At.AddMilliseconds(-10), At.AddMilliseconds(-5), "789",
+            (float)Expected.X, (float)Expected.Y, (float)Expected.Z, 2));
+    private static readonly Options Located = Pins with { Interlock = Pins.Interlock! with { ExpectedPosition = Expected } };
+
+    [Fact]
+    public void PositionPinUsesAnExactInvariantTripleWithinTheInterlockOnly()
+    {
+        string[] args = ["--pid", "456", "--expect-start-ticks", "789", "--expect-sha256", Build,
+            "--expect-hwnd", "0xABC", "--no-focus", "--execute", "--json", "--key", "a", "--hold-ms", "100"];
+        string[] full = [.. args, "--interlock-stop-file", Path.GetFullPath("synthetic.stop"),
+            "--expect-input-tick", "678", "--owner-pid", "123", "--owner-start-ticks", "456",
+            "--expect-player-key", "789", "--max-health", "18208"];
+        const string xyz = "7164.19189453125,871.771484375,3075.890625";
+        Assert.Equal(Expected, Parse([.. full, "--expect-xyz", xyz]).Interlock?.ExpectedPosition);
+        Assert.Throws<InvalidDataException>(() => Parse([.. args, "--expect-xyz", xyz]));
+        Assert.Throws<InvalidDataException>(() => Parse([.. full, "--expect-xyz", xyz, "--expect-xyz", xyz]));
+        foreach (var bad in new[] { "nan,0,0", "0,1e400,1", "0,0", "0,1,2,3", "0,1, 2", "0,1,-10000001", "0,,0" })
+            Assert.Throws<InvalidDataException>(() => Parse([.. full, "--expect-xyz", bad]));
+    }
+
+    [Fact]
+    public void BeforeDownRechecksAgeIdentityAndPositionEvenAfterTheIdleRead()
+    {
+        MoveKeyInterlock Gate(MoveKeyPositionCheck? check, int age = 0) =>
+            new(Located.Interlock!, Ready, "w", Idle, () => true, () => false, _ => [], () => 678,
+                () => At.AddMilliseconds(age), position: check);
+        Gate(Check, 240).BeforeDown("w", true);
+        Gate(Check with { Observed = Expected with { X = Expected.X+.019 } }).BeforeDown("w", true);
+        foreach (var bad in new MoveKeyPositionCheck?[] {
+            null, Check with { Expected = Expected with { Y = Expected.Y+.001 } },
+            Check with { Observed = Expected with { Y = Expected.Y+.021 } },
+            Check with { Observed = Expected with { X = Expected.X+.015, Z = Expected.Z+.015 } },
+            Check with { Observed = Expected with { X = double.NaN } },
+            Check with { UnitKey = "790" }, Check with { CaptureAttempts = 0 }, Check with { CaptureAttempts = 4 },
+            Check with { StartedAtUtc = At }, Check with { CompletedAtUtc = At.AddTicks(1) }
+        })
+            Assert.Throws<InvalidOperationException>(() => Gate(bad).BeforeDown("w", true));
+        Assert.Throws<InvalidOperationException>(() => Gate(Check, 241).BeforeDown("w", true));
+        Assert.False((Check with { Expected = new(.020, 0, 0), Observed = new(0, 0, 0) }).Matches);
+    }
+
+    [Fact]
+    public void MotionPositionEvidenceUsesWidenedSinglesAndRefusesIdleDriftWithoutAttempts()
+    {
+        var drift = Check with { Observed = Expected with { Z = Expected.Z+.125 } };
+        object Refuse(MoveKeyPositionCheck point, PlayerActionObservation sample, int age = 0) =>
+            MoveKeyInterlock.Withheld(Located, Ready, 678, [], At.AddMilliseconds(age), false, sample, point);
+        var row = JsonDocument.Parse(SerializeReceipt(true, Refuse(drift, Idle), null)).RootElement;
+        Assert.Equal("interlock-position-changed-before-admission", row.GetProperty("reason").GetString());
+        Assert.Equal(0, row.GetProperty("keyDownAttempts").GetInt32());
+        Assert.False(row.GetProperty("inputSent").GetBoolean());
+        var gate = row.GetProperty("interlock");
+        Assert.False(gate.TryGetProperty("idleChange", out _));
+        Assert.False(gate.GetProperty("idle").GetProperty("combat").GetBoolean());
+        Assert.Equal("position-changed", gate.GetProperty("reason").GetString());
+        Assert.Equal(678, gate.GetProperty("lastInputTick").GetInt32());
+        var position = gate.GetProperty("positionCheck");
+        Assert.Equal(Expected.X, position.GetProperty("observed").GetProperty("x").GetDouble());
+        Assert.Equal(Expected.Z, position.GetProperty("expected").GetProperty("z").GetDouble());
+        Assert.Equal(2, position.GetProperty("captureAttempts").GetInt32());
+        Assert.Equal(6, position.EnumerateObject().Count());
+        Assert.Throws<InvalidDataException>(() => Refuse(Check, Idle));
+        Assert.Throws<InvalidDataException>(() => Refuse(drift, Idle with { Combat = true }));
+        Assert.Throws<InvalidDataException>(() => Refuse(drift, Idle with { Health = 18000 }));
+        Assert.Throws<InvalidDataException>(() => Refuse(drift, Idle, 241));
+        Assert.Throws<InvalidDataException>(() =>
+            MoveKeyInterlock.Withheld(Pins, Ready, 678, [], At, false, Idle, drift));
+    }
+
     [Theory]
     [InlineData(true, false, 0)]
     [InlineData(false, true, 1)]

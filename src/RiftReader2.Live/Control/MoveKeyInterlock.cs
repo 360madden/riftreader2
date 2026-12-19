@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 
 namespace RiftReader2.Live.Control;
 
@@ -11,17 +12,20 @@ internal sealed class MoveKeyInterlock(
     MoveKeyInterlock.Pins pins, DesktopTarget target, string key, PlayerActionObservation sample,
     Func<bool> ownerAlive, Func<bool> stopRequested,
     Func<int?, string[]> pressed, Func<uint> inputTick, Func<DateTimeOffset> utcNow,
-    Func<bool>? traceFailed = null)
+    Func<bool>? traceFailed = null, MoveKeyPositionCheck? position = null)
 {
     internal sealed record Pins(string StopFile, uint ExpectedInputTick, int OwnerPid,
-        long OwnerStartTicks, ulong PlayerKey, long MaximumHealth);
+        long OwnerStartTicks, ulong PlayerKey, long MaximumHealth,
+        MoveKeyPositionCheck.Point? ExpectedPosition = null);
 
     internal sealed record Receipt(string Status, string? Reason, bool StopRequested,
         bool ExternalInput, uint ExpectedInputTick, uint? DownInputTick, uint? UpInputTick,
         DateTimeOffset? UpSampledAtUtc, uint? LastInputTick, DateTimeOffset SampledAtUtc,
         string PlayerKey, string SelectedTargetKey, long Health, long MaximumHealth, bool Combat,
         int OwnerPid, long OwnerStartTicks, string StopFile, string[]? DesktopInputsDown,
-        string WindowHandle, string ExecutablePath)
+        string WindowHandle, string ExecutablePath,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        MoveKeyPositionCheck? PositionCheck = null)
     {
         public string Schema => "rr2.move-key-interlock/1";
     }
@@ -42,7 +46,8 @@ internal sealed class MoveKeyInterlock(
         return new(Path.GetFullPath(stop), (uint)Number("--expect-input-tick", uint.MaxValue, true),
             (int)Number("--owner-pid", int.MaxValue), (long)Number("--owner-start-ticks",
                 (ulong)DateTime.MaxValue.Ticks), Number("--expect-player-key", ulong.MaxValue),
-            (long)Number("--max-health", int.MaxValue));
+            (long)Number("--max-health", int.MaxValue),
+            values.TryGetValue("--expect-xyz", out var point) ? MoveKeyPositionCheck.Point.Parse(point) : null);
     }
 
     internal static void Validate(MoveKeyCommand.Options options, string sha)
@@ -125,7 +130,13 @@ internal sealed class MoveKeyInterlock(
     internal void BeforeDown(string requestedKey, bool foreground)
     {
         Current(foreground);
-        var age = utcNow() - sample.SampledAtUtc;
+        var now = utcNow();
+        var age = now - sample.SampledAtUtc;
+        if (pins.ExpectedPosition is not null || position is not null)
+        {
+            if (position is null || !position.Current(pins, target, sample, now) || !position.Matches)
+                Reject("position-or-age-mismatch");
+        }
         if (phase != Phase.Before || requestedKey != key || age < TimeSpan.Zero
             || age > TimeSpan.FromMilliseconds(250) || sample.Combat || sample.TargetKey != 0
             || sample.PlayerKey != pins.PlayerKey || sample.Health != pins.MaximumHealth
@@ -179,7 +190,7 @@ internal sealed class MoveKeyInterlock(
             sample.PlayerKey.ToString(CultureInfo.InvariantCulture),
             sample.TargetKey.ToString(CultureInfo.InvariantCulture), sample.Health, sample.MaximumHealth,
             sample.Combat, pins.OwnerPid, pins.OwnerStartTicks, pins.StopFile, inputs,
-            target.WindowHandle, target.ExecutablePath);
+            target.WindowHandle, target.ExecutablePath, position);
     }
 
     // No executor call or key-down attempt has taken place at this point.
@@ -188,15 +199,20 @@ internal sealed class MoveKeyInterlock(
         Withheld(options, ready, tick, held, checkedAtUtc, true, null);
 
     internal static object Withheld(MoveKeyCommand.Options options, DesktopTarget ready,
-        uint tick, string[] held, DateTimeOffset checkedAtUtc, bool stopped, PlayerActionObservation? changed)
+        uint tick, string[] held, DateTimeOffset checkedAtUtc, bool stopped, PlayerActionObservation? changed,
+        MoveKeyPositionCheck? drift = null)
     {
         var pins = options.Interlock!;
         if (!ready.IsForeground || tick != pins.ExpectedInputTick || held.Length != 0
             || !stopped && changed is null)
             throw new InvalidOperationException("Intervention before movement admission.");
+        if (drift is not null && (stopped || changed is null || drift.Matches
+            || !drift.Current(pins, ready, changed, checkedAtUtc)))
+            throw new InvalidDataException("Invalid position veto.");
         if (changed is not null && (changed.PlayerKey != pins.PlayerKey || changed.TargetKey != 0
             || changed.MaximumHealth != pins.MaximumHealth || changed.Health <= 0
-            || changed.Health > pins.MaximumHealth || !changed.Combat && changed.Health == pins.MaximumHealth
+            || changed.Health > pins.MaximumHealth
+            || (!changed.Combat && changed.Health == pins.MaximumHealth) != (drift is not null)
             || changed.SampledAtUtc.UtcTicks <= Math.Max(ready.ProcessStartUtcTicks, pins.OwnerStartTicks)
             || changed.SampledAtUtc > checkedAtUtc
             || checkedAtUtc - changed.SampledAtUtc > TimeSpan.FromMilliseconds(250)))
@@ -205,7 +221,7 @@ internal sealed class MoveKeyInterlock(
         {
             ["schema"] = "rr2.move-key-interlock/1",
             ["status"] = "halted",
-            ["reason"] = stopped ? "stop-requested" : "player-idle-changed",
+            ["reason"] = stopped ? "stop-requested" : drift is not null ? "position-changed" : "player-idle-changed",
             ["stopRequested"] = stopped,
             ["externalInput"] = false,
             ["expectedInputTick"] = pins.ExpectedInputTick,
@@ -220,8 +236,9 @@ internal sealed class MoveKeyInterlock(
             ["windowHandle"] = ready.WindowHandle,
             ["executablePath"] = ready.ExecutablePath
         };
+        if (drift is not null) gate["positionCheck"] = drift;
         if (!stopped && changed is not null)
-            gate["idleChange"] = new
+            gate[drift is null ? "idleChange" : "idle"] = new
             {
                 playerKey = changed.PlayerKey.ToString(CultureInfo.InvariantCulture),
                 selectedTargetKey = changed.TargetKey.ToString(CultureInfo.InvariantCulture),
@@ -233,7 +250,9 @@ internal sealed class MoveKeyInterlock(
         return new
         {
             status = "blocked",
-            reason = stopped ? "interlock-stop-before-admission" : "interlock-idle-changed-before-admission",
+            reason = stopped ? "interlock-stop-before-admission"
+                : drift is not null ? "interlock-position-changed-before-admission"
+                : "interlock-idle-changed-before-admission",
             inputSent = false,
             machine = ready.MachineName,
             ready.ProcessId,
