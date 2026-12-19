@@ -50,15 +50,18 @@ local function bindSession(value)
     local at = invoke(api.Time.Frame)
     latchClock = finite(at) and at >= 0 and at or nil
     continueHits = false
+    local initialFailure = (p and latchClock) and 0 or 1
     latch = {schemaVersion=1, playerId=p, boundAt=latchClock,
         outgoingSequence=0, outgoingUnavailableSequence=0,
         attackSequence=0, deathSequence=0, engagementSequence=0, deadSequence=0,
-        uncertainSequence=(p and latchClock) and 0 or 1,
+        uncertainSequence=initialFailure, failureSequence=initialFailure, sparseSequence=0,
         eventHooksAttached=hooksAttached==true, coverageConfirmed=false}
 end
-local function uncertain()
+local function uncertain(sparse)
     continueHits = false
     latch.uncertainSequence = latch.uncertainSequence+1
+    if sparse then latch.sparseSequence=latch.sparseSequence+1
+    else latch.failureSequence=latch.failureSequence+1 end
 end
 local function sameGeneration(p, clock)
     if not latch.playerId or p~=latch.playerId or not latchClock or not finite(clock)
@@ -125,6 +128,26 @@ local function outgoingDamage(event,p,target,now)
     latch.lastOutgoing = hit
     continueHits = id~=nil
 end
+-- Resolve the event caster directly, never through the current selection.
+-- This optional lookup cannot suppress an already counted incoming event.
+local function describeCaster(hit, event, p)
+    if event.caster==nil then return end
+    if not hit.caster then hit.casterStatus="malformed"; uncertain(); return end
+    local d = invoke(api.Unit.Detail,hit.caster)
+    if d==nil then return end
+    if type(d)~="table" or not unitId(d.id) or d.id:lower()~=hit.caster:lower()
+            or invoke(api.Unit.Lookup,"player")~=p
+            or (d.relation~=nil and not text(d.relation,32))
+            or (d.level~=nil and (not finite(d.level) or d.level%1~=0 or d.level<1 or d.level>255))
+            or (d.player~=nil and type(d.player)~="boolean")
+            or (d.type~=nil and (not text(d.type,17) or #d.type~=17 or not d.type:match("^U%x+$"))) then
+        hit.casterStatus="malformed"
+        uncertain()
+        return
+    end
+    hit.casterStatus="observed"
+    hit.casterRelation,hit.casterLevel,hit.casterPlayer,hit.casterType = d.relation,d.level,d.player,d.type
+end
 local function playerEvent(kind, event)
     if not latch then return end
     local p = unitId(invoke(api.Unit.Lookup,"player"))
@@ -149,13 +172,18 @@ local function playerEvent(kind, event)
     -- This counts notifications, not distinct damage applications.
     local caster = unitId(event.caster)
     latch.attackSequence = latch.attackSequence+1
-    latch.lastAttack = {kind=kind,clock=now,caster=caster}
+    latch.lastAttack = {kind=kind,clock=now,caster=caster,casterStatus="unavailable"}
+    if kind=="damage" and event.damage~=nil then
+        if finite(event.damage) and event.damage>=0 then latch.lastAttack.damage=event.damage
+        else uncertain() end
+    end
     if caster and caster:lower()~=p:lower() then
         if latch.latestAttacker and latch.latestAttacker.caster:lower()~=caster:lower() then
             latch.previousAttacker = latch.latestAttacker
         end
         latch.latestAttacker = {caster=caster,clock=now}
     end
+    describeCaster(latch.lastAttack,event,p)
 end
 local function attachPlayerEvents()
     hooksAttached = true
@@ -172,6 +200,18 @@ local function attachPlayerEvents()
             hooksAttached=false
         end
     end
+end
+-- The readout copies only scalar values. Check raw missing fields again to
+-- distinguish genuinely absent flags from malformed non-scalar API values.
+local function sparseOnly(player)
+    local d = invoke(api.Unit.Detail,latch.playerId)
+    return type(d)=="table" and d.id==latch.playerId and player.id==latch.playerId
+        and invoke(api.Unit.Lookup,"player")==latch.playerId
+        and finite(d.health) and finite(d.healthMax) and d.health>0 and d.health<=d.healthMax
+        and d.health==player.health and d.healthMax==player.healthMax
+        and (d.combat==nil or type(d.combat)=="boolean")
+        and (d.dead==nil or type(d.dead)=="boolean")
+        and d.combat==player.combat and d.dead==player.dead
 end
 local function observePlayer(r)
     local player = r.player
@@ -197,7 +237,7 @@ local function observePlayer(r)
     latch.playerCombat, latch.playerDead = player.combat, player.dead
     if not latch.playerCombatObserved then latch.playerCombat=nil end
     if not latch.playerDeadObserved then latch.playerDead=nil end
-    if not latch.playerCombatObserved or not latch.playerDeadObserved then uncertain() end
+    if not latch.playerCombatObserved or not latch.playerDeadObserved then uncertain(sparseOnly(player)) end
 end
 local function clear()
     latch, latchClock = nil, nil
@@ -231,8 +271,16 @@ local function catalog(clock, playerId)
 end
 -- Optional full-catalog lookup. Never depend on the selected ability, catalog
 -- page, a historical ID, or a key assignment to identify the current skill.
-local function sweepingStrike(c,clock,player)
-    local sample = {status="unavailable", catalogAt=c.sampledAt, sampledAt=clock, readiness="unknown"}
+local function sweepingStrike(c,clock,player,castStatus)
+    local sample = {status="unavailable", catalogAt=c.sampledAt, sampledAt=clock, readiness="unknown",
+                    detailMalformed=false,castStatus=castStatus}
+    local power = type(player)=="table" and player.power
+    if finite(power) and power>=0 then sample.power=power
+    elseif power~=nil then sample.detailMalformed=true end
+    if castStatus~="idle" and castStatus~="active" and castStatus~="unavailable" then
+        sample.detailMalformed=true
+        sample.castStatus="unavailable"
+    end
     local source = api.Ability and api.Ability.New
     if c.status~="observed" or #c.ids==0 or not source then return sample end
     local id, count = nil, 0
@@ -255,23 +303,29 @@ local function sweepingStrike(c,clock,player)
         if total~=#c.ids then return sample end
     end
     local detail = invoke(source.Detail,id)
+    if detail==nil then return sample end
     if type(detail)~="table" or (detail.idNew or detail.id)~=id or detail.name~="Sweeping Strike" then
+        sample.detailMalformed=true
         return sample
     end
     sample.status,sample.abilityId,sample.abilityName = "learned",id,detail.name
-    for _,key in ipairs({"currentCooldownPaused","currentCooldownExpired","unusable","outOfRange","passive"}) do
-        if type(detail[key])=="boolean" then sample[key]=detail[key] end
+    for _,key in ipairs({"currentCooldownPaused","currentCooldownExpired","unusable","outOfRange",
+                         "passive","autoattack","positioned"}) do
+        if type(detail[key])=="boolean" then sample[key]=detail[key]
+        elseif detail[key]~=nil then sample.detailMalformed=true end
     end
     for _,key in ipairs({"currentCooldownRemaining","costPower"}) do
-        if finite(detail[key]) and detail[key]>=0 then sample[key]=detail[key] end
+        if finite(detail[key]) and detail[key]>=0 then sample[key]=detail[key]
+        elseif detail[key]~=nil then sample.detailMalformed=true end
     end
-    local power = type(player)=="table" and player.power
-    local affordable = finite(power) and sample.costPower and power>=sample.costPower
-    if sample.currentCooldownPaused or sample.unusable or sample.outOfRange or sample.passive
+    local affordable = sample.power and sample.costPower and sample.power>=sample.costPower
+    if sample.castStatus=="active" or sample.autoattack or sample.positioned or sample.currentCooldownPaused
+            or sample.unusable or sample.outOfRange or sample.passive
             or (sample.currentCooldownRemaining and sample.currentCooldownRemaining>0)
-            or (finite(power) and sample.costPower and not affordable) then
+            or (sample.power and sample.costPower and not affordable) then
         sample.readiness="blocked"
-    elseif sample.currentCooldownRemaining==0 and sample.currentCooldownExpired==true
+    elseif not sample.detailMalformed and sample.castStatus=="idle"
+            and sample.currentCooldownRemaining==0 and sample.currentCooldownExpired==true
             and sample.currentCooldownPaused==false and sample.unusable==false
             and sample.outOfRange==false and sample.passive==false and affordable then
         sample.readiness="candidate"
@@ -418,7 +472,7 @@ function S.Publish(r)
     if p and r.reason ~= "player-unavailable" and r.reason ~= "identity-changed"
             and sameUnits(p,t) then
         local c = catalog(r.clock,p)
-        local sweep = sweepingStrike(c,r.clock,r.player)
+        local sweep = sweepingStrike(c,r.clock,r.player,r.castStatus)
         local buttons = controls(p,t)
         if sameUnits(p,t) then
             frame.sweepingStrike = sweep

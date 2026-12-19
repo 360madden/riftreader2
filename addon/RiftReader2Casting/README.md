@@ -125,6 +125,7 @@ over the eight retained frames does not reset the counters.
 | `deadSequence`, `lastDeadClock` | Sampled transitions to dead, tracked separately from death callbacks. |
 | `playerCombatObserved`, `playerDeadObserved` | Availability of the corresponding `playerCombat` and `playerDead` booleans. Missing values remain unknown. |
 | `uncertainSequence` | Sticky count of observation failures such as missing state, invalid identity or clock, and callbacks with an unusable recipient. |
+| `failureSequence`, `sparseSequence` | Additive breakdown of `uncertainSequence`. Older frames without both counters cannot separate the two cases. |
 | `eventHooksAttached`, `coverageConfirmed` | Registration outcome and event coverage are separate. Coverage remains false pending independent live validation. |
 
 Registration covers Damage, Miss, Immune, Resist, Dodge, Parry, and Death,
@@ -136,6 +137,21 @@ or unverified coverage must never provide movement clearance. Consumers must
 check source freshness independently. A clear, reload or clock reset breaks
 continuity and requires a fresh nonce. Repeating the current bind preserves
 the latch. The wire grants no input authority.
+
+The sparse count advances once per readout with at least one omitted combat
+or death flag only if a second raw unit-detail read agrees on the owner,
+flags and positive, bounded health. A malformed value, failed lookup, invalid
+clock or unassignable recipient counts as a failure. Both counters persist
+across polls. Neither sparse data nor an unchanged count proves absence of
+combat. The sum must equal the original uncertainty count.
+
+`lastAttack.damage` retains a finite nonnegative Damage amount when present,
+including zero. A direct lookup of the callback's caster adds `casterStatus`
+as `observed`, `unavailable`, or `malformed`. Only a matching identity can
+provide `casterRelation`, `casterLevel`, `casterType`, or `casterPlayer`.
+Absent fields remain unknown. An absent player flag never proves an NPC.
+An incoming notification still increments its counter if the caster or its
+detail is unavailable. No selection or targeting is performed.
 
 ### Observed outgoing damage
 
@@ -191,3 +207,9 @@ A positive remaining cooldown, paused cooldown, restrictive flag, or
 insufficient power yields `blocked`. Missing fields stay absent, including
 range information without a target. This observation cannot establish
 key binding, area coverage, cast success, or permission to act.
+
+The optional detail extension carries `power` when available, `castStatus`
+from the same readout, and `detailMalformed`. Malformed fields cannot yield
+a readiness candidate. Active casts, an explicit autoattack, or a positioned
+ability block readiness. A candidate also requires an explicitly idle cast.
+Missing cooldown evidence remains unknown even with sufficient power.

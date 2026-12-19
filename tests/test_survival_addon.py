@@ -97,7 +97,8 @@ class SurvivalAddonTests(unittest.TestCase):
         latch = frame["combatLatch"]
         self.assertEqual(latch["attackSequence"], 4)
         self.assertEqual(latch["uncertainSequence"], 0)
-        self.assertEqual(latch["lastAttack"], {"kind": "damage", "clock": 24})
+        self.assertEqual(latch["lastAttack"], {"kind": "damage", "clock": 24, "damage": 2,
+                                                "casterStatus": "unavailable"})
         self.assertEqual(latch["latestAttacker"], {"caster": b, "clock": 23})
         self.assertEqual(latch["previousAttacker"], {"caster": a, "clock": 22})
         wire = self.g.RiftReader2SurvivalWire.encode()
@@ -486,6 +487,119 @@ class SurvivalAddonTests(unittest.TestCase):
         detail.name = "Sweeping Strike"
         self.st.abilityError = True
         self.assertEqual(self.observe(22.5)["sweepingStrike"]["status"], "unavailable")
+
+    def test_sparse_bools_are_unknown_and_separate_from_real_failures(self):
+        detail = self.sweep_fixture()
+        unit = self.st.units[self.st.playerId]
+        unit.combat = unit.dead = None
+        detail.currentCooldownRemaining = detail.currentCooldownExpired = None
+        detail.currentCooldownPaused = detail.passive = detail.unusable = detail.outOfRange = None
+        frame = self.observe(23)
+        sample = frame["sweepingStrike"]
+        self.assertEqual((sample["status"], sample["readiness"], sample["castStatus"]),
+                         ("learned", "unknown", "idle"))
+        self.assertEqual((sample["costPower"], sample["power"]), (20, 45))
+        self.assertFalse(sample["detailMalformed"])
+        latch = frame["combatLatch"]
+        self.assertEqual((latch["sparseSequence"], latch["failureSequence"], latch["uncertainSequence"]),
+                         (1, 0, 1))
+        self.assertFalse(latch["playerCombatObserved"] or latch["playerDeadObserved"])
+        self.assertFalse(latch["coverageConfirmed"])
+        self.hazard("damage", caster=self.st.targetId)  # Recipient missing.
+        self.observe(23.125)
+        latch = self.observe(24)["combatLatch"]
+        self.assertEqual((latch["sparseSequence"], latch["failureSequence"], latch["uncertainSequence"]),
+                         (3, 1, 4))
+        unit.combat, unit.dead = True, False
+        latch = self.observe(25)["combatLatch"]
+        self.assertEqual((latch["failureSequence"], latch["sparseSequence"]), (1, 3))
+        self.assertEqual(latch["engagementSequence"], 1)
+        self.command("bind " + "a" * 32)
+        latch = self.observe(26)["combatLatch"]
+        self.assertEqual((latch["sparseSequence"], latch["failureSequence"]), (0, 0))
+
+    def test_sparse_invalid_player_fields_and_failed_reads_stay_failures(self):
+        self.sweep_fixture()
+        unit = self.st.units[self.st.playerId]
+        unit.dead = None
+        for clock, value in enumerate((self.lua.table(), "false", 0), 23):
+            unit.combat = value
+            latch = self.observe(clock)["combatLatch"]
+            self.assertEqual(latch["sparseSequence"], 0)
+            self.assertEqual(latch["failureSequence"], clock - 22)
+        unit.combat = None
+        unit.health = 0
+        latch = self.observe(26)["combatLatch"]
+        self.assertEqual((latch["sparseSequence"], latch["failureSequence"]), (0, 4))
+        self.st.detailError = True
+        latch = self.observe(27)["combatLatch"]
+        self.assertEqual(latch["sparseSequence"], 0)
+        self.assertGreater(latch["failureSequence"], 4)
+        self.assertEqual(latch["failureSequence"], latch["uncertainSequence"])
+
+    def test_unselected_hostile_caster_evidence_and_zero_damage(self):
+        p, selected = self.st.playerId, self.st.targetId
+        self.command("bind " + NONCE)
+        caster = "u800000006A046527"
+        self.st.units[caster] = self.lua.table(id=caster, relation="hostile", level=13,
+                                               type="U7EB7DDD94B39589F")
+        self.hazard("damage", caster=caster, target=p, damage=0)
+        frame = self.observe(22)
+        self.assertEqual(frame["targetId"], selected)
+        attack = frame["combatLatch"]["lastAttack"]
+        self.assertEqual((attack["caster"], attack["casterStatus"], attack["damage"]),
+                         (caster, "observed", 0))
+        self.assertEqual((attack["casterRelation"], attack["casterLevel"], attack["casterType"]),
+                         ("hostile", 13, "U7EB7DDD94B39589F"))
+        self.assertNotIn("casterPlayer", attack)
+        self.st.units[caster].player = False
+        self.hazard("damage", caster=caster, target=p, damage=4)
+        attack = self.observe(23)["combatLatch"]["lastAttack"]
+        self.assertIs(attack["casterPlayer"], False)
+        self.assertEqual(attack["damage"], 4)
+        self.st.units[caster].player = True
+        self.hazard("dodge", caster=caster, target=p)
+        attack = self.observe(24)["combatLatch"]["lastAttack"]
+        self.assertIs(attack["casterPlayer"], True)
+        self.assertNotIn("damage", attack)
+
+    def test_ambiguous_or_missing_caster_detail_does_not_erase_hazard(self):
+        self.command("bind " + NONCE)
+        p, t = self.st.playerId, self.st.targetId
+        self.st.units[t].id = p
+        self.hazard("damage", target=p, caster=t, damage=2)
+        first = self.observe(22)["combatLatch"]
+        self.assertEqual((first["attackSequence"], first["failureSequence"]), (1, 1))
+        self.assertEqual(first["lastAttack"]["casterStatus"], "malformed")
+        self.assertNotIn("casterRelation", first["lastAttack"])
+        self.st.units[t] = None
+        self.hazard("damage", target=p, caster=t, damage=8)
+        second = self.observe(23)["combatLatch"]
+        self.assertEqual((second["attackSequence"], second["failureSequence"]), (2, 1))
+        self.assertEqual(second["lastAttack"]["casterStatus"], "unavailable")
+        self.assertNotIn("casterPlayer", second["lastAttack"])
+
+    def test_sweep_cast_status_and_malformed_flags(self):
+        detail = self.sweep_fixture()
+        self.st.cast = self.lua.table(ability="A01")
+        active = self.observe(23)["sweepingStrike"]
+        self.assertEqual((active["castStatus"], active["readiness"]), ("active", "blocked"))
+        self.st.cast = None
+        self.st.castError = True
+        missing = self.observe(24)["sweepingStrike"]
+        self.assertEqual((missing["castStatus"], missing["readiness"]), ("unavailable", "unknown"))
+        self.st.castError = False
+        for i, (key, value) in enumerate((("passive", "false"), ("costPower", float("nan")),
+                                          ("currentCooldownRemaining", -1), ("positioned", {})), 25):
+            old = detail[key]
+            detail[key] = value
+            sample = self.observe(i)["sweepingStrike"]
+            self.assertTrue(sample["detailMalformed"])
+            self.assertEqual(sample["readiness"], "unknown")
+            self.assertNotIn(key, sample)
+            detail[key] = old
+        detail.autoattack = True
+        self.assertEqual(self.observe(30)["sweepingStrike"]["readiness"], "blocked")
 
     def test_no_implicit_bind_or_cast_and_shared_secure_mapping(self):
         self.assertIsNone(self.observe(22))
