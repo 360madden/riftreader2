@@ -1,0 +1,303 @@
+"""Scripted sparse RR2SURV1 through the real ordered stream and defense owner.
+
+No desktop calls, reader process, native action or live game. All packets and
+receipts are invented. Synchronize on the next read, never on wall-clock sleeps.
+"""
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import uuid
+
+from scripts import physical_defense_window as window
+from scripts import physical_survival_stream as stream
+from tests import test_waypoint_defense as fixtures
+from tests.test_physical_survival_stream import Feed
+
+
+class EncounterFeed(Feed):
+    def snapshot(self):
+        return dict(super().snapshot(), target=fixtures.TARGET)
+
+
+def blocked(frame):
+    frame["sweepingStrike"].update(readiness="blocked")
+
+
+class EncounterTests(unittest.TestCase):
+    def setUp(self):
+        self.src = fixtures.DefenseTests()
+        self.src.sparse_setup()
+        src = self.src
+        self.feed = feed = EncounterFeed(uuid.uuid4().hex)
+        self.enterContext(patch.object(stream, "SurvivalWire", return_value=feed))
+        self.enterContext(patch.object(window, "last_input", return_value=37))
+        self.enterContext(patch.object(window, "utc_ticks", return_value=101))
+        clock = SimpleNamespace(monotonic=lambda: src.clock)
+        for module in (stream, window):
+            self.enterContext(patch.object(module, "time", clock))
+
+        class Utc(datetime):
+            @classmethod
+            def now(cls, tz):
+                return src.utc(0).astimezone(tz)
+
+        self.enterContext(patch.object(fixtures.policy, "datetime", Utc))
+        root = Path(self.enterContext(TemporaryDirectory()))
+        key = int(fixtures.PLAYER[1:], 16)
+        self.w = w = window.DefenseWindow(fixtures.TARGET, feed.nonce, key, 100, root,
+                                           __file__, dict(reviewTicks=100, inputTick=37), defend=True)
+        self.commands = []
+        self.during_ready = self.during_strike = None
+        w.native = SimpleNamespace(tick=37, call=self.native)
+        w.lease = Mock(spec=["check"])
+        feed.closing = w.stream._closing
+        self.enterContext(w.stream)
+        # Feed synthesizes one final in-flight frame at close, 10 ms later.
+        self.addCleanup(lambda: setattr(src, "clock", src.clock+.01))
+        feed.requests.get(timeout=1)
+        for _ in range(2):
+            self.push(combat=False)
+            w._next()
+        self.assertEqual(w.observe()["action"], "watch")
+        self.assertFalse(w.stop.movement_file.exists())
+
+    def push(self, *, combat=True, incoming=False, hit=False, hp=100, edit=None):
+        src = self.src
+        src.clock += .2
+        src.sequence += 1
+        if incoming:
+            src.attacks.append((fixtures.A, src.clock-.1))
+        if hit:
+            src.events.append(src.clock-.03)
+        f = fixtures.sample(src.sequence, src.clock, attacks=src.attacks)
+        f["player"].update(combat=combat, health=hp, power=40)
+        latch = f["combatLatch"]
+        if combat and src.transition is None:
+            src.transition = src.clock
+        if src.transition is not None:
+            latch.update(playerCombat=combat, engagementSequence=1, lastEngagementClock=src.transition)
+        if src.events:
+            seq = len(src.events)
+            latch.update(outgoingSequence=seq, lastOutgoing=dict(caster=fixtures.PLAYER,
+                target=fixtures.B, relation="hostile", damage=7, abilityId=src.ability,
+                abilityName="Sweeping Strike", targets={fixtures.B: True}, distinctTargets=1,
+                targetOverflow=False, firstSequence=seq, sequence=seq,
+                firstClock=src.events[-1], clock=src.events[-1]))
+        src.omit_flags(f)
+        if edit:
+            edit(f)
+        self.feed.frames.put(f)
+        self.feed.requests.get(timeout=1)
+
+    def native(self, command):
+        if command == "idle 37":
+            self.commands.append(command)
+            idle = self.src.native(operation="idle-check", combat=False)
+            self.push(incoming=True)
+            return idle
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.assertFalse(self.w.stop.is_set())
+        self.commands.append(command)
+        src = self.src
+        if command == "ready 37 0":
+            receipt = src.native()
+            src.clock += .08
+            if self.during_ready:
+                self.during_ready()
+            return receipt
+        self.assertTrue(command.startswith("strike "), command)
+        src.attack_ticks = int(command.split()[1])
+        receipt = src.native(True)
+        src.clock += .15
+        if self.during_strike:
+            self.during_strike()
+        return receipt
+
+    def check_strike(self):
+        self.assertEqual(self.w.observe()["action"], "wait-hit")
+        strikes = [d for d in self.w.log if d["action"] == "strike"]
+        self.assertEqual(len(strikes), 1)
+        decision = strikes[0]
+        self.assertEqual((decision["key"], decision["abilityId"], decision["holdMilliseconds"]),
+                         ("4", fixtures.policy.SWEEP_ID, 40))
+        self.assertEqual(self.commands, ["ready 37 0", "strike "+str(decision["attackTicksCandidate"])])
+        self.assertIsNotNone(self.w.release)
+        self.assertIsNone(self.w.hit)
+        return decision
+
+    def test_sweep_needs_post_release_barrier_and_later_fresh_group(self):
+        self.push(incoming=True)
+        self.during_strike = lambda: self.push(hit=True)
+        self.check_strike()
+        # One queued, one in-flight, then the first read begun after release.
+        self.assertEqual(self.w.observe()["action"], "wait-hit")
+        for hit in (False, True, False):
+            self.push(hit=hit)
+            self.assertEqual(self.w.observe()["action"], "wait-hit")
+            self.assertIsNone(self.w.hit)
+        self.push(hit=True)
+        self.assertEqual(self.w.observe()["action"], "wait")
+        self.assertTrue(self.w.hit["candidate"])
+        self.assertEqual(self.w.hit["recipients"], [fixtures.B])
+        self.assertEqual(self.w.hit["baselineSequence"], 6)
+        self.assertFalse(self.w.hit["keyCausalityVerified"])
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.assertTrue(all(not d["automaticResume"] for d in self.w.log))
+        self.push(incoming=True)
+        with self.assertRaisesRegex(window.DefenseError, "attempt-limit"):
+            self.w.observe()
+        self.assertEqual(len(self.commands), 2)
+
+    def test_queued_combat_then_attack_keeps_trigger(self):
+        self.push()
+        self.push(incoming=True)
+        self.assertEqual(self.check_strike()["attackSequence"], 1)
+
+    def test_attack_during_idle_receipt_revokes_motion(self):
+        with self.assertRaisesRegex(window.DefenseError, "motion-interrupted"):
+            self.w.idle_check()
+        self.assertEqual(self.commands, ["idle 37"])
+        self.assertTrue(self.w.stop.movement_file.is_file())
+
+    def test_monitor_handles_attack_queued_during_idle_receipt(self):
+        receive = self.w.stream.next
+        later = iter([{}, {}, dict(hit=True)])
+
+        def next_packet():
+            if not self.w.stream.pending():
+                self.assertIsNotNone(self.w.release)
+                self.push(**next(later))
+            return receive()
+
+        with patch.object(self.w.stream, "next", side_effect=next_packet):
+            summary = self.w.monitor(4.)
+        self.assertEqual(self.commands[:2], ["idle 37", "ready 37 0"])
+        self.assertEqual(len(self.commands), 3)
+        self.assertEqual(summary["nativeChecks"], 1)
+        self.assertTrue(summary["hitCandidate"])
+
+    def test_monitor_waits_for_directed_damage_and_temporary_blocker(self):
+        self.push(hp=96, combat=False)
+        script = iter([{}, dict(incoming=True, edit=blocked), {}, {}, {}, dict(hit=True)])
+        receive = self.w.stream.next
+
+        def next_packet():
+            if not self.w.stream.pending():
+                if self.src.sequence <= 5:
+                    self.assertFalse(self.commands)
+                self.push(**next(script))
+            return receive()
+
+        with patch.object(self.w.stream, "next", side_effect=next_packet):
+            summary = self.w.monitor(4.)
+        self.assertTrue(summary["hazardous"])
+        self.assertTrue(summary["release"])
+        self.assertTrue(summary["hitCandidate"])
+        self.assertEqual(len(self.commands), 2)
+
+    def test_stale_attack_does_not_gain_freshness_when_blocker_clears(self):
+        for i in range(6):
+            self.push(incoming=i == 0, edit=blocked)
+            self.w.observe()
+        self.assertFalse(self.commands)
+        self.push()
+        self.w.observe()
+        self.assertFalse(any(c.startswith("strike ") for c in self.commands))
+        self.assertIsNone(self.w.release)
+
+    def test_hit_timeout_cannot_authorize_repetition(self):
+        self.push(incoming=True)
+        self.check_strike()
+        with self.assertRaisesRegex(ValueError, "timeout|expired"):
+            for _ in range(12):
+                self.push(incoming=True)
+                self.w.observe()
+        self.assertEqual(len(self.commands), 2)
+        self.assertIsNone(self.w.hit)
+
+    def test_health_loss_before_combat_then_directed_damage(self):
+        self.push(hp=96, combat=False)
+        self.w.observe()
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.push(hp=96)
+        self.w.observe()
+        self.assertFalse(self.commands)
+        self.push(incoming=True, hp=92)
+        self.check_strike()
+
+    def test_inflight_new_damage_cannot_refresh_the_attack(self):
+        self.push(incoming=True)
+        original = self.src.clock
+        self.during_ready = lambda: self.push(incoming=True)
+        strike = self.check_strike()
+        self.assertEqual(strike["attackSequence"], 1)
+        self.assertEqual(strike["attackSampledAt"], original)
+        self.assertAlmostEqual(strike["attackAgeSeconds"], .38)
+
+    def test_inflight_combat_loss_vetoes_the_strike(self):
+        self.push(incoming=True)
+        self.during_ready = lambda: self.push(combat=False)
+        self.assertEqual(self.w.observe()["action"], "wait")
+        self.assertEqual(self.commands, ["ready 37 0"])
+        self.assertIsNone(self.w.release)
+
+    def test_blocker_during_ready_requires_new_preflight(self):
+        self.push(incoming=True)
+        self.during_ready = lambda: self.push(edit=blocked)
+        self.assertEqual(self.w.observe()["action"], "wait")
+        self.assertEqual(self.commands, ["ready 37 0"])
+        self.during_ready = None
+        self.push()
+        self.assertEqual(self.w.observe()["action"], "wait-hit")
+        self.assertEqual(self.commands[0:2], ["ready 37 0"]*2)
+        self.assertEqual(len(self.commands), 3)
+        self.assertTrue(self.commands[2].startswith("strike "))
+
+    def test_changed_target_during_preflight_vetoes_strike(self):
+        def changed(frame):
+            frame.update(targetId=fixtures.B, target=dict(id=fixtures.B, level=15, relation="hostile"))
+
+        self.push(incoming=True)
+        self.during_ready = lambda: self.push(edit=changed)
+        with self.assertRaisesRegex(window.DefenseError, "unconfirmed-npc-selection"):
+            self.w.observe()
+        self.assertEqual(self.commands, ["ready 37 0"])
+
+    def test_owner_stop_during_preflight(self):
+        self.push(incoming=True)
+        self.during_ready = self.w.stop.set
+        with self.assertRaises(window.DefenseError):
+            self.w.observe()
+        self.assertTrue(self.w.stop.stop_file.is_file())
+        self.assertEqual(self.commands, ["ready 37 0"])
+
+    def test_external_stop_file_before_preflight(self):
+        self.push(incoming=True)
+        self.w.stop.stop_file.touch()
+        with self.assertRaisesRegex(window.DefenseError, "expired-or-stopped"):
+            self.w.observe()
+        self.assertFalse(self.commands)
+
+    def test_passive_mode_only_interrupts_movement(self):
+        self.w.defend = False
+        self.push(incoming=True)
+        self.w.observe()
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.assertFalse(self.commands)
+
+    def test_missing_positive_npc_evidence_cannot_trigger(self):
+        self.push(incoming=True, edit=lambda f: f["combatLatch"]["lastAttack"].pop("casterLevel"))
+        self.w.observe()
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.assertFalse(self.commands)
+
+    def test_inflight_missing_power_prevents_a_strike(self):
+        self.push(incoming=True)
+        self.during_ready = lambda: self.push(edit=lambda f: f["sweepingStrike"].pop("power"))
+        with self.assertRaisesRegex(window.DefenseError, "unsafe-sparse-ability"):
+            self.w.observe()
+        self.assertEqual(self.commands, ["ready 37 0"])
+        self.assertIsNone(self.w.release)
