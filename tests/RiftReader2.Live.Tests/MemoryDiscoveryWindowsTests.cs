@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using RiftReader2.Application;
 using RiftReader2.Domain;
@@ -40,9 +41,10 @@ public sealed class MemoryDiscoveryWindowsTests
                 }
             }, JsonFormat.Options));
 
+            using var output = new StringWriter();
             var exit = await NativeCommandRunner.RunAsync(
                 ["snapshot-native", "--request", requestPath, "--output", outputPath],
-                TextWriter.Null, TextWriter.Null);
+                output, TextWriter.Null);
 
             Assert.Equal(0, exit);
             var loaded = await NativeMemorySnapshotFile.LoadAsync(outputPath);
@@ -52,6 +54,24 @@ public sealed class MemoryDiscoveryWindowsTests
             Assert.Equal(5000, segment.Bytes.Length);
             Assert.Equal((byte)0, segment.Bytes[0]);
             Assert.Equal((byte)(4999 % 251), segment.Bytes[^1]);
+
+            using var summary = JsonDocument.Parse(output.ToString());
+            var result = summary.RootElement;
+            var requestSha256 = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(requestPath)));
+            Assert.Equal(requestSha256, result.GetProperty("requestSha256").GetString());
+            Assert.Equal(loaded.File.Source.RequestSha256, requestSha256);
+            Assert.Equal(loaded.File.StartedAtUtc, result.GetProperty("startedAtUtc").GetString());
+            Assert.Equal(loaded.File.CompletedAtUtc, result.GetProperty("completedAtUtc").GetString());
+            var readEnd = result.GetProperty("readCompletedAtUtc").GetDateTime();
+            Assert.Equal(DateTimeKind.Utc, readEnd.Kind);
+            Assert.InRange(readEnd, result.GetProperty("startedAtUtc").GetDateTime(),
+                result.GetProperty("completedAtUtc").GetDateTime());
+            Assert.InRange(result.GetProperty("readElapsedMilliseconds").GetDouble(), double.Epsilon, 5001d);
+
+            using var saved = JsonDocument.Parse(await File.ReadAllBytesAsync(outputPath));
+            Assert.False(saved.RootElement.TryGetProperty("readCompletedAtUtc", out _));
+            Assert.False(saved.RootElement.TryGetProperty("readElapsedMilliseconds", out _));
+            Assert.False(saved.RootElement.TryGetProperty("requestSha256", out _));
         }
         finally
         {

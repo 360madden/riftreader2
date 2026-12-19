@@ -384,6 +384,9 @@ internal static class MemoryDiscoveryCommand
                 break;
         }
 
+        // Bound the chunk observations separately. The budget still includes revalidation.
+        var readElapsedMilliseconds = timer.Elapsed.TotalMilliseconds;
+        var readCompletedAtUtc = UtcNow();
         var identityFailure = await session.RevalidateAsync(cancellationToken);
         var completedAtUtc = UtcNow();
         string status;
@@ -441,7 +444,10 @@ internal static class MemoryDiscoveryCommand
             report.EvidenceKind,
             report.Status,
             report.Reason,
+            RequestSha256 = loaded.Sha256,
             report.StartedAtUtc,
+            ReadCompletedAtUtc = readCompletedAtUtc,
+            ReadElapsedMilliseconds = readElapsedMilliseconds,
             report.CompletedAtUtc,
             ChunkCount = report.Chunks.Count,
             SuccessfulChunkCount = report.Chunks.Count(chunk => chunk.Status == "success"),
