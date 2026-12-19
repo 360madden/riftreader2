@@ -112,7 +112,7 @@ class MotionTests(unittest.TestCase):
                 patch.object(course, "_west", side_effect=AssertionError), \
                 patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
             self.assertEqual(course.main([".", "--from-west", "--motion-367", str(self.file)]), 2)
-        prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=None)
+        prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=None, detour=False)
         result = json.loads(out.getvalue())
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(result["STOP"])
@@ -135,7 +135,7 @@ class MotionTests(unittest.TestCase):
                     patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
                 self.assertEqual(course.main([".", "--from-west", "--motion-368", str(other),
                                               "--motion-367", str(self.file)]), 2)
-                prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=other)
+                prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=other, detour=False)
                 result = json.loads(out.getvalue())
                 self.assertTrue(result["STOP"])
                 self.assertEqual(result["strips"], strips)
@@ -143,6 +143,34 @@ class MotionTests(unittest.TestCase):
                 for n in (367, 368):
                     self.assertEqual(result[f"motion{n}"]["marginProved"], n not in failed)
                 self.assertNotIn("results", result)
+
+
+    def test_detour_requires_both_reports_before_loading_geometry(self):
+        for args in ([], ["--motion-367", "a"], ["--motion-368", "b"]):
+            with self.subTest(args=args), patch.object(course, "_motion_boxes", side_effect=AssertionError), \
+                    patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+                self.assertEqual(course.main([".", "--detour", *args]), 2)
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["reason"], "detour requires both motion 367 and 368")
+                self.assertTrue(report["STOP"])
+                self.assertFalse(report["inputSent"] or report["executionEligible"])
+
+    def test_detour_never_skips_a_blocked_middle_strip(self):
+        strips = [dict(distanceXZ=4, obstacles={
+            "motion367": dict(minimumGap=.56, marginProved=True),
+            "motion368": dict(minimumGap=gap, marginProved=gap > .30)})
+            for gap in (.6, .30, .7)]
+        with patch.object(course, "prepare", return_value=([], strips)) as prepare, \
+                patch.object(course, "_west", side_effect=AssertionError), \
+                patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+            self.assertEqual(course.main([".", "--detour", "--from-west", "--motion-367", "a",
+                                          "--motion-368", "b"]), 2)
+        prepare.assert_called_once_with(Path("."), motion_367=Path("a"), motion_368=Path("b"), detour=True)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report["STOP"] and report["detour"])
+        self.assertEqual(report["reason"], "unresolved motion 368")
+        self.assertEqual(report["motion368"]["minimumGap"], .30)
+        self.assertNotIn("results", report)
 
 
 class GeometryTests(unittest.TestCase):
@@ -312,6 +340,40 @@ class GeometryTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/course.player.OWNER/"report.json").is_file(), "LEGION archive unavailable")
 class RetainedTests(unittest.TestCase):
+    @unittest.skipUnless(all((ROOT/f"bridge-variant/motion-{n}-01.json").is_file() for n in (367, 368))
+                         and (ROOT/"navigation-live-02/stage-leg22/settled.json").is_file(),
+                         "paired motion and West archives unavailable")
+    def test_two_bend_detour_keeps_motion_clear_and_support_unverified(self):
+        a, b = (ROOT/f"bridge-variant/motion-{n}-01.json" for n in (367, 368))
+        report = course.review(ROOT, motion_367=a, motion_368=b, from_west=True, detour=True)
+        self.assertTrue(report["detour"] and report["simulationOnly"] and report["STOP"])
+        self.assertFalse(report["inputSent"] or report["executionEligible"] or report["navigationQualified"]
+                         or report["anchorExtentsVerified"] or report["worldCollisionVerified"]
+                         or report["contactResponseVerified"])
+        self.assertEqual(report["liveStopXYZ"], course.TIP)
+        self.assertEqual([s["stages"] for s in report["strips"]], [4, 4, 40])
+        self.assertEqual(report["strips"][0]["originXZ"], course.TIP[::2])
+        self.assertEqual(report["strips"][-1]["endXZ"], course.EXIT)
+        self.assertAlmostEqual(report["distanceXZ"], 207.84627836206)
+        for n, gap, size in ((367, .53358949578, 296), (368, .77611788937, 332)):
+            name = f"motion{n}"
+            self.assertAlmostEqual(report[name]["minimumGap"], gap)
+            self.assertFalse(report[name]["physicsExtentVerified"])
+            for strip, pieces in zip(report["strips"], (297, 273, 2226), strict=True):
+                obstacles = strip["obstacles"]
+                self.assertGreater(min(obstacles["triangleGap"], obstacles["minimumBoxGap"]), .30)
+                for bound in (obstacles[name], obstacles[name]["fullSlopeBound"]):
+                    self.assertTrue(bound["marginProved"])
+                    self.assertEqual(bound["comparisons"], pieces*size)
+                self.assertFalse(strip["stressedCenterlineShellClear"])
+        self.assertEqual((report["stages"], report["completeCases"], report["stressStoppedCases"]), (80, 12, 10))
+        for row in report["results"]:
+            self.assertEqual(row["completed"], 80)
+            self.assertIn(len(row["turns"]), (5, 6))
+            self.assertLessEqual(row["maximumPulses"], 5)
+            self.assertLess(row["maxima"]["observedStepY"], .15)
+        self.assertFalse(any(row["finished"] for row in report["stressResults"]))
+
     @unittest.skipUnless(all((ROOT/f"bridge-variant/motion-{n}-01.json").is_file() for n in (367, 368)),
                          "paired motion archives unavailable")
     def test_both_pinned_ramps_check_every_strip_and_keep_eastern_veto(self):

@@ -1,6 +1,6 @@
 """Stopped controller replay from the last flat Watch checkpoint across the bridge.
 
-python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH] [--motion-368 PATH] [--tangent-gap-y N]
+python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH] [--motion-368 PATH] [--detour] [--tangent-gap-y N]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -36,6 +36,10 @@ MOTION_367 = "49C20A736B022E5C44CA4683466FF03DA33F5FE79C993D9D137F713ECB5BD4E6"
 MOTION_368 = "600FAE3A79ABDE680A28652139EBFA0558DAEA993DA738874C26619ACF4BFD86"
 DECK = (384, 31472, "hkpMoppBvTreeShape")
 TURN, EXIT = (7225.45, 3052.56), (7346.45, 3050.89)
+# The first bend passes 367 on the high-Z side. Return across the lane before
+# 368's low sweep at X 7242. Keep the original endpoints and walking budget.
+DIRECT = ((TURN, 2), (EXIT, 46))
+DETOUR = (((7231.45, 3053.72), 4), ((7240.45, 3050.42), 4), (EXIT, 40))
 # All centers plus the horizontal observation error and .001 for rounding.
 WIDTH, PAD = LATERAL+RADIAL+.001, PADDING+RADIAL+.001
 REACH = .551  # beyond either bottom sphere plus the full support shell
@@ -340,8 +344,10 @@ def _strip(sources, start, end, count):
                       stressedCenterlineShellGap=shell["approximateLowerBound"])
 
 
-def prepare(root, *, motion_367=None, motion_368=None):
+def prepare(root, *, motion_367=None, motion_368=None, detour=False):
     root = Path(root)
+    _require(type(detour) is bool and (not detour or (motion_367 is not None and motion_368 is not None)),
+             "detour requires both motion 367 and 368")
     motions = {f"motion{n}": _motion_boxes(path, n)
                for n, path in ((367, motion_367), (368, motion_368)) if path is not None}
     capsule = player.review(root)["capsule"]
@@ -351,13 +357,19 @@ def prepare(root, *, motion_367=None, motion_368=None):
              "changed 1182 capsule")
     sources = _sources(root)
     sources.update(motions)
-    first, west = _strip(sources, TIP[::2], TURN, 2)
-    second, east = _strip(sources, TURN, EXIT, 46)
-    _require(first[0][0] == Position(*TIP) and first[-1][1] == second[0][0],
-             "bridge course did not join exactly")
-    if not all(s["obstacles"][name]["marginProved"] for s in (west, east) for name in motions):
-        return [], [west, east]
-    return first+second, [west, east]
+    legs, strips = [], []
+    start, previous = TIP[::2], Position(*TIP)
+    for end, count in (DETOUR if detour else DIRECT):
+        part, strip = _strip(sources, start, end, count)
+        _require(len(part) == count and part[0][0] == previous
+                 and (part[-1][1].x, part[-1][1].z) == end, "bridge course did not join exactly")
+        start, previous = end, part[-1][1]
+        legs.extend(part)
+        strips.append(strip)
+    _require(start == EXIT and len(legs) == 48, "incomplete bridge course")
+    if not all(s["obstacles"][name]["marginProved"] for s in strips for name in motions):
+        return [], strips
+    return legs, strips
 
 
 def _west(root):
@@ -421,13 +433,13 @@ def _results(legs, heading, cases, *, foot_height=None):
     return results
 
 
-def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None):
+def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False):
     height = None if tangent_gap_y is None else _tangent_feedback(tangent_gap_y)
-    legs, strips = prepare(root, motion_367=motion_367, motion_368=motion_368)
+    legs, strips = prepare(root, motion_367=motion_367, motion_368=motion_368, detour=detour)
     heading = 90.
     cases = replay.CASES + replay.CHALLENGES
     distance = sum(s["distanceXZ"] for s in strips)
-    extra = {}
+    extra = dict(detour=detour)
     unresolved = []
     for ordinal, path in ((367, motion_367), (368, motion_368)):
         if path is None:
@@ -435,13 +447,13 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
         name = f"motion{ordinal}"
         digest, count = _motion_spec(ordinal)
         bounds = [s["obstacles"][name] for s in strips]
-        _require(len(bounds) == 2, f"missing motion {ordinal} strip")
+        _require(len(bounds) == len(DETOUR if detour else DIRECT), f"missing motion {ordinal} strip")
         extra[name] = dict(sha256=digest, boxes=count, skinAllowance=.26,
                            minimumGap=min(r["minimumGap"] for r in bounds),
                            marginRequired=MARGIN, obstacleShell=OBSTACLE_SHELL,
                            marginProved=all(r["marginProved"] for r in bounds),
                            physicsExtentVerified=False,
-                           scope="Conditional render motion on the two bridge strips only. "
+                           scope="Conditional render motion on the modeled bridge strips only. "
                                  "No physical extent or collision response inferred.")
         if not extra[name]["marginProved"]:
             unresolved.append(str(ordinal))
@@ -489,12 +501,14 @@ def main(argv=None):
                         help="prepend 32 stopped approach legs and run separate full-drift controls")
     parser.add_argument("--motion-367", type=Path, help="test the pinned Watch 367 motion envelope")
     parser.add_argument("--motion-368", type=Path, help="test the pinned Watch 368 motion envelope")
+    parser.add_argument("--detour", action="store_true",
+                        help="test two fixed bends around both tracks, requires --motion-367 and --motion-368")
     parser.add_argument("--tangent-gap-y", type=float,
                         help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
     try:
         args = parser.parse_args(argv)
         report = review(args.root, from_west=args.from_west, motion_367=args.motion_367,
-                        motion_368=args.motion_368, tangent_gap_y=args.tangent_gap_y)
+                        motion_368=args.motion_368, tangent_gap_y=args.tangent_gap_y, detour=args.detour)
         print(json.dumps(report, allow_nan=False))
         if report.get("status") == "blocked":
             return 2
