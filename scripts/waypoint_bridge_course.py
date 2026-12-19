@@ -1,6 +1,7 @@
 """Stopped controller replay from the last flat Watch checkpoint across the bridge.
 
-python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH] [--motion-368 PATH] [--detour] [--tangent-gap-y N]
+python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH] [--motion-368 PATH]
+    [--detour] [--tangent-gap-y N] [--west-responses] [--compare-player-height]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -437,45 +438,76 @@ def _results(legs, heading, cases, *, foot_height=None):
                        case.phase, len(legs)) for case in cases]
 
 
-def _west_responses(root, legs, heading, height):
+def _west_responses(root, legs, heading, height, *, groups=None):
     """Keep the timing and displacement of each archived pulse paired."""
     from scripts.waypoint_west_responses import AUDIT, group_key, response_groups
-    groups = response_groups(root)
+    if groups is None:
+        groups = response_groups(root)
+    ranges = {group: (min(r[0] for r in samples), max(r[0] for r in samples))
+              for group, samples in groups.items()}
+    holds = {}
+    for (key, _), seq in groups.items():
+        holds.setdefault(key, set()).update(r[0] for r in seq)
     offsets = max(map(len, groups.values()))
     results = []
     for offset in range(offsets):
         for phase in (0., .45, -.45):
             cursor = dict.fromkeys(groups, 0)
-            outside = 0
+            outside = outside_key = matches = 0
 
             def response(key, hold):
-                nonlocal outside
+                nonlocal outside, outside_key, matches
                 group = group_key(key, hold)
                 samples = groups[group]
                 index = (offset + cursor[group]) % len(samples)
                 cursor[group] += 1
-                durations = [sample[0] for sample in samples]
-                if not min(durations) <= hold <= max(durations):
-                    outside += 1
+                low, high = ranges[group]
+                durations = holds[group[0]]
+                outside += not low <= hold <= high
+                outside_key += not min(durations) <= hold <= max(durations)
+                matches += hold in durations
                 _, delay, rate, lateral = samples[index]
                 return rate, delay, lateral
 
             case = replay.Stress(f"west-{offset}-{phase}", phase=phase, y_bias=.01176, z_axis=phase < 0)
             trial = replay.approach_trial(legs, heading, case, foot_height=height, responses=response)
             row = _trial_row(trial, phase, len(legs))
-            results.append(dict(row, offset=offset, pulses=sum(cursor.values()), outsideHoldRange=outside))
+            results.append(dict(row, offset=offset, pulses=sum(cursor.values()), outsideHoldRange=outside,
+                                outsideKeyRange=outside_key, matchedKeyDuration=matches))
     counts = {key+("-long" if long else "-short"): len(rows) for (key, long), rows in groups.items()}
     stopped = sum(not row["finished"] for row in results)
     return dict(auditSha256=AUDIT, groupSizes=counts, offsets=offsets, results=results,
+                keyDurations={k: sorted(v) for k, v in holds.items()},
                 completeCases=len(results)-stopped, stoppedCases=stopped,
                 scope="Simulated speeds and signed lateral steps paired with estimated midpoint delay. "
                       "Cycle independently within key and duration groups. Durations above 100 ms for W "
-                      "or 40 ms for turns are long. Outside-range counts mark extrapolation. "
+                      "or 40 ms for turns are long. outsideHoldRange uses the group, outsideKeyRange "
+                      "uses the full key. An observed duration need not use its original response. "
                       "Vertical errors and reuse on new terrain are hypothetical.")
 
 
+def _compare_player(legs, heading, cases, controls, height, root, groups):
+    from scripts.waypoint_player_terrain_trial import terrain_trial
+    alternative = terrain_trial(legs)
+    results = _results(alternative, heading, cases, foot_height=height)
+    stress = _results(alternative, heading, controls, foot_height=height)
+    comparison = dict(**LIMITS, liftRadius=.25, footOffset=OFFSET, diskRadius=RADIAL,
+                      heightLimit=REFERENCE, contactResponseVerified=False,
+                      completeCases=sum(t["finished"] for t in results),
+                      stoppedCases=sum(not t["finished"] for t in results),
+                      stressStoppedCases=sum(not t["finished"] for t in stress),
+                      results=results, stressResults=stress,
+                      scope="Separate terrain height comparison before the ramp. Same planned XYZ, "
+                            "obstacle margins and bridge model. The original stops still apply.")
+    if groups is not None:
+        comparison["westResponses"] = _west_responses(root, alternative, heading, height, groups=groups)
+    return comparison
+
+
 def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False,
-           west_responses=False):
+           west_responses=False, compare_player_height=False):
+    _require(type(compare_player_height) is bool and (not compare_player_height or (from_west and detour)),
+             "player height comparison requires the complete West detour")
     height = None if tangent_gap_y is None else _tangent_feedback(tangent_gap_y)
     legs, strips = prepare(root, motion_367=motion_367, motion_368=motion_368, detour=detour)
     heading = 90.
@@ -530,8 +562,13 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
                                      scope="Simulated vertical gap above finite floor tangency before "
                                            "read errors. No measured response or clearance inferred.")
     results = _results(legs, heading, cases, foot_height=height)
+    groups = None
     if west_responses:
-        extra["westResponses"] = _west_responses(root, legs, heading, height)
+        from scripts.waypoint_west_responses import response_groups
+        groups = response_groups(root)
+        extra["westResponses"] = _west_responses(root, legs, heading, height, groups=groups)
+    if compare_player_height:
+        extra["playerTerrainTrial"] = _compare_player(legs, heading, cases, controls, height, root, groups)
     count = sum(r["finished"] for r in results)
     return dict(schema="rr2.stopped-bridge-course/1", host="LEGION", **LIMITS, **extra,
                 modelSha256=pins.MODEL, playerSha256=player.REPORT, meshSha256=pins.MESH,
@@ -557,11 +594,14 @@ def main(argv=None):
                         help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
     parser.add_argument("--west-responses", action="store_true",
                         help="also cycle the 68 archived West pulse responses with three pose-error profiles")
+    parser.add_argument("--compare-player-height", action="store_true",
+                        help="compare the measured .25 slope correction on terrain only, retaining original "
+                             "stops. Requires --from-west and --detour.")
     try:
         args = parser.parse_args(argv)
         report = review(args.root, from_west=args.from_west, motion_367=args.motion_367,
                         motion_368=args.motion_368, tangent_gap_y=args.tangent_gap_y, detour=args.detour,
-                        west_responses=args.west_responses)
+                        west_responses=args.west_responses, compare_player_height=args.compare_player_height)
         print(json.dumps(report, allow_nan=False))
         if report.get("status") == "blocked":
             return 2

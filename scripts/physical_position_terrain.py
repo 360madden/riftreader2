@@ -121,8 +121,10 @@ def _disk_support(mesh, selected, x, z):
     return ()
 
 
-def _plane_disk_bound(point, triangle):
+def _plane_disk_bound(point, triangle, *, lift_radius=.50):
     """Bound one lifted plane over the full disk, including its extension."""
+    if type(lift_radius) is not float or lift_radius not in (.25, .50):
+        raise ValueError("expected measured or planner lift radius")
     x, y, z = _point(point)
     (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = map(_point, triangle)
     det = (x1-x0)*(z2-z0) - (z1-z0)*(x2-x0)
@@ -138,9 +140,10 @@ def _plane_disk_bound(point, triangle):
         return Fraction(math.isqrt((q.numerator * scale**2) // q.denominator), scale)
 
     step = Fraction(1, scale)
-    lift = (lower_root(1 + gradient2) - 1)/2
+    radius = Fraction(lift_radius)
+    lift = radius*(lower_root(1 + gradient2) - 1)
     delta = y - center - Fraction(OFFSET) - lift
-    bound = max(abs(delta), abs(delta-step/2)) + RADIUS*(lower_root(gradient2) + step)
+    bound = max(abs(delta), abs(delta-step*radius)) + RADIUS*(lower_root(gradient2) + step)
     upper = float(bound)
     return math.nextafter(upper, math.inf) if upper < bound else upper
 

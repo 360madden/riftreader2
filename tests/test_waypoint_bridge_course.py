@@ -186,6 +186,7 @@ class ResponseTests(unittest.TestCase):
             a = responses("w", 145)
             self.assertEqual(responses("d", 35), (-.15, 9., 0.))
             self.assertEqual(responses("w", 20), (4., 4., -.001))
+            self.assertEqual(responses("w", 95), (4., 4., -.001))
             b = responses("w", 110)
             self.assertEqual(responses("w", 145), a)
             observed.append((a, b))
@@ -201,7 +202,9 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(result["offsets"], 2)
         self.assertEqual(result["completeCases"], 6)
         self.assertEqual([x["phase"] for x in result["results"]], [0., .45, -.45]*2)
-        self.assertTrue(all(x["outsideHoldRange"] == 1 and x["pulses"] == 5 for x in result["results"]))
+        self.assertEqual(result["keyDurations"]["w"], [60, 110, 150])
+        self.assertTrue(all(x["outsideHoldRange"] == 2 and x["pulses"] == 6 and x["outsideKeyRange"] == 1
+                            and x["matchedKeyDuration"] == 2 for x in result["results"]))
 
     def test_response_halt_affects_cli_status_and_motion_veto_precedes_loading(self):
         with patch.object(course, "review", return_value=dict(
