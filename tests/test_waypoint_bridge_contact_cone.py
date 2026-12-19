@@ -16,6 +16,31 @@ def wall(x):
 
 
 class ContactConeTests(unittest.TestCase):
+    def test_observed_foot_contact_and_separate_tall_obstacle_guard(self):
+        points = [POINT, POINT]
+        boxes = dict(bounds=[[(5., 2., -1.), (6., 3., 1.)]])
+        def check(face=FLAT, item=wall(1.), supplied=boxes):
+            return cone.assess_player(points, [face], [409], [item], supplied)
+
+        case = check()
+        self.assertEqual(case["contactClass"], "possible-upward-shell-contact")
+        self.assertTrue(case["obstacleClear"] and case["nominal"]["clear"] and case["radial"]["clear"])
+        self.assertEqual(case["combined"]["meshFace"], 409)
+        self.assertFalse(case["shellClear"])
+        # Wider lateral clearance still applies. Also reject an overhang
+        # that the old 1.8-high player would have cleared.
+        overhead = [(x, 2.55, z) for x, _, z in FLAT]
+        over_box = dict(bounds=[[(0., 2.55, 0.), (1., 2.75, 1.)]])
+        for row in (check(item=wall(.9)), check(item=overhead), check(supplied=over_box)):
+            self.assertEqual(row["contactClass"], "obstacle-margin-unresolved")
+            self.assertFalse(row["obstacleClear"])
+        self.assertEqual(check(face=wall(.29))["contactClass"], "direction-unresolved")
+        self.assertEqual(check(face=wall(.25))["contactClass"], "bare-deck-unresolved")
+        self.assertEqual(check(face=wall(4.))["contactClass"], "separated-from-supplied-geometry")
+        for bad in ({}, {"empty": []}):
+            with self.assertRaises(ValueError):
+                check(supplied=bad)
+
     def test_measured_capsule_does_not_dismiss_high_lateral_contact(self):
         high = [(0., 2., -.1), (0., 2., .1), (0., 2.25, 0.)]
         self.assertEqual(cone.classify([POINT, POINT], [high])["separate"], 1)

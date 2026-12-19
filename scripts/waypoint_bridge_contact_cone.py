@@ -131,17 +131,17 @@ def tangent(point, face, radius):
     return max(candidates, default=None)
 
 
-def residuals(samples, deck, ids):
+def residuals(samples, deck, ids, *, radius=.5):
     values, kinds, changed = [], Counter(), 0
     faces = [(i, f, _box(f)) for i, f in zip(ids, deck)]
     for s in samples:
         x, y, z = p = s["xyz"]
         candidates = []
         for i, f, (left, right, _, _, near, far) in faces:
-            if max(left-x, x-right, near-z, z-far) <= .5+SHELL:
-                result = tangent(p, f, .5+SHELL)
+            if max(left-x, x-right, near-z, z-far) <= radius+SHELL:
+                result = tangent(p, f, radius+SHELL)
                 if result is not None:
-                    candidates.append((*result, i))
+                    candidates.append((result[0]+(.5-radius), result[1], i))
         level, feature, chosen = max(candidates)
         kinds[feature] += 1
         changed += chosen != s["supportFace"]
@@ -163,7 +163,48 @@ def assess(points, deck, obstacles):
                 obstacleClear=other["suppliedSurfaceMarginProved"], obstacleGap=other["approximateLowerBound"])
 
 
-def review(summary, model, mesh, replay, receipt_dir):
+def assess_player(points, deck, ids, obstacles, boxes):
+    """Compare measured foot contact and conservative obstacle clearance.
+
+    Only the verified deck faces may supply support. Retain the larger
+    planner radius and cover the full observed height for every obstacle.
+    A support-only ambiguity is still a stop, including at seams.
+    """
+    from scripts.waypoint_bridge_corridor import _box_gap
+    from scripts.waypoint_bridge_contact_fit import _height_check
+    if len(ids) != len(deck) or len(set(ids)) != len(ids) or not boxes or not all(boxes.values()):
+        raise ValueError("missing or ambiguous surface inventory")
+
+    def distance(xz, y, shell):
+        result = player_support_sweep(points, deck, horizontal_error=xz, height_error=y, tracking_error=shell)
+        weakest = result["weakestBound"]
+        return dict(clear=result["positiveSeparationProved"], gap=result["approximateLowerBound"],
+                    chord=weakest["segment"], meshFace=ids[weakest["face"]])
+
+    core = distance(XZ, Y, 0)
+    shell = distance(XZ, Y, SHELL)
+    nominal = distance(0, 0, SHELL)
+    radial = distance(XZ, 0, SHELL)
+    counts = classify(points, deck, player_1182=True)
+    other = _height_check({"track": points}, obstacles)
+    box_gap = min(_box_gap(points, rows, tall=True) for rows in boxes.values())
+    obstacle_clear = other["representedMarginProved"] and box_gap > CLEARANCE
+    if not obstacle_clear:
+        status = "obstacle-margin-unresolved"
+    elif not core["clear"]:
+        status = "bare-deck-unresolved"
+    elif not shell["clear"]:
+        status = "direction-unresolved" if counts["unresolved"] else "possible-upward-shell-contact"
+    else:
+        status = "separated-from-supplied-geometry"
+    return dict(chords=len(points)-1, pairs=counts, coneProved=not counts["unresolved"],
+                contactClass=status, coreClear=core["clear"], coreGap=core["gap"],
+                shellClear=shell["clear"], shellGap=shell["gap"], nominal=nominal, radial=radial,
+                combined=shell, obstacleClear=obstacle_clear, boxGap=box_gap,
+                triangleGap=other["minObstacleBound"], obstacleGap=min(box_gap, other["minObstacleBound"]))
+
+
+def review(summary, model, mesh, replay, receipt_dir, *, player_1182=False):
     observed = recorded.review(summary, model, mesh, receipt_dir, shell=SHELL, summary_sha256=HISTORY,
                                model_sha256=pins.MODEL, mesh_sha256=pins.MESH)
     guide, digest = _read_document(model, MAX_CANDIDATE_BYTES)
@@ -181,7 +222,28 @@ def review(summary, model, mesh, replay, receipt_dir):
         raise ValueError("support roles unresolved")
     deck = [body[i] for i in ids]
     obstacles = [f for i, f in enumerate(body) if i not in ids]+guide["distinct"]
+    extra = {}
+    if player_1182:
+        from scripts import waypoint_bridge_corridor as corridor, waypoint_player_support_1182 as player
+        root = Path(model).parent.parent
+        observed_player = player.review(root)
+        capsule = observed_player["capsule"]
+        if (capsule["radius"] != .25 or capsule["height"] != 2.200000047683716
+                or capsule["lowerCenterLocalXYZ"] != [0., .25, 0.]
+                or capsule["upperCenterLocalXYZ"] != [0., 1.9500000476837158, 0.]
+                or len(ids) != 76 or len(obstacles) != 714):
+            raise ValueError("changed 1182 dimensions or bridge inventory")
+        boxes = corridor._bodies(root/"livecheck-archive-02", guide)
+        extra = dict(playerEvidence=observed_player["reportSha256"], totalHeight=capsule["height"],
+                     obstacleRadius=.5, obstacleHeightAtLeast=2.200000048, boxCount=sum(map(len, boxes.values())),
+                     currentFrameContactQualified=False, liveBridgeObserved=False)
+
+    def evaluate(points):
+        return (assess_player(points, deck, ids, obstacles, boxes) if player_1182
+                else assess(points, deck, obstacles))
+
     historical, modeled = {}, {}
+    radius = .25 if player_1182 else .5
     for name, leg in observed["results"].items():
         samples = leg["samples"]
         if not samples:
@@ -190,19 +252,23 @@ def review(summary, model, mesh, replay, receipt_dir):
             raise ValueError("noncontiguous deck observations")
         historical[name] = dict(cohort=leg["cohort"], sourceSha256=leg["sourceSha256"],
                                 sourceRecord=leg["sourceRecord"], identity=leg["identity"],
-                                **residuals(samples, deck, ids),
-                                **assess([s["xyz"] for s in samples], deck, obstacles))
+                                **residuals(samples, deck, ids, radius=radius),
+                                **evaluate([s["xyz"] for s in samples]))
     for name, track in simulation["results"].items():
-        modeled[name] = assess(track["continuousXYZ"], deck, obstacles)
+        modeled[name] = evaluate(track["continuousXYZ"])
     if not historical or not modeled:
         raise ValueError("missing records")
-    return dict(schema="rr2.bridge-contact-cone/1", summarySha256=HISTORY, modelSha256=digest,
+    if player_1182:
+        extra.update(measuredLegClasses=Counter(r["contactClass"] for r in historical.values()),
+                     simulatedTrackClasses=Counter(r["contactClass"] for r in modeled.values()))
+    return dict(schema="rr2.bridge-player-contact/1" if player_1182 else "rr2.bridge-contact-cone/1",
+                summarySha256=HISTORY, modelSha256=digest,
                 replaySha256=replay_sha, meshSha256=body_sha, deckFaces=ids,
                 otherBodyFaces=len(body)-len(ids), distinctFaces=len(guide["distinct"]),
-                radius=.5, horizontalError=XZ, verticalError=Y, shell=SHELL, obstacleShell=OBSTACLE_SHELL,
+                radius=radius, horizontalError=XZ, verticalError=Y, shell=SHELL, obstacleShell=OBSTACLE_SHELL,
                 obstacleMargin=CLEARANCE, guard=1e-8, coneDegrees=30, measuredLegs=historical,
-                simulatedTracks=modeled, **pins.FLAGS, contactResponseVerified=False,
-                scope="Only the pinned body and supplied obstacle triangles. Raw separation failures "
+                simulatedTracks=modeled, **pins.FLAGS, **extra, contactResponseVerified=False,
+                scope="Only the supplied geometry. Raw separation failures "
                       "remain failures. Direction is a geometric bound for possible contacts, not a "
                       "measured response. Historical Y already contains model residuals. Additional "
                       "errors stress the recorded straight chords. No continuity between legs.")
@@ -210,6 +276,8 @@ def review(summary, model, mesh, replay, receipt_dir):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--player-1182", action="store_true",
+                        help="Use pinned LEGION player dimensions on deck surfaces, retain wide obstacles")
     for field in ("summary", "model", "mesh", "replay", "receipt_dir"):
         parser.add_argument(field, type=Path)
     try:

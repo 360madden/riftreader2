@@ -112,14 +112,17 @@ def _project(points, floors, body):
     return path, indices, nominal, ids, differences
 
 
-def _box_gap(path, bounds):
+def _box_gap(path, bounds, *, tall=False):
     """Lower bound all cylinder cores and other supplied body boxes."""
+    # The wider planner capsule also encloses the measured 1182 player
+    # when its spine reaches Y+1.700001. Keep the same lower cap.
+    upper = 1.700001 if tall else 1.3
     best = math.inf
     for a, b in pairwise(path):
         x, u, y, v, z, w = _box([a, b])
         for (lo, bottom, near), (hi, top, far) in bounds:
             dx, dz = max(0, x-hi, lo-u), max(0, z-far, near-w)
-            dy = max(0, y+.5-guide.Y-top, bottom-v-1.3-guide.Y)
+            dy = max(0, y+.5-guide.Y-top, bottom-v-upper-guide.Y)
             dist = math.hypot(max(0, math.hypot(dx, dz)-guide.XZ), dy)
             best = min(best, dist)
     return best-.5-guide.OBSTACLE_SHELL-1e-7
