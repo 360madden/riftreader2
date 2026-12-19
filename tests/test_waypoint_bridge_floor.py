@@ -129,6 +129,26 @@ class StripProjectionTests(unittest.TestCase):
         self.assertGreater(high, .015)
         self.assertEqual(disk(.125, 0), (.03125, 0., high, .25))
 
+    def test_affine_dominance_is_strict_over_the_closed_disk(self):
+        ramp = sheet(height=lambda x, z: x/8)
+        disk = self.project(sheet()+ramp, [2, 3])
+        # A single terrain triangle covers all three queries at z=-.5.
+        self.assertEqual(disk(math.nextafter(-.125, -1.), -.5), (0., 0., 0., 0.))
+        for x in (-.125, math.nextafter(-.125, 0.)):
+            self.assertEqual(disk(x, -.5)[3], .125)
+        # The difference in gradients controls a sloped cover, not the
+        # candidate ramp gradient alone. The ramp wins at x=.005.
+        disk = self.project(sheet(height=lambda x, z: -x/16)+ramp, [2, 3])
+        self.assertEqual(disk(-.12, -.5)[3], .125)
+
+    def test_cover_ending_inside_the_disk_cannot_hide_a_ramp(self):
+        terrain = sheet(right=0.)+sheet(left=0., height=lambda x, z: -x/8)
+        ramp = sheet(height=lambda x, z: x/4-1/32)
+        # The flat center plane would hide the ramp if extrapolated. After
+        # the terrain turns downhill the ramp actually wins at x=.1.
+        disk = self.project(terrain+ramp, [4, 5])
+        self.assertEqual(disk(-1/64, -.5)[3], .25)
+
     def test_bounding_box_never_extrapolates_a_plane_for_center_height(self):
         first, _ = sheet(width=3.)
         _, second = sheet(width=3., height=lambda x, z: -(x+z)/8)
@@ -162,12 +182,36 @@ MESH = ROOT/"livecheck-archive-02/p0384-body02.obj"
 
 @unittest.skipUnless(MODEL.is_file() and MESH.is_file(), "optional Watch geometry unavailable")
 class WatchGradeTests(unittest.TestCase):
-    def test_two_padded_strips_from_tip_to_far_flat(self):
+    def geometry(self):
         floors = pins._load(MODEL, pins.MODEL)["supports"]
         body, _ = read_mesh(MESH, pins.MESH)
         mesh = {tuple(sorted(face)) for face in body}
         deck = {i for i, f in enumerate(floors) if tuple(sorted(map(tuple, f))) in mesh}
         self.assertEqual((len(floors), len(deck)), (930, 76))
+        return floors, deck
+
+    def test_detour_stage_34_paired_response_disks_are_wholly_flat(self):
+        from scripts import waypoint_bridge_course as course
+        floors, deck = self.geometry()
+        a, b = (7221.450000000005, 3050.), (7231.45, 3053.72)
+        grade, disk = strip_projection(floors, deck, a, b, radial=course.RADIAL,
+                                       width=course.WIDTH+course.REACH, padding=course.PAD+course.REACH)
+        sample = floor_sampler(floors, offset=course.OFFSET, slope_adjusted=True)
+        start = course.Position(7223.950000000004, 871.7761865234374, 3050.93)
+        end = course.Position(7226.450000000003, 872.0648394990639, 3051.8599999999997)
+        lane = course._Lane(start, end, sample, grade["maximumSlope"], faces=floors, disk=disk)
+        # Simulated west-8--0.45 and west-26--0.45, zero tangent gap.
+        for x, y, z in ((7224.573826136645, 871.7621749548731, 3051.188427612904),
+                        (7224.592182815574, 871.7625645588935, 3051.0980836731605)):
+            self.assertEqual(disk(x, z), (871.7161865234375, 0., 0., 0.))
+            self.assertGreater(abs(y-sample(x, z))+lane.variation, course.REFERENCE)
+            checked = lane.check(course.Position(x, y, z))
+            self.assertAlmostEqual(checked["heightBound"], abs(y-sample(x, z))+course.GUARD)
+            with self.assertRaisesRegex(ValueError, "height outside"):
+                lane.check(course.Position(x, sample(x, z)-course.REFERENCE, z))
+
+    def test_two_padded_strips_from_tip_to_far_flat(self):
+        floors, deck = self.geometry()
         a, b, c = (7221.450000000005, 3050.), (7225.45, 3052.56), (7346.45, 3050.89)
         for start, end, counts, slope in ((a, b, [23, 4, 7], .14567661162519824),
                                           (b, c, [70, 76, 49], .14567684507758624)):

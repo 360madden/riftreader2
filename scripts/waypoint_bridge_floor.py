@@ -228,7 +228,8 @@ def strip_projection(floors, deck_indices, origin_xz, end_xz, *, radial, width=1
     radius = F(radial)
     faces = [_disk_face(face, radius) for face in visible]
     limits = [(a, b, k, (a*a+b*b)*radius**2) for a, b, k in strip]
-    delta2 = 4*grade2*radius**2
+    radius2 = radius**2
+    delta2 = 4*grade2*radius2
 
     @lru_cache(maxsize=4096, typed=True)
     def disk(x, z):
@@ -237,23 +238,32 @@ def strip_projection(floors, deck_indices, origin_xz, end_xz, *, radial, width=1
             d = a*u+b*v+k
             if d < 0 or d*d < limit:
                 raise ValueError("disk outside proved strip")
-        top, candidates = None, []
+        top, cover, candidates = None, None, []
         for (left, right, near, far), face, bounds in faces:
             if not (left <= x <= right and near <= z <= far):
                 continue
             gx, gz, h = face.plane
             y = gx*u+gz*v+h
-            candidates.append((y, bounds))
+            candidates.append((y, face, bounds))
             if (top is None or y > top) and all(a*u+b*v+k >= 0 for a, b, k in face.cuts):
-                top = y
+                top, cover = y, face
         if top is None:
             raise ValueError("unsupported disk center")
         # A face visible anywhere in the disk meets the continuous upper
         # floor there. Each can change by at most maximumSlope * radius on
         # the chord to the center. Extended planes serve only this exclusion,
         # never the raw height. Retain equality and every possible tie.
-        possible = [bounds for y, bounds in candidates if (y-top)**2 <= delta2]
-        lows, highs, slopes = zip(*possible)
+        possible = [(y, face, bounds) for y, face, bounds in candidates if (y-top)**2 <= delta2]
+        # Only if the center's triangle covers the entire closed disk can its
+        # plane serve as a lower bound for the upper floor throughout. For
+        # each lower candidate, the most it can gain on that plane is radius
+        # times the norm of the gradient difference. Keep exact tangencies.
+        if any(y < top for y, _, _ in possible) and all(
+                (a*u+b*v+k)**2 >= (a*a+b*b)*radius2 for a, b, k in cover.cuts):
+            gx, gz, _ = cover.plane
+            possible = [(y, face, bounds) for y, face, bounds in possible
+                        if y >= top or (top-y)**2 <= radius2*((gx-face.plane[0])**2+(gz-face.plane[1])**2)]
+        lows, highs, slopes = zip(*(bounds for _, _, bounds in possible))
         return float(top), min(lows), max(highs), max(slopes)
 
     return report, disk
