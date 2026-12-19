@@ -85,6 +85,7 @@ class CheckpointStageTests(unittest.TestCase):
         self.assertEqual(cp.checkpoints.call_count, 2)
         record = json.loads((self.root/"start.json").read_bytes())
         self.assertIs(record["watchCheckpoint"]["seamDetour"], True)
+        self.assertEqual(record["approach"]["separateTurnMs"], 100)
         self.assertEqual(result["watchCheckpoint"], record["watchCheckpoint"])
         self.assertFalse(result["inputSent"])
         self.adapter.pulse.assert_not_called()

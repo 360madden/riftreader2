@@ -364,7 +364,7 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         if approach:
             station = terrain.goal(terrain.length)
             plan = approach_plan(start.position, start.bearing, station, adapter.turn_rates(),
-                                 forward_limit=adapter.forward_limit)
+                                 forward_limit=adapter.forward_limit, split_long_turns=seam_detour)
             details["approach"] = plan
             if plan["action"] == "face":
                 angle, damp_lane = plan["heading"], False
@@ -447,7 +447,7 @@ def main(argv=None):
                              "after an interruption. Requires --next-watch-root and --approach.")
     parser.add_argument("--seam-detour", action="store_true",
                         help="With --next-watch-root, select the surveyed approach around the steep seam. "
-                             "Keeps the same stop before the bridge.")
+                             "Separate turns of 100 ms or more. Keep the same stop before the bridge.")
     parser.add_argument("--reference", nargs=2, action="append", metavar=("FILE", "SHA256"))
     parser.add_argument("--origin", nargs=3, type=float, metavar=("X", "Y", "Z"))
     parser.add_argument("--lane-bearing", type=float)

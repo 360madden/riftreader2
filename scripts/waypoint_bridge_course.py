@@ -369,6 +369,9 @@ def prepare(root, *, motion_367=None, motion_368=None, detour=False):
     _require(start == EXIT and len(legs) == 48, "incomplete bridge course")
     if not all(s["obstacles"][name]["marginProved"] for s in strips for name in motions):
         return [], strips
+    if detour:
+        for _, _, guard in legs:
+            guard.split_long_turns = True
     return legs, strips
 
 
@@ -504,6 +507,8 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
         if detour:
             from scripts.waypoint_seam_detour import replace_seam
             prefix, extra["seamDetour"] = replace_seam(root, prefix)
+            for _, _, guard in prefix:
+                guard.split_long_turns = True
         _require(len(legs) == 48 and prefix[-1][1] == legs[0][0], "invalid bridge handoff")
         legs = prefix + legs
         distance += math.fsum(planar_distance(p, q) for p, q, _ in prefix)

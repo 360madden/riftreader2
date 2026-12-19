@@ -165,8 +165,9 @@ def _lane_reader(patch):
 
 def _approach(start, pose, guard, rates):
     station = guard.goal(guard.length)
+    detour = start.get("watchCheckpoint", {}).get("seamDetour") is True
     plan = approach_plan(pose.position, pose.bearing, station, rates,
-                         forward_limit=grade_pulse_limit(guard.model))
+                         forward_limit=grade_pulse_limit(guard.model), split_long_turns=detour)
     _same(start["approach"], plan, "changed approach")
     _same(start["goal"], asdict(station) if plan["action"] == "walk" else None, "approach station")
     check(start["heading"] == plan["heading"] and (plan["action"] == "walk"

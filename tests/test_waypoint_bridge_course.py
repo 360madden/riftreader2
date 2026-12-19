@@ -410,9 +410,11 @@ class RetainedTests(unittest.TestCase):
                     self.assertEqual(bound["comparisons"], pieces*size)
                 self.assertFalse(strip["stressedCenterlineShellClear"])
         self.assertEqual((report["stages"], report["completeCases"], report["stressStoppedCases"]), (80, 12, 10))
+        self.assertEqual([len(row["turns"]) for row in report["results"]],
+                         [7, 7, 7, 6, 6, 7, 6, 6, 6, 6, 6, 5])
+        self.assertEqual([turn["leg"] for turn in report["results"][0]["turns"]], [2, 5, 7, 14, 33, 37, 41])
         for row in report["results"]:
             self.assertEqual(row["completed"], 80)
-            self.assertIn(len(row["turns"]), (5, 6))
             self.assertLessEqual(row["maximumPulses"], 5)
             self.assertLess(row["maxima"]["observedStepY"], .15)
         self.assertFalse(any(row["finished"] for row in report["stressResults"]))

@@ -22,6 +22,34 @@ def goal(angle):
 
 
 class ApproachTests(unittest.TestCase):
+    def test_detour_separates_long_turns_before_spending_the_walking_budget(self):
+        for key, sign in (("a", 1), ("d", -1)):
+            for duration, expected in ((99, "walk"), (100, "face"), (125, "face")):
+                angle = -sign*(1+duration*abs(RATES[key]))
+                with self.subTest(key=key, duration=duration):
+                    default = approach_plan(ZERO, angle, goal(0), RATES, forward_limit=125)
+                    self.assertEqual(default["action"], "walk")
+                    self.assertNotIn("separateTurnMs", default)
+                    plan = approach_plan(ZERO, angle, goal(0), RATES, forward_limit=125,
+                                         split_long_turns=True)
+                    self.assertEqual(plan["action"], expected)
+                    self.assertEqual(plan["separateTurnMs"], 100)
+                    self.assertEqual(plan["maximumForwardMs"], 125)
+        with self.assertRaisesRegex(ValueError, "turn separation"):
+            approach_plan(ZERO, 0., goal(0), RATES, split_long_turns=1)
+
+    def test_approach_replay_binds_turn_separation_to_detour_choice(self):
+        terrain = Mock(length=2., model=fixture(10.06827))
+        terrain.goal.return_value = goal(0)
+        pose = guard.wp.Snapshot(ZERO, 22., 1., "mock")
+        start = dict(approach=approach_plan(ZERO, 22., goal(0), RATES, forward_limit=100,
+                                            split_long_turns=True),
+                     watchCheckpoint={"seamDetour": True}, heading=0., goal=None, laneTurnDamping=False)
+        replay._approach(start, pose, terrain, RATES)
+        start["approach"].pop("separateTurnMs")
+        with self.assertRaisesRegex(ValueError, "changed approach"):
+            replay._approach(start, pose, terrain, RATES)
+
     def test_first_lane_correction_is_required_only_on_trimmed_walks(self):
         start = dict(watchCheckpoint={}, approach={"maximumForwardMs": 125},
                      heading=0., goal=asdict(goal(0)), laneTurnDamping=True,

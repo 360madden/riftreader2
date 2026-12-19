@@ -284,7 +284,8 @@ class _ApproachModel(CourseModel):
             self.anchor = current.position
             _require(planar_distance(self.anchor, origin) <= .30, "unexpected start")
             plan = approach_plan(self.anchor, current.bearing, goal, self.turn_rates(),
-                                 forward_limit=self.forward_limit)
+                                 forward_limit=self.forward_limit,
+                                 split_long_turns=getattr(self.guard, "split_long_turns", False))
             if plan["action"] == "walk":
                 return self.walk(current, goal, forward_limit=self.forward_limit, lane_bearing=lane)
             _require(plan["action"] == "face" and attempt < 2, "standalone turn budget")

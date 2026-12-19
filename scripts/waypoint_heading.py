@@ -35,15 +35,17 @@ def choose_turn(current, target, rates, *, trim=False):
     return TurnAction(key, hold, error)
 
 
-def approach_plan(position, current, station, rates, *, forward_limit=150):
+def approach_plan(position, current, station, rates, *, forward_limit=150, split_long_turns=False):
     """Choose one turn-only or walking stage for a checked lane endpoint.
 
-    Reserve the full motion budget for alignment when the initial turn
-    would saturate a 150 ms pulse. Even a reversal authorizes only one
-    bounded turn. Every subsequent decision needs a new observation.
+    On the detour, turns of at least 100 ms use a separate stage. A slower
+    than expected turn may need a second pulse, leaving only three of five
+    slots for walking. Every subsequent decision needs a new observation.
     """
     if type(forward_limit) is not int or forward_limit not in range(100, 151, 5):
         raise ValueError("invalid forward pulse limit")
+    if type(split_long_turns) is not bool:
+        raise ValueError("invalid turn separation policy")
     if (not all(isinstance(p, Position) for p in (position, station))
             or not all(type(v) in (float, int) and math.isfinite(v)
                        for v in (current, *asdict(position).values(), *asdict(station).values()))
@@ -59,10 +61,14 @@ def approach_plan(position, current, station, rates, *, forward_limit=150):
     turn = choose_turn(current, aim, rates)
     # The steepest modeled guides needed all five forward pulses in replay.
     # Preserve those slots by separating any necessary turn at this cap.
-    separate = abs(error) > 35 or (turn is not None and (forward_limit == 100 or turn.hold_ms == 150))
+    threshold = 100 if split_long_turns else 150
+    separate = abs(error) > 35 or (turn is not None and (forward_limit == 100 or turn.hold_ms >= threshold))
     heading = heading_error(current + math.copysign(90., error), 0) if abs(error) > 90 else aim
-    return dict(action="face" if separate else "walk", heading=heading,
-                aimDegrees=aim, station=asdict(station), maximumForwardMs=forward_limit)
+    result = dict(action="face" if separate else "walk", heading=heading,
+                  aimDegrees=aim, station=asdict(station), maximumForwardMs=forward_limit)
+    if split_long_turns:
+        result["separateTurnMs"] = threshold
+    return result
 
 
 def damp_lane_turn(action, current, target, lane):
