@@ -63,6 +63,18 @@ def compare(report, floor, mesh_sha256):
     if xyz != pair["afterXYZ"]:
         raise ValueError("stationary comparison requires identical XYZ observations")
     mesh, digest = read_mesh(floor, mesh_sha256)
+    return dict(schema="rr2.stationary-terrain/1", status="candidate-only",
+                verification=pair["verification"], sources=pair["sourceReports"],
+                identity=pair["identity"], unitKey=pair["unitKey"],
+                beforeSampleUtc=pair["beforeSampleUtc"], afterSampleUtc=pair["afterSampleUtc"],
+                meshSha256=digest, **compare_sample(xyz, mesh),
+                scope="Cached XYZ on the supplied floor only. No world, freshness or clearance proof.",
+                STOP=True, navigationQualified=False, executionEligible=False,
+                inputSent=False, focusChanged=False, worldCollisionVerified=False)
+
+
+def compare_sample(xyz, mesh):
+    """Evaluate one observation against the explicit single-level floor."""
     point = [xyz[axis] for axis in "xyz"]
     # The zero-length leg gives the point's actual support face and slope.
     support = profile([point, point], mesh, offset=OFFSET, slope_adjusted=True)
@@ -75,19 +87,12 @@ def compare(report, floor, mesh_sha256):
     # of the fixed observation can change floor Y by r * |gradient|.
     variation = float(RADIUS) * math.tan(math.radians(slope)) if single else None
     worst = abs(residual) + variation if single else None
-    return dict(schema="rr2.stationary-terrain/1", status="candidate-only",
-                verification=pair["verification"], sources=pair["sourceReports"],
-                identity=pair["identity"], unitKey=pair["unitKey"], observedXYZ=xyz,
-                beforeSampleUtc=pair["beforeSampleUtc"], afterSampleUtc=pair["afterSampleUtc"],
-                meshSha256=digest, face=face, slopeDegrees=slope, footOffset=OFFSET,
+    return dict(observedXYZ=xyz, face=face, slopeDegrees=slope, footOffset=OFFSET,
                 floorY=xyz["y"]-support["minFootDelta"], observedAboveFloor=support["minFootDelta"],
                 predictedY=predicted, residualY=residual, historicalReference=REFERENCE,
                 withinReference=abs(residual) <= REFERENCE, horizontalRadius=float(RADIUS),
                 singleFaceDisk=single, maxFloorVariationY=variation, worstAbsoluteResidualY=worst,
-                diskWithinReference=None if worst is None else worst <= REFERENCE,
-                scope="Cached XYZ on the supplied floor only. No world, freshness or clearance proof.",
-                STOP=True, navigationQualified=False, executionEligible=False,
-                inputSent=False, focusChanged=False, worldCollisionVerified=False)
+                diskWithinReference=None if worst is None else worst <= REFERENCE)
 
 
 def main(argv=None):
