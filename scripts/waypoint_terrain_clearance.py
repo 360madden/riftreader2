@@ -7,14 +7,21 @@ terrain-only mesh. It does not infer the engine's collision filtering policy.
 """
 from __future__ import annotations
 
+import argparse
+import json
+from pathlib import Path
+import sys
+
 if __package__:
     from .verify_navigation_sweep import read_mesh, sweep
     from .waypoint_buried_faces import verify_separate
-    from .waypoint_surface_profile import profile
+    from .waypoint_surface_profile import floor_sampler, profile
+    from .waypoint_navigation_candidate import _read_document, MAX_CANDIDATE_BYTES
 else:
     from verify_navigation_sweep import read_mesh, sweep
     from waypoint_buried_faces import verify_separate
-    from waypoint_surface_profile import profile
+    from waypoint_surface_profile import floor_sampler, profile
+    from waypoint_navigation_candidate import _read_document, MAX_CANDIDATE_BYTES
 
 
 # Separate from the obstacle margin. In the Watch data the decoded shape
@@ -116,6 +123,37 @@ def distinct_sweep(points, obstacles, supports, **errors):
     return distinct
 
 
+def review_replay(record, *, expected_goals, offset, floor, floor_sha256, **geometry):
+    """Check a completed synthetic track, including motion after recovery.
+
+    A receipt alone cannot prove the track cleared obstacles. Only accept
+    samples from this height model. Refuse missing or inconsistent samples
+    instead of silently snapping them onto a more favorable floor.
+    """
+    if (not isinstance(record, dict) or record.get("status") != "arrived"
+            or type(expected_goals) is not int or expected_goals < 1
+            or type(record.get("reached")) is not int or record["reached"] != expected_goals):
+        raise ValueError("expected a completed replay with every goal accounted for")
+    points = record.get("pathXYZ")
+    faces, digest = read_mesh(floor, floor_sha256)
+    surface = profile(points, faces, offset=offset, slope_adjusted=True)
+    sample = floor_sampler(faces, offset=offset, slope_adjusted=True)
+    for i, (x, y, z) in enumerate(points):
+        if abs(sample(x, z) - y) > 1e-8:
+            raise ValueError(f"replay height disagrees with floor at sample {i}")
+    # Use the actual XZ segments with all intervening support boundaries.
+    # Joining the feedback snapshots directly can cut through a crest.
+    expanded = surface["pointsXYZ"]
+    result = review(expanded, floor=floor, floor_sha256=digest, **geometry)
+    return dict(schema="rr2.terrain-replay/1", goals=expected_goals, offset=offset,
+                samples=len(points), reconstructedPoints=len(expanded),
+                passesGeometry=result["terrainModelClear"] and result["strictDistinctMarginProved"],
+                clearance=result, simulationOnly=True, navigationQualified=False, STOP=True,
+                executionEligible=False, inputSent=False, worldCollisionVerified=False,
+                scope="Supplied simulated positions and triangles only. No cylinder or live proof.")
+
+
+
 def review(points, *, floor, floor_sha256, obstacles, obstacle_sha256, terrain, terrain_sha256,
            horizontal_error=0, height_error=0):
     """Review an original or simulated track, never an interpolated substitute."""
@@ -161,3 +199,37 @@ def review(points, *, floor, floor_sha256, obstacles, obstacle_sha256, terrain, 
                 unresolvedExposedFaces=remaining, strictDistinctMarginProved=not near,
                 terrainModelClear=ok, reviewOnly=True, STOP=True, inputSent=False,
                 navigationQualified=False, executionEligible=False, worldCollisionVerified=False)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Review an offline terrain-feedback replay")
+    parser.add_argument("traces", type=Path)
+    parser.add_argument("--case", required=True)
+    parser.add_argument("--goals", required=True, type=int)
+    parser.add_argument("--offset", required=True, type=float)
+    for name in ("floor", "obstacles", "terrain"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    for name in ("mesh", "obstacle", "terrain"):
+        parser.add_argument("--" + name + "-sha256", required=True)
+    parser.add_argument("--horizontal-error", type=float, required=True)
+    parser.add_argument("--height-error", type=float, required=True)
+    args = parser.parse_args(argv)
+    try:
+        data, digest = _read_document(args.traces, MAX_CANDIDATE_BYTES)
+        if not isinstance(data, dict) or args.case not in data:
+            raise ValueError("missing replay case")
+        report = review_replay(
+            data[args.case], expected_goals=args.goals, offset=args.offset,
+            floor=args.floor, floor_sha256=args.mesh_sha256, obstacles=args.obstacles,
+            obstacle_sha256=args.obstacle_sha256, terrain=args.terrain,
+            terrain_sha256=args.terrain_sha256, horizontal_error=args.horizontal_error,
+            height_error=args.height_error)
+    except (OSError, ValueError, RecursionError, OverflowError) as exc:
+        print(f"Invalid replay: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(dict(report, case=args.case, tracesSha256=digest), indent=2))
+    return 0 if report["passesGeometry"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from scripts.waypoint_corridor import assemble, select_strict, substitute
-from scripts.waypoint_terrain_clearance import review, sweep_track
+from scripts.waypoint_terrain_clearance import review, review_replay, sweep_track
+from scripts.waypoint_surface_profile import floor_sampler
 from tests.test_waypoint_corridor import replay, route
 
 
@@ -21,6 +22,37 @@ def obj(path, triangles):
                 print("v", *vertex, file=stream)
             print("f", i*3+1, i*3+2, i*3+3, file=stream)
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class ReplayTests(unittest.TestCase):
+    def test_support_crest_is_checked_between_release_samples(self):
+        # Opposite slopes meet halfway along one pulse. The reported end
+        # heights miss the low ceiling if joined as a straight chord.
+        a, b = (0, .5, -2), (0, .5, 2)
+        mesh = [[a, b, (-2, -.5, 0)], [a, b, (2, -.5, 0)]]
+        sample = floor_sampler(mesh, offset=.06, slope_adjusted=True)
+        path = [[x, sample(x, 0), 0] for x in (-1, 1)]
+        record = dict(status="arrived", reached=2, pathXYZ=path)
+        with TemporaryDirectory() as temp:
+            floor, bodies = Path(temp)/"floor.obj", Path(temp)/"wall.obj"
+            pin = obj(floor, mesh)
+            args = dict(expected_goals=2, offset=.06, floor=floor, floor_sha256=pin,
+                        obstacles=bodies, terrain=floor, terrain_sha256=pin,
+                        horizontal_error=.01, height_error=.020326)
+            self.assertTrue(sweep_track(path, [pad(2.45)])["suppliedSurfaceMarginProved"])
+            for height, clear in ((2.45, False), (4, True)):
+                args["obstacle_sha256"] = obj(bodies, [pad(height)])
+                result = review_replay(record, **args)
+                self.assertEqual(result["passesGeometry"], clear)
+                self.assertEqual(result["reconstructedPoints"], 3)
+                self.assertFalse(result["executionEligible"])
+                self.assertTrue(result["STOP"])
+            for invalid in (dict(record, reached=1), dict(record, status="stopped")):
+                with self.assertRaisesRegex(ValueError, "completed"):
+                    review_replay(invalid, **args)
+            path[1][1] += .02
+            with self.assertRaisesRegex(ValueError, "sample 1"):
+                review_replay(record, **args)
 
 
 class TerrainClearanceTests(unittest.TestCase):
