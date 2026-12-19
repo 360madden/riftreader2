@@ -110,6 +110,26 @@ class FeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "start"):
             self.guard.trace(self.origin, self.origin, [self.origin, self.guard.goal(.1)])
 
+    def test_reject_sideways_held_sample_inside_strip_beyond_controller_limit(self):
+        # A valid start/end pair can hide a large sideways jump mid-pulse.
+        points = [self.origin, Position(.80, .06, .85), self.guard.goal(1.0)]
+        with self.assertRaisesRegex(ValueError, "cross-track"):
+            self.guard.trace(self.origin, self.guard.goal(2), points)
+
+    def test_cross_track_is_relative_to_original_leg_and_checks_travel(self):
+        start = Position(.15, .06, .25)
+        current = self.guard.goal(.25)
+        goal = self.guard.goal(2)
+        points = [current, Position(.71, .06, .84), self.guard.goal(1.0)]
+        with self.assertRaisesRegex(ValueError, "cross-track"):
+            self.guard.trace(current, goal, points, leg_start=start)
+        with self.assertRaisesRegex(ValueError, "travel"):
+            self.guard.trace(current, goal, points, max_travel=.9)
+        r = self.guard.trace(current, goal, [current, self.guard.goal(1.0)],
+                             max_travel=.9, leg_start=start)
+        self.assertAlmostEqual(r["pathXZ"], .75)
+        self.assertGreater(r["maxCrossTrack"], .08)
+
     def test_trace_checks_every_sample_and_progress_and_before_pose(self):
         a,b,c = (self.guard.goal(s) for s in (0,.3,.6))
         goal = self.guard.goal(2)

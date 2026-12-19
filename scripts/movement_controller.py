@@ -81,6 +81,19 @@ def planar_distance(a: Position, b: Position) -> float:
     return math.hypot(b.x - a.x, b.z - a.z)
 
 
+DEFAULT_MAX_CROSS_TRACK = .50
+
+
+def cross_track(start: Position, goal: Position, position: Position) -> float:
+    """Lateral distance from the leg line, also used for in-pulse samples."""
+    goal_x, goal_z = goal.x - start.x, goal.z - start.z
+    length = math.hypot(goal_x, goal_z)
+    if length == 0:
+        return planar_distance(start, position)
+    point_x, point_z = position.x - start.x, position.z - start.z
+    return abs(goal_x * point_z - goal_z * point_x) / length
+
+
 def calibrate_displacement(
     key: str,
     before: Position,
@@ -162,7 +175,7 @@ class WaypointController:
         max_elapsed_seconds: float = 12.0,
         max_total_hold_ms: int = 900,
         max_radius: float = 6.0,
-        max_cross_track: float = 0.50,
+        max_cross_track: float = DEFAULT_MAX_CROSS_TRACK,
         max_vertical_drift: float = 1.5,
         minimum_progress: float = 0.03,
         no_progress_limit: int = 2,
@@ -274,12 +287,7 @@ class WaypointController:
         self._note_arrival(self.current, released=True)
 
     def _cross_track(self, position: Position) -> float:
-        goal_x, goal_z = self.goal.x - self.start.x, self.goal.z - self.start.z
-        length = math.hypot(goal_x, goal_z)
-        if length == 0:
-            return planar_distance(self.start, position)
-        point_x, point_z = position.x - self.start.x, position.z - self.start.z
-        return abs(goal_x * point_z - goal_z * point_x) / length
+        return cross_track(self.start, self.goal, position)
 
     def _note_arrival(self, position: Position, *, released=False) -> None:
         limit = self.tolerance if released else self.approach_tolerance

@@ -7,7 +7,9 @@ controller ownership. In particular a stopped route stays stopped.
 from dataclasses import asdict
 import math
 
-from scripts.movement_controller import Calibration, MovementAction, Position, planar_distance
+from scripts.movement_controller import (
+    Calibration, DEFAULT_MAX_CROSS_TRACK, MovementAction, Position, cross_track, planar_distance,
+)
 from scripts.physical_position_terrain import compare_sample, OFFSET
 from scripts.verify_navigation_sweep import read_mesh
 from scripts.waypoint_local_corridor import review, RADIAL
@@ -98,7 +100,7 @@ class TerrainFeedback:
         return dict(maxTravel=speed*excess, extremeAlong=along, extremeLateral=lateral,
                     predictedDistance=error)
 
-    def trace(self, start, goal, points):
+    def trace(self, start, goal, points, *, leg_start=None, max_travel=None):
         """Check a released translation after the adapter verifies its receipt."""
         if not 2 <= len(points) <= 32:
             raise ValueError("expected before, optional intermediates and after")
@@ -107,6 +109,14 @@ class TerrainFeedback:
         rows = [self.check(p) for p in points]
         if math.dist(_point(points[0]), _point(start)) > 2*RADIAL:
             raise ValueError("position changed before pulse")
+        anchor = start if leg_start is None else leg_start
+        self.check(anchor)
+        deviation = max(cross_track(anchor, goal, point) for point in points)
+        if deviation > DEFAULT_MAX_CROSS_TRACK:
+            raise ValueError("intermediate cross-track violation")
+        path = math.fsum(planar_distance(a, b) for a, b in zip(points, points[1:]))
+        if max_travel is not None and path > _number(max_travel):
+            raise ValueError("sampled path exceeds modeled travel")
         origin = points[0]
         initial = planar_distance(origin, goal)
         if initial <= 2*RADIAL:
@@ -128,6 +138,6 @@ class TerrainFeedback:
         if initial - distance < .03:
             raise ValueError("insufficient observed progress")
         return dict(progress=initial-distance, overshoot=max(0., furthest-initial),
-                    sampleCount=len(rows),
+                    sampleCount=len(rows), pathXZ=path, maxCrossTrack=deviation,
                     maxLateral=max(abs(r["lateral"]) for r in rows),
                     maxHeightBound=max(r["heightBound"] for r in rows))
