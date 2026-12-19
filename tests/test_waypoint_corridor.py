@@ -8,7 +8,7 @@ from unittest.mock import patch
 from scripts import physical_waypoints as app
 from scripts.verify_navigation_sweep import sweep
 from scripts.movement_controller import Position
-from scripts.waypoint_corridor import assemble
+from scripts.waypoint_corridor import assemble, compare_surfaces
 from tests.test_waypoint_long_routes import Clock, SimStop, WestModel
 
 
@@ -92,6 +92,20 @@ class CorridorTests(unittest.TestCase):
                 assemble(doc)
         with self.assertRaises(ValueError):
             assemble(dict(route(), executionEligible=True))
+
+    def test_overlapping_floor_and_obstacle_exports_keep_raw_hits(self):
+        deck = [(0, 0, 0), (2, 0, 0), (0, 0, 2)]
+        lip = [(x, y-.15, z) for x, y, z in deck]
+        path = [[0, .055, .5], [1, .055, .5]]
+        report = compare_surfaces(path, [deck], [deck[::-1], lip])
+        self.assertEqual(report["repeatedFloorFaces"], [0])
+        self.assertEqual(report["raw"]["firstUnresolved"]["face"], 0)
+        other = report["distinctOnlyDiagnostic"]
+        self.assertEqual(other["weakestBound"]["face"], 1)
+        self.assertEqual(other["firstUnresolved"]["face"], 1)
+        self.assertAlmostEqual(other["approximateLowerBound"], .205, places=6)
+        self.assertFalse(other["suppliedSurfaceMarginProved"])
+        self.assertIsNone(compare_surfaces(path, [deck], [deck])["distinctOnlyDiagnostic"])
 
     def test_pillar_detour_and_buried_lip(self):
         # Placement 223 body 192, pillar faces 90 and 94, then lip 218.

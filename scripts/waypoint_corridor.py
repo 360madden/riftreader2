@@ -15,10 +15,12 @@ import re
 import sys
 
 if __package__:
+    from .verify_navigation_sweep import sweep
     from .waypoint_limits import MAX_ROUTE_DISTANCE, MAX_WAYPOINTS
     from .waypoint_navigation_candidate import _read_document, _xyz, MAX_CANDIDATE_BYTES
     from .waypoint_surface_profile import profile, read_mesh
 else:
+    from verify_navigation_sweep import sweep
     from waypoint_limits import MAX_ROUTE_DISTANCE, MAX_WAYPOINTS
     from waypoint_navigation_candidate import _read_document, _xyz, MAX_CANDIDATE_BYTES
     from waypoint_surface_profile import profile, read_mesh
@@ -69,24 +71,58 @@ def assemble(document):
                 continuousRecording=False, worldCollisionVerified=False)
 
 
+def compare_surfaces(points, floor, obstacles):
+    """Report support faces repeated in obstacle crops without hiding raw hits.
+
+    The same bridge deck can appear in a structure export and in the floor.
+    Only equal triples of parsed XYZ vertices count, in any winding. Keep
+    even deeply buried but distinct faces in the second diagnostic.
+    """
+    keys = {tuple(sorted(face)) for face in floor}
+    repeated, other = [], []
+    for index, face in enumerate(obstacles):
+        (repeated if tuple(sorted(face)) in keys else other).append(index)
+
+    raw = sweep(points, obstacles)
+    distinct = None
+    if other:
+        distinct = sweep(points, [obstacles[i] for i in other])
+        # Remap diagnostic indices to the original OBJ for comparison.
+        for key in ("firstUnresolved", "weakestBound"):
+            if distinct[key] is not None:
+                distinct[key]["face"] = other[distinct[key]["face"]]
+    return dict(raw=raw, repeatedFloorFaces=repeated, distinctOnlyDiagnostic=distinct)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("corridor", type=Path)
     parser.add_argument("--floor", type=Path, help="single-level terrain and support OBJ")
     parser.add_argument("--mesh-sha256")
     parser.add_argument("--offset", type=float, help="model foot height above supplied floor")
+    parser.add_argument("--obstacles", type=Path, help="optional obstacle OBJ to compare with the floor")
+    parser.add_argument("--obstacle-sha256")
     args = parser.parse_args(argv)
     try:
         doc, digest = _read_document(args.corridor, MAX_CANDIDATE_BYTES)
         result = assemble(doc)
         result["corridorSha256"] = digest
         opts = (args.floor, args.mesh_sha256, args.offset)
-        if any(x is not None for x in opts):
+        compare = args.obstacles is not None or args.obstacle_sha256 is not None
+        if compare or any(x is not None for x in opts):
             if any(x is None for x in opts):
                 raise ValueError("supply floor, mesh SHA256 and offset together")
             faces, mesh_hash = read_mesh(args.floor, args.mesh_sha256)
             result["floor"] = dict(profile(result["pointsXYZ"], faces, offset=args.offset),
                                    geometrySha256=mesh_hash)
+            if compare:
+                if not args.obstacles or not args.obstacle_sha256:
+                    raise ValueError("supply both obstacle file and digest")
+                objects, pin = read_mesh(args.obstacles, args.obstacle_sha256)
+                result["obstacles"] = dict(
+                    geometrySha256=pin,
+                    original=compare_surfaces(result["pointsXYZ"], faces, objects),
+                    projected=compare_surfaces(result["floor"]["pointsXYZ"], faces, objects))
     except (OSError, ValueError, RecursionError, OverflowError) as error:
         print(f"Invalid corridor: {error}", file=sys.stderr)
         return 2
