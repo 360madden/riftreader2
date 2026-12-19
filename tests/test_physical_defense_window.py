@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import StringIO
+from itertools import combinations
 from pathlib import Path
 import tempfile
 import unittest
@@ -47,7 +48,7 @@ def native(sent=False):
 
 
 class DefenseWindowTests(unittest.TestCase):
-    def test_packed_cli_reaches_only_the_requested_wire_mode(self):
+    def test_coverage_cli_reaches_only_the_requested_wire_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = Path(tmp)/"binding"
             session.write_text(NONCE, encoding="ascii")
@@ -62,17 +63,20 @@ class DefenseWindowTests(unittest.TestCase):
                     patch.object(window.DefenseWindow, "__enter__") as enter, \
                     patch.object(window.DefenseWindow, "__exit__", return_value=False), redirect_stdout(StringIO()):
                 enter.return_value.monitor.return_value = dict(action="watch", hazardous=False)
-                for flags, packed in (([], {}), (["--packed-coverage"], {"packed": True})):
+                for flags, options in (([], {}), (["--packed-coverage"], {"packed": True}),
+                                       (["--publisher-ring"], {"ring": True})):
                     self.assertEqual(window.main(args+flags), 0)
                     reader.assert_called_with(WIRE_TARGET, NONCE, PLAYER, None, coverage_sha256=None,
-                                              local_1182=False, compact=False, **packed)
+                                              local_1182=False, compact=False, **options)
 
-    def test_packed_cli_excludes_compact_and_hinted_coverage(self):
-        args = ["--target", "unused", "--review-dir", "unused", "--capture", "--packed-coverage"]
+    def test_coverage_modes_are_exclusive(self):
+        args = ["--target", "unused", "--review-dir", "unused", "--capture"]
+        modes = (["--compact-coverage"], ["--coverage-sha256", "A"*64],
+                 ["--packed-coverage"], ["--publisher-ring"])
         with patch.object(window, "_load", side_effect=AssertionError("must fail during parsing")):
-            for other in (["--compact-coverage"], ["--coverage-sha256", "A"*64]):
-                with self.subTest(flags=other), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
-                    window.main(args+other)
+            for first, second in combinations(modes, 2):
+                with self.subTest(flags=first+second), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                    window.main(args+first+second)
                 self.assertEqual(error.exception.code, 2)
 
     def test_foreground_review_binds_exact_epoch_identity_digest_and_input(self):

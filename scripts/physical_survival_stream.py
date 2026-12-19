@@ -77,14 +77,18 @@ def _valid(value):
 class SurvivalStream:
     def __init__(self, target, session_id, player_id, start_address=None, *,
                  on_hazard=None, on_failure=None, allow_sparse=False, coverage_sha256=None,
-                 local_1182=False, compact=False, packed=False):
+                 local_1182=False, compact=False, packed=False, ring=False):
         _require(type(allow_sparse) is bool, "invalid-sparse-option")
+        _require(type(ring) is bool and (not ring or compact is False and packed is False
+                 and coverage_sha256 is None and start_address is None), "invalid-ring-option")
         _require(type(packed) is bool and (not packed or compact is False
                  and coverage_sha256 is None and start_address is None), "invalid-packed-option")
         self._allow_sparse = allow_sparse
         options = dict(coverage_sha256=coverage_sha256, local_1182=local_1182, compact=compact)
         if packed:
             options["packed"] = True
+        if ring:
+            options["ring"] = True
         self._reader = SurvivalWire(target, session_id, player_id, start_address, **options)
         self._watch = CombatWatch(target, session_id, player_id)
         # Replay delivered generations independently, so a receipt arriving

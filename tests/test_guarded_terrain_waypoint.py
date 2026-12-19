@@ -1,5 +1,8 @@
 """Offline checks of the bounded local waypoint wrapper."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import time
 import unittest
@@ -14,6 +17,35 @@ def pose(x=0, z=0, heading=0, delay=0, source="position-b"):
 
 
 class GuardedTerrainTests(unittest.TestCase):
+    def test_publisher_ring_only_changes_requested_survival_source(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        session = root/"binding"
+        session.write_text("test", encoding="ascii")
+        args = ["--target", "unused", "--session-file", str(session), "--unit-key", "42",
+                "--max-health", "100", "--zone-id", guarded.checkpoint.ZONE, "--basis-sha256", "A"*64,
+                "--review-dir", str(root), "--reviewed-image-sha256", "B"*64, "--output-dir", str(root),
+                "--next-watch-root", str(root), "--approach", "--local-identity-1182"]
+        target = dict(hostName="LEGION", processId=123)
+        adapter = NS(target=target, basis_sha="A"*64, unit_key="42")
+        with patch.object(guarded, "_load", return_value=target), \
+                patch.object(guarded, "GuardedAdapter", return_value=adapter), \
+                patch.object(guarded, "verified_review"), patch.object(guarded, "_watch_veto"), \
+                patch.object(guarded.physical_rift, "_native_reader_path", return_value=root/"reader"), \
+                patch.object(guarded, "DefenseWindow") as window, \
+                patch.object(guarded, "run_stage", return_value={}), redirect_stdout(StringIO()):
+            window.return_value.__enter__.return_value.stream.hazardous = False
+            self.assertEqual(guarded.main(args), 0)
+            defaults = window.call_args.kwargs
+            self.assertNotIn("ring", defaults)
+            self.assertFalse(defaults["defend"])
+            self.assertTrue(defaults["local_1182"])
+            self.assertEqual(guarded.main(args+["--publisher-ring"]), 0)
+            self.assertEqual(window.call_args.kwargs, dict(defaults, ring=True))
+            for flags in (["--compact-coverage"], ["--packed-coverage"], ["--coverage-sha256", "A"*64]):
+                with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    guarded.main(args+["--publisher-ring"]+flags)
+            self.assertEqual(window.call_count, 2)
+
     def test_lane_adjustment_only_changes_first_turn_and_rechecks_feedback(self):
         for lane, expected in [(None, 35), (100., 27)]:
             adapter, stop = Mock(basis_reused=False), Mock()

@@ -1,5 +1,5 @@
 """Offline movement readiness tests. No RIFT, window or reader access."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import hashlib
 from io import StringIO
@@ -203,6 +203,37 @@ class ReadinessTests(unittest.TestCase):
         self.wire.assert_called_once_with(self.target, watch.NONCE, watch.PLAYER, packed=True, local_1182=True)
         self.assertEqual(result["survival"]["samples"], 3)
         self.assertFalse(result["inputSent"] or result["executionEligible"])
+
+    def test_publisher_ring_requires_binding_and_three_frames(self):
+        self.args.append("--publisher-ring")
+        self.assertEqual(self.run_check(2)["reason"], "publisher-ring-requires-survival")
+        self.select.assert_not_called()
+        self.combined()
+        result = self.run_check(0)
+        self.wire.assert_called_once_with(self.target, watch.NONCE, watch.PLAYER, ring=True, local_1182=True)
+        self.assertEqual(result["survival"]["samples"], 3)
+        self.assertFalse(result["navigationQualified"])
+
+    def test_ring_conflicts_are_rejected_before_inspection(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            readiness.main(self.args+["--publisher-ring", "--packed-coverage"])
+        with self.assertRaisesRegex(ValueError, "mixed-survival-coverage"):
+            readiness.inspect("SIM", 44888, ring=True, packed_coverage=True, survival_session_file="unused")
+        with self.assertRaisesRegex(ValueError, "publisher-ring-requires-survival"):
+            readiness.inspect("SIM", 44888, ring=1)
+        self.select.assert_not_called()
+
+    def test_ring_change_blocks_without_fallback_and_only_exposes_public_code(self):
+        self.combined()
+        self.args.append("--publisher-ring")
+        self.feed.snapshot = Mock(side_effect=ValueError("survival-wire-ring-changed"))
+        result = self.run_check(1)
+        self.wire.assert_called_once_with(self.target, watch.NONCE, watch.PLAYER, ring=True, local_1182=True)
+        self.feed.snapshot.assert_called_once()
+        self.assertEqual(result["survival"]["failure"],
+                         dict(stage="sample", attemptedSample=1, code="survival-wire-ring-changed"))
+        private = ValueError("survival-wire-ring-changed-" + watch.NONCE)
+        self.assertEqual(readiness._failure(private, "sample")["code"], "unclassified-source-failure")
 
     def test_combined_sparse_and_recent_history_are_not_confirmed_death_or_new_damage(self):
         def change(f):

@@ -257,11 +257,12 @@ class _NativeWindow:
 class DefenseWindow:
     """One foreground owner. Process movement synchronously through the same owner."""
     def __init__(self, target, session_id, key, maximum, root, reader, review, *, defend=False,
-                 coverage_sha256=None, local_1182=False, compact=False, packed=False):
+                 coverage_sha256=None, local_1182=False, compact=False, packed=False, ring=False):
         self.target, self.key, self.maximum = dict(target), key, maximum
         self.root, self.reader, self.review = root, Path(reader), review
         self.session_id = session_id
         self.player_id = f"u{key:016X}"
+        _check(type(ring) is bool, "invalid-ring-option")
         _check(type(defend) is bool and type(key) is int and 0 < key < 2**64 and type(maximum) is int
                and maximum > 0 and self.reader.is_file(), "invalid-configuration")
         self.defend = defend
@@ -275,8 +276,8 @@ class DefenseWindow:
         self._used = False
         self.stream = SurvivalStream(target, session_id, self.player_id, allow_sparse=True,
                                      coverage_sha256=coverage_sha256, local_1182=local_1182, compact=compact,
-                                     packed=packed,
-                                     on_hazard=self.stop.release_motion, on_failure=self.stop.set)
+                                     packed=packed, on_hazard=self.stop.release_motion, on_failure=self.stop.set,
+                                     **({"ring": True} if ring else {}))
 
     def _identify(self):
         host, pid = self.target["hostName"], self.target["processId"]
@@ -453,6 +454,7 @@ def main(argv=None):
     coverage.add_argument("--coverage-sha256", help="Matched four-band survival scope hint")
     coverage.add_argument("--compact-coverage", action="store_true", help="Use up to eight fixed 8 MiB bands")
     coverage.add_argument("--packed-coverage", action="store_true", help="Use fixed 1 MiB chunks within 64 MiB")
+    coverage.add_argument("--publisher-ring", action="store_true", help="Require the RR2Casting publisher ring")
     parser.add_argument("--unit-key", type=int)
     parser.add_argument("--max-health", type=int)
     parser.add_argument("--native-reader", type=Path)
@@ -482,7 +484,7 @@ def main(argv=None):
         with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
                            args.native_reader.absolute(), review, defend=args.defend,
                            coverage_sha256=args.coverage_sha256, compact=args.compact_coverage,
-                           packed=args.packed_coverage) as controller:
+                           packed=args.packed_coverage, **({"ring": True} if args.publisher_ring else {})) as controller:
             result = controller.monitor(args.seconds)
         print(json.dumps(dict(status="ended", **result, STOP=True, automaticResume=False)))
         return 0 if result["action"] == "watch" and not result["hazardous"] else 3

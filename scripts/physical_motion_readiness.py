@@ -41,6 +41,9 @@ _FAILURES = {
     "survival-wire-matching-frame-unavailable", "survival-wire-player-or-frame-unavailable",
     "survival-wire-missing-or-ambiguous-scope", "survival-wire-scope-budget-exceeded",
     "survival-wire-incomplete-packed-survey", "survival-wire-incomplete-compact-survey",
+    "survival-wire-ring-source-unavailable", "survival-wire-ring-ambiguous", "survival-wire-ring-layout",
+    "survival-wire-ring-frame", "survival-wire-ring-sequence", "survival-wire-ring-changed",
+    "survival-wire-ring-unstable", "survival-wire-ring-discovery",
     "survival-wire-lost-discovery-frame", "survival-wire-invalid-discovered-scope",
     "survival-wire-marker-budget-exceeded", "survival-wire-short-read",
     "survival-wire-marker-changed", "survival-wire-wire-changed",
@@ -177,7 +180,7 @@ def _sample_survival(source, watch, player, key, maximum, summary, blockers):
     summary["state"] = "advancing"
 
 
-def _combined(selection, output, reader, path, unit_key, maximum, *, packed=False):
+def _combined(selection, output, reader, path, unit_key, maximum, *, packed=False, ring=False):
     summary = dict(state="unavailable", samples=0)
     blockers = set()
     errors = (ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
@@ -194,7 +197,7 @@ def _combined(selection, output, reader, path, unit_key, maximum, *, packed=Fals
             session = raw.decode("ascii").strip()
             target = selection["target"]
             watch = CombatWatch(target, session, key)
-            coverage = {"packed": True} if packed else {"compact": True}
+            coverage = {"ring": True} if ring else {"packed": True} if packed else {"compact": True}
             source = _Source(stack.enter_context(SurvivalWire(target, session, key, local_1182=True, **coverage)))
         except errors as exc:
             # No paths, addresses, identifiers or wire data from exceptions.
@@ -220,8 +223,12 @@ def _combined(selection, output, reader, path, unit_key, maximum, *, packed=Fals
 
 
 def inspect(expected_host, physical_pid, output=None, native_reader=None, *,
-            survival_session_file=None, unit_key=None, max_health=None, packed_coverage=False):
+            survival_session_file=None, unit_key=None, max_health=None, packed_coverage=False, ring=False):
     combined = survival_session_file is not None
+    if type(ring) is not bool or (ring and not combined):
+        raise ValueError("publisher-ring-requires-survival")
+    if ring and packed_coverage:
+        raise ValueError("mixed-survival-coverage")
     if type(packed_coverage) is not bool or (packed_coverage and not combined):
         raise ValueError("packed-coverage-requires-survival")
     if combined:
@@ -248,7 +255,7 @@ def inspect(expected_host, physical_pid, output=None, native_reader=None, *,
     before = _window(target, reader)
     if combined:
         player, survival, issues = _combined(selection, output, reader, survival_session_file, unit_key,
-                                              max_health, packed=packed_coverage)
+                                              max_health, packed=packed_coverage, **({"ring": True} if ring else {}))
     else:
         player = _position(selection, output, reader)
     current = physical.select_physical(expected_host, physical_pid)
@@ -278,7 +285,10 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, help="fresh raw position file, relative to the RR2 root")
     parser.add_argument("--native-reader", type=Path, help="published local reader executable")
     parser.add_argument("--survival-session-file", type=Path, help="Also check three advancing build 1182 frames")
-    parser.add_argument("--packed-coverage", action="store_true", help="Use fixed 1 MiB survival bands")
+    coverage = parser.add_mutually_exclusive_group()
+    coverage.add_argument("--packed-coverage", action="store_true", help="Use fixed 1 MiB survival bands")
+    coverage.add_argument("--publisher-ring", dest="ring", action="store_true", default=argparse.SUPPRESS,
+                          help="Require the RR2Casting publisher ring")
     parser.add_argument("--unit-key", type=int, help="Expected decimal player key for the survival check")
     parser.add_argument("--max-health", type=int, help="Expected maximum HP for the survival check")
     try:

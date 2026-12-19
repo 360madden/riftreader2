@@ -278,6 +278,25 @@ class StreamTests(unittest.TestCase):
                 self.make(self.nonce, **options)
         self.assertEqual(self.reader.call_count, 1)
 
+    def test_ring_keeps_identity_checks_and_stops_on_skipped_generation(self):
+        self.s = self.make(self.nonce, ring=True, local_1182=True)
+        self.feed.closing = self.s._closing
+        self.reader.assert_called_with(TARGET, self.nonce, PLAYER, None, coverage_sha256=None,
+                                       local_1182=True, compact=False, ring=True)
+        with self.assertRaisesRegex(stream.StreamError, "gap"), self.s:
+            self.s.require_current(self.fresh())
+            self.read(sample(4, 10.04))
+        self.assertTrue(self.s.hazardous)
+        self.assertEqual(len(self.failures), 1)
+
+    def test_ring_excludes_every_other_coverage_mode(self):
+        for options in (dict(ring=0), dict(ring=1), dict(ring=None), dict(ring=True, compact=True),
+                        dict(ring=True, packed=True), dict(ring=True, coverage_sha256="A"*64),
+                        dict(ring=True, start_address=0x2000000)):
+            with self.subTest(options=options), self.assertRaisesRegex(stream.StreamError, "invalid-ring-option"):
+                self.make(self.nonce, **options)
+        self.assertEqual(self.reader.call_count, 1)
+
     def test_sparse_is_explicit_and_unknown_by_default(self):
         with self.assertRaisesRegex(stream.StreamError, "invalid-sparse-option"):
             self.make(self.nonce, allow_sparse=1)
