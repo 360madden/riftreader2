@@ -1,0 +1,94 @@
+"""Offline LEGION terrain replay. Opt in from the repository root in PowerShell.
+
+$env:RR2_TEST_WATCH_REACQUIRE = "1"
+python -B -m unittest tests.test_waypoint_watch_reacquire_retained
+"""
+from dataclasses import replace
+from functools import lru_cache
+import math
+import os
+from pathlib import Path
+import unittest
+
+from scripts import waypoint_bridge_course as course, waypoint_watch_checkpoint as cp, waypoint_wide_seam as wide
+from scripts.movement_controller import Position
+from scripts.waypoint_heading import heading_error
+
+
+ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
+
+
+def aim(start, goal, dx=0., dz=0.):
+    return math.degrees(math.atan2(goal.x-(start.x+dx), goal.z-(start.z+dz)))
+
+
+@unittest.skipUnless(os.environ.get("RR2_TEST_WATCH_REACQUIRE") == "1", "opt in with RR2_TEST_WATCH_REACQUIRE=1")
+@unittest.skipUnless((ROOT/"watch-01/index.json").is_file() and (ROOT/wide.FLOOR).is_file(),
+                     "LEGION western bypass archive unavailable")
+class RetainedTests(unittest.TestCase):
+    def _walk(self, start, goal, guard, height, bearing, case):
+        # Turns leave XZ fixed. The alternating preflight and run_leg reads use
+        # opposite offsets, so we can check both aims without the controller's choice.
+        dx, dz = (0., .01) if case.z_axis else (.01, 0.)
+        targets = [aim(start, goal, dx*p, dz*p) for p in (case.phase, -case.phase)]
+        releases = []
+
+        def check_release(lane, actual, observed):
+            self.assertIs(lane, guard)
+            # Recover the signed read phase from Y. Undo the W yaw and the
+            # sign flip between the pre-W and post-W bearing errors (+/- .1*p).
+            phase = (observed.position.y-actual.y)/case.y_bias
+            self.assertAlmostEqual(abs(phase), abs(case.phase))
+            before = observed.bearing-case.yaw-.2*phase
+            for target in targets:
+                self.assertLessEqual(abs(heading_error(target, before)), 4.)
+            releases.append(observed.acquired)
+
+        result = course.replay.approach_trial([(start, goal, guard)], bearing, case, foot_height=height,
+                                              on_release=check_release, reacquire=True)
+        self.assertTrue(result["STOP"] and result["simulationOnly"])
+        self.assertFalse(result["inputSent"] or result["executionEligible"] or result["worldCollisionVerified"])
+        self.assertIsNone(result["stopReason"])
+        self.assertEqual(result["completed"], 1)
+        self.assertLessEqual(len(result["turns"]), 2)
+        self.assertLessEqual(result["maximumPulses"], 5)
+        self.assertTrue(releases)
+        self.assertEqual(len(releases), result["keys"].count("w"))
+        self.assertTrue(all(a < b for a, b in zip(releases, releases[1:])))
+        return Position(*result["finalXYZ"])
+
+    def test_interrupted_west_bypass_reaches_only_the_next_anchor_or_bridge_stop(self):
+        rows = cp.checkpoints(ROOT, west_bypass=True)
+        self.assertEqual(len(rows), 36)
+        height = course._tangent_feedback(0)
+        cases = [replace(case, phase=case.phase*.45) for case in course.replay.CASES]
+        poses = anchors = stops = 0
+        for i, row in enumerate(rows, 1):
+            origin, goal = Position(*row["origin"]), Position(*row["goalXYZ"])
+            guard, details = cp.select(ROOT, origin, west_bypass=True)
+            self.assertEqual(details, cp.confirm(row, guard, west_bypass=True))
+            guard.forward_limit = details["maximumForwardMs"]
+            guard.split_long_turns = True
+            guard.check = lru_cache(maxsize=4096)(guard.check)
+            guard.sample = lru_cache(maxsize=4096)(guard.sample)
+            for along in (.32, guard.length/2, guard.length-.32):
+                for side in (-.28, 0., .28):
+                    x = origin.x+guard.s*along+guard.c*side
+                    z = origin.z+guard.c*along-guard.s*side
+                    start = Position(x, height(guard, x, z), z)
+                    self.assertEqual(cp.reacquire(rows, start), (row, True))
+                    guard.check(start)
+                    poses += 1
+                    for offset in (0, 90, 180, -90):
+                        bearing = heading_error(aim(start, goal)+offset, 0)
+                        for case in cases:
+                            with self.subTest(leg=i, along=along, side=side, offset=offset, case=case.name):
+                                end = self._walk(start, goal, guard, height, bearing, case)
+                                if i < len(rows):
+                                    self.assertEqual(cp.reacquire(rows, end), (rows[i], False))
+                                    anchors += 1
+                                else:
+                                    with self.assertRaisesRegex(ValueError, "end of Watch approach, bridge stopped"):
+                                        cp.reacquire(rows, end)
+                                    stops += 1
+        self.assertEqual((poses, anchors, stops), (324, 15120, 432))
