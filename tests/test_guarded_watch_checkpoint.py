@@ -77,11 +77,67 @@ class CheckpointStageTests(unittest.TestCase):
         self.gate.idle.assert_not_called()
         self.adapter.pulse.assert_not_called()
 
+    def test_reacquire_selects_one_wholly_inside_anchor_and_rechecks_every_pose(self):
+        self.midlane(.28)
+        result = self.run_one(watch_reacquire=True)
+        start = json.loads((self.root/"start.json").read_bytes())
+        self.assertIs(start["watchReacquire"], True)
+        self.assertNotIn("watchInterior", start)
+        self.assertTrue(start["positionInterlock"])
+        self.assertEqual(result["watchAnchor"], start["watchAnchor"])
+        self.assertEqual(start["watchAnchor"]["luaPosition"], dict(x=0., y=10., z=.28))
+        self.assertEqual(start["watchAnchor"]["luaSequence"], 23)
+        self.assertEqual(result["approach"]["action"], "walk")
+        self.assertFalse(result["inputSent"])
+        self.gate.watch_entry(stage.wp.Position(0., 10., .285))
+        # 0.295 agrees to .02 but its disk no longer fits within the anchor.
+        with self.assertRaises(ValueError):
+            self.gate.watch_entry(stage.wp.Position(0., 10., .295))
+        with self.assertRaisesRegex(stage.DefenseError, "anchor-moved"):
+            self.gate.watch_entry(stage.wp.Position(0., 10., .25))
+        self.adapter.pulse.assert_not_called()
+
+    def test_reacquire_uses_the_remaining_lane_when_strictly_inside(self):
+        self.midlane(1.1)
+        result = self.run_one(watch_reacquire=True)
+        self.assertIs(result["watchReacquire"], True)
+        self.assertNotIn("watchAnchor", result)
+        self.assertAlmostEqual(result["watchInterior"]["nativeProjection"]["remaining"], .9)
+        self.assertEqual(result["approach"]["station"], dict(x=0., y=10., z=2.))
+        self.assertIs(result["inputSent"], False)
+        self.adapter.pulse.assert_not_called()
+
+    def test_reacquire_requires_a_unique_current_pose_and_two_consistent_native_reads(self):
+        for z in (.291778, .305, .31, 1.7, 1.999, 2.4):
+            self.midlane(z)
+            with self.subTest(z=z), self.assertRaises(ValueError):
+                self.run_one(watch_reacquire=True)
+        self.read.assert_not_called()
+        for z, bad in ((.289, .291), (.32, .309)):
+            for index in (0, 1):
+                self.midlane(z)
+                pair = list(self.read.return_value)
+                pair[index] = stage.wp.Snapshot(stage.wp.Position(0., 10., bad), 0., 1., "other")
+                self.read.return_value = tuple(pair)
+                with self.subTest(z=z, index=index), self.assertRaises(ValueError):
+                    self.run_one(watch_reacquire=True)
+        self.assertFalse((self.root/"start.json").exists())
+        self.gate.idle.assert_not_called()
+        self.adapter.pulse.assert_not_called()
+
+    def test_reacquire_requires_an_explicit_new_watch_selection(self):
+        for root, choice, inside in ((None, True, False), (self.root, 1, False), (self.root, True, True)):
+            with self.subTest(choice=choice), self.assertRaisesRegex(stage.DefenseError, "invalid-watch-reacquire"):
+                stage.run_stage(self.adapter, self.window, None, cp.ZONE, approach=True, next_watch_root=root,
+                                watch_reacquire=choice, watch_interior=inside)
+        self.build.assert_not_called()
+        self.read.assert_not_called()
+
     def test_detour_option_reaches_both_interior_rechecks_and_saved_decision(self):
         self.midlane()
         with patch.object(cp, "DETOUR_MODELS", (cp.route.model_digest(self.lane.model),)):
             result = self.run_one(watch_interior=True, seam_detour=True)
-        cp.checkpoints.assert_called_with(self.root, seam_detour=True, west_bypass=False)
+        cp.checkpoints.assert_any_call(self.root, seam_detour=True, west_bypass=False)
         self.assertEqual(cp.checkpoints.call_count, 2)
         record = json.loads((self.root/"start.json").read_bytes())
         self.assertIs(record["watchCheckpoint"]["seamDetour"], True)
@@ -240,6 +296,9 @@ class CheckpointStageTests(unittest.TestCase):
                 " --basis-sha256 b --review-dir r --reviewed-image-sha256 i --output-dir o").split()
         with patch.object(stage, "_load", side_effect=AssertionError), redirect_stderr(StringIO()):
             for extra in ("--approach", "--next-watch-root r --turn-to 0",
+                          "--next-watch-root r --approach --watch-reacquire --watch-interior",
+                          "--watch-reacquire --approach --floor f --origin 0 1 2 --reference p s "
+                          "--lane-bearing 0 --lane-length 2",
                           "--next-watch-root r --approach --seam-detour --west-bypass",
                           "--west-bypass --approach --floor f --origin 0 1 2 --reference p s "
                           "--lane-bearing 0 --lane-length 2",

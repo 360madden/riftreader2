@@ -304,27 +304,38 @@ def _goal(adapter, start, goal, angle):
     adapter.desired = angle
 
 
-def _interior_entry(rows, point, terrain, selected, *, seam_detour=False, west_bypass=False):
-    """All pre-input observations must identify the same interior and player pose."""
-    row = checkpoint.locate(rows, point, interior=True)
-    _check(checkpoint.confirm(row, terrain, seam_detour=seam_detour, west_bypass=west_bypass) == selected,
-           "changed-interior-guide")
+def _watch_entry(rows, point, terrain, selected, *, interior, reacquire, **variant):
+    """Require one guide and the same entry type across all pre-input observations."""
+    def match(position):
+        if reacquire:
+            row, inside = checkpoint.reacquire(rows, position)
+            _check(inside is interior, "changed-watch-entry-kind")
+            return row
+        return checkpoint.locate(rows, position, interior=True)
+
+    row = match(point)
+    _check(checkpoint.confirm(row, terrain, **variant) == selected, "changed-interior-guide")
 
     def verify(position):
-        _check(wp.spatial_distance(position, point) <= .02, "watch-interior-moved")
-        _check(checkpoint.locate(rows, position, interior=True) == row, "changed-interior-guide")
+        _check(wp.spatial_distance(position, point) <= .02,
+               "watch-interior-moved" if interior else "watch-anchor-moved")
+        _check(match(position) == row, "changed-watch-guide")
         terrain.check(position)
-        return checkpoint.interior_projection(row, position)
+        if interior:
+            return checkpoint.interior_projection(row, position)
     return verify
 
 
 def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lane=False, approach=False,
-              next_watch_root=None, watch_interior=False, seam_detour=False, west_bypass=False):
+              next_watch_root=None, watch_interior=False, seam_detour=False, west_bypass=False,
+              watch_reacquire=False):
     """Run one stage under a current authorization. Arrival never starts another."""
     _check(type(approach) is bool and (not approach or (goal is None and angle is None)), "mixed-approach")
     _check(type(damp_lane) is bool and (not damp_lane or goal is not None or approach), "lane-requires-station")
     _check(type(watch_interior) is bool and (not watch_interior or next_watch_root is not None),
            "invalid-watch-interior")
+    _check(type(watch_reacquire) is bool and
+           (not watch_reacquire or (next_watch_root is not None and not watch_interior)), "invalid-watch-reacquire")
     _check(type(seam_detour) is bool and (not seam_detour or next_watch_root is not None),
            "invalid-seam-detour")
     _check(type(west_bypass) is bool and (not west_bypass or (next_watch_root is not None and not seam_detour)),
@@ -345,26 +356,35 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         if next_watch_root is not None:
             # Select once from this window's own addon observation. Recheck
             # both native poses on the reconstructed terrain before any pulse.
+            variant = dict(seam_detour=seam_detour, west_bypass=west_bypass)
+            if watch_reacquire or watch_interior:
+                rows = gate.observe_during(checkpoint.checkpoints, next_watch_root, **variant)
             gate.require_reviewed_row()
             selected_at = time.monotonic()
             frame = window.last.frame
             point = _lua_position(frame, window.key)
-            variant = dict(seam_detour=seam_detour, west_bypass=west_bypass)
+            if watch_reacquire:
+                _, watch_interior = checkpoint.reacquire(rows, point)
+                details["watchReacquire"] = True
             terrain, details["watchCheckpoint"] = gate.observe_during(
                 checkpoint.select, next_watch_root, point, interior=watch_interior, **variant)
             selected = details["watchCheckpoint"]
             for field, enabled in (("seamDetour", seam_detour), ("westBypass", west_bypass)):
                 _check(selected.get(field) is True if enabled else field not in selected, "changed-seam-choice")
-            if watch_interior:
-                rows = gate.observe_during(checkpoint.checkpoints, next_watch_root, **variant)
-                gate.watch_entry = _interior_entry(rows, point, terrain, selected, **variant)
-                details["watchInterior"] = dict(luaPosition=asdict(point), luaSequence=frame["sequence"],
-                                                luaSelectedAt=selected_at)
+            if watch_interior or watch_reacquire:
+                gate.watch_entry = _watch_entry(rows, point, terrain, selected, interior=watch_interior,
+                                               reacquire=watch_reacquire, **variant)
+                claim = "watchInterior" if watch_interior else "watchAnchor"
+                details[claim] = dict(luaPosition=asdict(point), luaSequence=frame["sequence"],
+                                      luaSelectedAt=selected_at)
         adapter.attach(gate, terrain)
         first, start = wp.read_stationary_pair(adapter, gate)
         _verify_player(start, window.last.frame, window.key)
-        if watch_interior:
-            details["watchInterior"]["nativeProjection"] = gate.watch_entry(start.position)
+        if watch_interior or watch_reacquire:
+            gate.watch_entry(first.position)
+            projection = gate.watch_entry(start.position)
+            if watch_interior:
+                details["watchInterior"]["nativeProjection"] = projection
         else:
             _check(wp.planar_distance(start.position, terrain.origin) <= .30, "unexpected-start")
         adapter.forward_limit = grade_pulse_limit(terrain.model) if approach else 150
@@ -449,9 +469,13 @@ def main(argv=None):
     source.add_argument("--next-watch-root", type=Path,
                         help="With --approach, match one fresh LEGION position to a surveyed lane. "
                              "Omit all manual lane arguments. Stops before bridge.")
-    parser.add_argument("--watch-interior", action="store_true",
-                        help="Start a new reviewed Watch stage strictly inside one surveyed approach lane "
-                             "after an interruption. Requires --next-watch-root and --approach.")
+    entry = parser.add_mutually_exclusive_group()
+    entry.add_argument("--watch-interior", action="store_true",
+                       help="Start a new reviewed Watch stage strictly inside one surveyed approach lane "
+                            "after an interruption. Requires --next-watch-root and --approach.")
+    entry.add_argument("--watch-reacquire", action="store_true",
+                       help="For one new reviewed approach stage, match a fresh pose to either a single "
+                            "checkpoint or a single lane interior. Never resume a previous run.")
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--seam-detour", action="store_true",
                          help="With --next-watch-root, skirt the steep seam. Separate turns of 100 ms or more.")
@@ -480,6 +504,8 @@ def main(argv=None):
     if args.next_watch_root is None:
         if args.watch_interior:
             parser.error("--watch-interior requires --next-watch-root")
+        if args.watch_reacquire:
+            parser.error("--watch-reacquire requires --next-watch-root")
         if args.seam_detour:
             parser.error("--seam-detour requires --next-watch-root")
         if args.west_bypass:
@@ -514,7 +540,8 @@ def main(argv=None):
             result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to,
                                damp_lane=args.damp_lane_turn, approach=args.approach,
                                next_watch_root=args.next_watch_root, watch_interior=args.watch_interior,
-                               seam_detour=args.seam_detour, west_bypass=args.west_bypass)
+                               seam_detour=args.seam_detour, west_bypass=args.west_bypass,
+                               watch_reacquire=args.watch_reacquire)
         _check(not window.stream.hazardous, "post-action-hazard")
         print(json.dumps(dict(result, STOP=True, automaticResume=False, navigationQualified=False)))
         return 0
