@@ -1,4 +1,4 @@
-"""Offline replay of one supervised Waypoints heading trial (1–3 A/D pulses).
+"""Offline replay of one supervised Waypoints heading trial (bounded A/D pulses).
 
 Only accepts the recorded warm-up, two stationary reads, one feedback read per
 pulse and two settled reads. Ambiguous or refreshed pose streams fail closed.
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import sys
 from types import SimpleNamespace
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if __package__ in (None, ""):
@@ -28,6 +29,18 @@ from scripts.waypoint_seed_feedback import verify_turn
 DEFAULT_BASIS = ROOT / ".local/waypoints-calibration/legion"
 LIMITS = dict(STOP=True, inputSent=False, executionEligible=False, navigationQualified=False,
               worldCollisionVerified=False, actorHeadingQualified=False, gameResponseVerified=False)
+
+
+class Review(NamedTuple):
+    max_degrees: int
+    max_pulses: int
+    dispatch_seconds: int
+
+
+STANDARD = Review(35, 3, 10)
+WIDE = Review(100, 5, 16)
+CONTROLLER_MAX_PULSES = 8
+CONTROLLER_MAX_SECONDS = 20
 
 
 def require(ok, reason):
@@ -139,12 +152,13 @@ def stable(first, second):
 
 
 def verify_pulse(path, action, event, before, after, goal, rates, target, reused,
-                 *, acquired, feedback_start, trial_start):
+                 *, acquired, feedback_start, trial_start, review):
     def snapshot(row):
         return SimpleNamespace(position=SimpleNamespace(**row["position"]), bearing=row["bearing"])
 
     chosen = choose_turn(before["bearing"], goal, rates)
-    require(chosen is not None and abs(chosen.error_degrees) <= 35, "unexpected-pulse")
+    require(chosen is not None and abs(chosen.error_degrees) <= review.max_degrees,
+            "unexpected-pulse")
     key, hold = chosen.key, chosen.hold_ms
     pulse, timing = verified_single_key_pulse(path, {"a", "d"})
     require(pulse["keys"] == [key] and pulse["holdMilliseconds"] == hold
@@ -167,7 +181,8 @@ def verify_pulse(path, action, event, before, after, goal, rates, target, reused
             "key-window")
     age = seconds(start, acquired)
     wait = seconds(feedback_start, end)
-    require(0 < age < 2 and seconds(start, trial_start) < 10 and wait >= .5, "pulse-chronology")
+    require(0 < age < 2 and seconds(start, trial_start) < review.dispatch_seconds and wait >= .5,
+            "pulse-chronology")
     response = verify_turn(snapshot(before), snapshot(after), key, rates[key], pulse)
     expected_action = pulse.copy()
     if reused:
@@ -188,26 +203,41 @@ def verify_pulse(path, action, event, before, after, goal, rates, target, reused
 
 
 def verify_visual(view, directory, target, frame, pulses, times):
-    from scripts.physical_turn_visual_pair import visual_compare
+    from scripts.physical_turn_visual_pair import verified_frame, visual_compare
 
     after = directory / "after"
     left, right = view / "image.png.json", after / "image.png.json"
-    result = visual_compare(view / "image.png", after / "image.png", left, right)
-    require(zone.load(directory / "visual.json")[0] == json.loads(json.dumps(result))
-            and result["beforeImageSha256"] == frame, "visual-report")
-    identity = result["targetIdentity"]
-    require(result["machine"] == target["hostName"] and identity["hwnd"] == target["hwnd"]
-            and identity["pid"] == target["processId"]
-            and str(identity["startTicks"]) == target["processStartUtcTicks"]
-            and identity["sha256"].upper() == target["executableSha256"].upper(), "visual-owner")
-    pre = zone.load(left, result["beforeReceiptSha256"])[0]["capturedCompletedAtUtc"]
-    post = zone.load(right, result["afterReceiptSha256"])[0]["capturedStartedAtUtc"]
+    before, before_sha = zone.load(left)
+    later, after_sha = zone.load(right)
+    pre = before["capturedCompletedAtUtc"]
+    post = later["capturedStartedAtUtc"]
     require(seconds(times[0][0], pre) > 0 and seconds(post, times[-1][1]) > 0
             and 0 < seconds(pulses[-1]["startedAtUtc"], pre) < 30, "visual-window")
+    for receipt in (before, later):
+        identity = receipt["targetBefore"]
+        require(receipt["machine"] == target["hostName"] and identity["hwnd"] == target["hwnd"]
+                and identity["pid"] == target["processId"]
+                and str(identity["startTicks"]) == target["processStartUtcTicks"]
+                and identity["sha256"].upper() == target["executableSha256"].upper(), "visual-owner")
+    gap = seconds(post, pre)
+    if gap > 30:
+        # The capture harness cannot produce a valid visual.json past this limit.
+        # Check both original PNGs individually without attributing a pixel change.
+        _, _, original, first = verified_frame(view / "image.png", left)
+        _, _, _, second = verified_frame(after / "image.png", right)
+        require(original == frame and (first, second) == (before_sha, after_sha), "visual-report")
+        return dict(status="unqualified", reason="capture-gap-over-30-seconds",
+                    captureGapSeconds=gap, visibleViewChangeCandidate=None,
+                    beforeReceiptSha256=first, afterReceiptSha256=second, **LIMITS)
+    result = visual_compare(view / "image.png", after / "image.png", left, right)
+    require(zone.load(directory / "visual.json")[0] == json.loads(json.dumps(result))
+            and result["beforeImageSha256"] == frame and result["beforeReceiptSha256"] == before_sha
+            and result["afterReceiptSha256"] == after_sha, "visual-report")
     return result
 
 
-def replay(directory, *, basis=DEFAULT_BASIS, visual=False):
+def replay(directory, *, basis=DEFAULT_BASIS, visual=False, wide_review=False):
+    review = WIDE if wide_review is True else STANDARD
     directory = Path(directory)
     start, _ = zone.load(directory / "start.json")
     result, _ = zone.load(directory / "result.json")
@@ -218,7 +248,8 @@ def replay(directory, *, basis=DEFAULT_BASIS, visual=False):
     poses = rows(directory / "poses.jsonl")
     events = rows(directory / "events.jsonl")
     count = len(events)
-    require(1 <= count <= 3 and len(poses) == 5 + count and len(result["actions"]) == count
+    require(1 <= count <= min(review.max_pulses, CONTROLLER_MAX_PULSES)
+            and len(poses) == 5 + count and len(result["actions"]) == count
             and {p.name for p in directory.glob("pulse-*.json")} ==
             {f"pulse-{i}.json" for i in range(1, count + 1)}, "unexpected-stream")
     initial, final = poses[2], poses[-3]
@@ -247,10 +278,11 @@ def replay(directory, *, basis=DEFAULT_BASIS, visual=False):
         pulses.append(verify_pulse(
             directory / f"pulse-{i}.json", result["actions"][i - 1], event,
             poses[i + 1], poses[i + 2], goal, rates, target, result["binding"]["mode"] == "reused-seed",
-            acquired=times[i + 1][1], feedback_start=times[i + 2][0], trial_start=times[2][1]))
+            acquired=times[i + 1][1], feedback_start=times[i + 2][0], trial_start=times[2][1],
+            review=review))
     require(seconds(times[-2][0], times[-3][1]) >= .35
             and seconds(times[-1][0], times[-2][1]) >= .25
-            and seconds(times[-1][1], times[2][1]) <= 20, "settle-order")
+            and seconds(times[-1][1], times[2][1]) <= CONTROLLER_MAX_SECONDS, "settle-order")
     drift, yaw = stable(*poses[-2:])
     for pose in poses[-3:]:
         stable(final, pose)
@@ -262,6 +294,9 @@ def replay(directory, *, basis=DEFAULT_BASIS, visual=False):
     comparison = verify_visual(view, directory, target, start["frame"], pulses, times) if visual else None
     return dict(schemaVersion=1, evidenceKind="waypoints-supervised-turn-offline-replay/1",
                 status="matching-turn-candidates", **LIMITS,
+                reviewLimits=dict(maxDegrees=review.max_degrees, maxPulses=review.max_pulses,
+                                  dispatchBeforeSeconds=review.dispatch_seconds),
+                elapsedThroughSettleSeconds=seconds(times[-1][1], times[2][1]),
                 preTurnContext=context, preflightSha256=baseline_sha, calibration=bundle,
                 bindingMode=result["binding"]["mode"], rateDegreesPerMsCandidate=rates,
                 goalDegrees=goal, initialBearingCandidate=initial["bearing"],
@@ -280,11 +315,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--basis", type=Path, default=DEFAULT_BASIS)
+    parser.add_argument("--wide-review", action="store_true",
+                        help="replay the 100-degree, five-pulse, 16s dispatch review instead of 35/3/10")
     parser.add_argument("--visual", action="store_true", help="also replay the separate PNG pair (Pillow)")
     parser.add_argument("--out", type=Path, help="new JSON file in an existing directory")
     args = parser.parse_args(argv)
     try:
-        evidence = replay(args.directory, basis=args.basis, visual=args.visual)
+        evidence = replay(args.directory, basis=args.basis, visual=args.visual,
+                          wide_review=args.wide_review)
         output = json.dumps(evidence, indent=2, allow_nan=False)
         if args.out:
             with args.out.open("x", encoding="utf-8") as stream:

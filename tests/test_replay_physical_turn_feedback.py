@@ -86,8 +86,14 @@ class TurnFeedbackTests(unittest.TestCase):
         return dict(source=str(source), sha=turn.zone.digest(raw), position=self.origin,
                     acquired=t / 1000, bearing=bearing, selected_target=None)
 
-    def fixture(self, key="d"):
-        if key == "d":
+    def fixture(self, key="d", *, wide=False, spacing=2000):
+        if wide:
+            # A 100° turn across +180, ending one degree short after five pulses.
+            initial, goal = 175, -85
+            turns = [(150, -165, 20, 80), (150, -145, 20, 60), (150, -125, 20, 40),
+                     (150, -105, 20, 20), (95, -86, 19, 1)]
+            key = "a"
+        elif key == "d":
             initial, goal, turns = -175, 164, [(100, 165, -20, -1)]
         else:
             initial, goal, turns = 175, -164, [(100, -171, 14, 7), (30, -165, 6, 1)]
@@ -98,7 +104,7 @@ class TurnFeedbackTests(unittest.TestCase):
                        runtimeIdentity=self.runtime, basisSha256="C" * 64)
         self.events, self.receipts, actions = [], [], []
         for i, (hold, bearing, delta, error) in enumerate(turns):
-            time = 5000 + 2000 * i
+            time = 5000 + spacing * i
             receipt = pulse(key, hold, time)
             self.receipts.append(receipt)
             pose = self.pose(time + 1000, bearing)
@@ -116,14 +122,14 @@ class TurnFeedbackTests(unittest.TestCase):
                             status="pass", xyzDrift=0, yawDriftDegrees=0, maxXyzDrift=.05,
                             maxYawDriftDegrees=.5)
 
-    def replay(self):
+    def replay(self, **options):
         for name, data in [("start", self.start), ("result", self.result), ("settled", self.settled),
                            *((f"pulse-{i}", p) for i, p in enumerate(self.receipts, 1))]:
             (self.directory / (name + ".json")).write_text(json.dumps(data), encoding="utf-8")
         for name, rows in [("events", self.events), ("poses", self.poses)]:
             (self.directory / (name + ".jsonl")).write_text("\n".join(map(json.dumps, rows)),
                                                            encoding="utf-8")
-        return turn.replay(self.directory)
+        return turn.replay(self.directory, **options)
 
     def modify_source(self, index, change):
         row = self.poses[index]
@@ -149,6 +155,80 @@ class TurnFeedbackTests(unittest.TestCase):
         pulses = self.replay()["pulses"]
         self.assertEqual([p["observedDegreesCandidate"] for p in pulses], [14, 6])
         self.assertEqual([p["requestedHoldMilliseconds"] for p in pulses], [100, 30])
+
+    def test_five_pulse_review_is_explicit(self):
+        self.fixture(wide=True, spacing=3000)
+        with self.assertRaisesRegex(ValueError, "unexpected-stream"):
+            self.replay()
+        report = self.replay(wide_review=True)
+        self.assertEqual(report["reviewLimits"], dict(maxDegrees=100, maxPulses=5, dispatchBeforeSeconds=16))
+        self.assertEqual([p["requestedHoldMilliseconds"] for p in report["pulses"]], [150] * 4 + [95])
+        self.assertEqual(report["finalErrorDegrees"], 1)
+        self.assertGreater(report["elapsedThroughSettleSeconds"], 10)
+        self.assertFalse(report["executionEligible"])
+
+    def test_wide_review_still_bounds_angle(self):
+        self.fixture(wide=True)
+        self.start["goal"] += .01
+        with self.assertRaisesRegex(ValueError, "unexpected-pulse"):
+            self.replay(wide_review=True)
+
+    def test_standard_angle_does_not_expand_implicitly(self):
+        self.start["goal"] = 149
+        with self.assertRaisesRegex(ValueError, "unexpected-pulse"):
+            self.replay()
+
+    def test_sixth_pulse_fails_even_inside_controller_budget(self):
+        self.fixture(wide=True)
+        self.poses.insert(-2, self.poses[-3])
+        self.receipts.append(self.receipts[-1])
+        self.events.append(self.events[-1])
+        self.result["actions"].append(self.result["actions"][-1])
+        with self.assertRaisesRegex(ValueError, "unexpected-stream"):
+            self.replay(wide_review=True)
+
+    def test_review_cannot_dispatch_after_16_seconds(self):
+        self.fixture(wide=True, spacing=3900)
+        with self.assertRaisesRegex(ValueError, "pulse-chronology"):
+            self.replay(wide_review=True)
+
+    def test_elapsed_time_including_settling_still_bounded(self):
+        self.fixture(wide=True, spacing=3000)
+        self.poses[-1] = self.pose(25000, -86)
+        self.settled["samples"][-1] = turn.plain(self.poses[-1], settled=True)
+        with self.assertRaisesRegex(ValueError, "settle-order"):
+            self.replay(wide_review=True)
+
+    def test_wide_review_rejects_wrong_final_correction(self):
+        self.fixture(wide=True)
+        self.receipts[-1]["holdMilliseconds"] = 94
+        with self.assertRaisesRegex(ValueError, "decision"):
+            self.replay(wide_review=True)
+
+    def test_long_image_gap_cannot_qualify_view_change(self):
+        from tests.test_physical_turn_visual_pair import draw_scene, make_receipt
+
+        self.target["hwnd"] = 5678
+        for parent, start in [(self.directory.parent / "view-01", 0), (self.directory / "after", 31000)]:
+            parent.mkdir()
+            image, receipt = parent / "image.png", parent / "image.png.json"
+            draw_scene(image, shift=0 if not start else 30)
+            data = make_receipt(receipt, image, 0)
+            for field in ("targetBefore", "targetAfter"):
+                data[field]["pid"] = self.target["processId"]
+            data.update(capturedStartedAtUtc=timestamp(start), capturedCompletedAtUtc=timestamp(start + 250))
+            receipt.write_text(json.dumps(data), encoding="utf-8")
+            if not start:
+                self.start["frame"] = data["imageSha256"]
+        result = self.replay(visual=True)
+        self.assertEqual(result["status"], "matching-turn-candidates")
+        self.assertEqual(result["visualPair"]["status"], "unqualified")
+        self.assertEqual(result["visualPair"]["captureGapSeconds"], 30.75)
+        self.assertIsNone(result["visualPair"]["visibleViewChangeCandidate"])
+        self.assertNotIn("changedPixelFractionCandidate", result["visualPair"])
+        image.write_bytes(b"modified")
+        with self.assertRaises(ValueError):
+            self.replay(visual=True)
 
     def test_wrong_calibrated_duration(self):
         self.start["goal"] = 163
