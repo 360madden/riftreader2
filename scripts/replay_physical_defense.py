@@ -431,6 +431,49 @@ def decisions(doc, rows, observations, policy, combat, offset):
     return activity, index+1
 
 
+def _uncredited_damage(doc, rows, observed, consumed, combat):
+    """First new matching group through the release barrier, after full policy replay.
+
+    Host acquisition timing says when we read a frame, never when damage
+    occurred. Use a separate watch so this cannot move the policy marker.
+    """
+    release = doc.get("releasedAtMonotonic")
+    if release is None:
+        return None
+    strike, = (entry for entry in doc["actions"] if entry["action"] == "strike")
+    down, up = (ticks(combat[-1][key]) for key in ("insertedAtUtc", "releasedAtUtc"))
+    watch = CombatWatch(doc["target"], rows[0]["sessionId"], doc["playerId"])
+    marker = None
+    for i, row in enumerate(rows):
+        watch.observe(row["wire"].encode(), target=doc["target"])
+        if row["sequence"] == strike["sequence"]:
+            marker = watch.mark()
+            baseline = row["sampledAt"]
+            continue
+        if marker is None:
+            continue
+        if row["sampledAt"]-baseline > WINDOW:
+            break
+        barrier = row["startedAt"] > release
+        hit = watch.hits(marker, ability_id=strike["abilityId"], allow_sparse=True)
+        start, end = (ticks(row["acquisition"][key])
+                      for key in ("hostReadStartedUtc", "hostReadCompletedUtc"))
+        if hit["candidate"] and end >= down:
+            group = observed[i][1]["combatLatch"]["lastOutgoing"]
+            if group["firstSequence"] > observed[i-1][1]["combatLatch"]["outgoingSequence"]:
+                phase = ("during-press" if down <= start <= end <= up else
+                         "after-key-up" if start > up else "overlaps-press")
+                return dict(sequence=row["sequence"], frameSha256=hit["frameSha256"],
+                            hostReadPhase=phase, releaseBarrierFrame=barrier,
+                            consumedByPolicy=i < consumed, abilityId=strike["abilityId"],
+                            firstClock=hit["firstClock"], lastClock=hit["lastClock"],
+                            observedRecipients=hit["recipientCount"], credited=False,
+                            keyCausalityVerified=False)
+        if barrier:
+            break
+    return None
+
+
 def replay(directory, *, expected_coverage_sha256=None):
     def read(name, bound):
         with (Path(directory)/name).open("rb") as f:
@@ -487,9 +530,11 @@ def replay(directory, *, expected_coverage_sha256=None):
                 unknownDead=sum(r["dead"] is None for r in reports),
                 distinctLowerLevelNpcAttackers=len(npc), defenseEnabled=doc.get("defenseEnabled"),
                 preflights=sum(not r["inputSent"] for r in combat), strikeReleased=any(r["inputSent"] for r in combat),
+                uncreditedPreBarrierDamage=_uncredited_damage(doc, rows, observed, consumed, combat),
                 hitCandidate=bool(hits), distinctHostileHitCandidates=len(hits),
                 distinctAttackingNpcHitCandidates=sum(npc[k] <= doc["hit"]["firstClock"] for k in hits & npc.keys()),
-                scope="Internal consistency only. Missing booleans remain unknown. No visual, displacement, "
+                scope="Internal consistency only. Early damage timing describes the host read only. "
+                      "Missing booleans remain unknown. No visual, displacement, "
                       "input continuity or absolute freshness proof. Hostile recipients are only counted "
                       "as NPC candidates when independently seen as lower-level NPC attackers.")
 

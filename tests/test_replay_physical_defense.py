@@ -20,6 +20,7 @@ class ReplayTests(unittest.TestCase):
         self.source = data.DefenseTests()
         self.source.sparse_setup()
         self.rows = []
+        self.outgoing = {}
         self.doc = dict(target=deepcopy(data.TARGET), playerId=data.PLAYER, defenseEnabled=True,
                         releasedAtMonotonic=None, stopped=False, hazardous=False, failure=None,
                         inputs=[], actions=[], hit=None, automaticResume=False)
@@ -47,9 +48,9 @@ class ReplayTests(unittest.TestCase):
                                         now=self.source.clock+dt, **decision))
 
     def push(self, *, attack=False, hit=False, tail=False, pending_loss=False, avoidance=None,
-             quiet_history=False):
+             quiet_history=False, outgoing=False, delay=.25):
         s = self.source
-        s.clock += .25
+        s.clock += delay
         s.sequence += 1
         t = s.clock
         if attack:
@@ -60,12 +61,15 @@ class ReplayTests(unittest.TestCase):
         if s.attacks and not quiet_history:
             f["combatLatch"].update(playerCombat=True, engagementSequence=1,
                                      lastEngagementClock=s.attacks[0][1])
-        if hit:
-            f["combatLatch"].update(outgoingSequence=2, lastOutgoing=dict(
+        if hit or outgoing:
+            count = self.outgoing.get("outgoingSequence", 0)+2
+            self.outgoing = dict(outgoingSequence=count, lastOutgoing=dict(
                 caster=data.PLAYER, target=data.B, relation="hostile", damage=4,
-                abilityId=s.ability, abilityName="Sweeping Strike", targets={data.A: True, data.B: True},
-                distinctTargets=2, targetOverflow=False, firstSequence=1, sequence=2,
+                abilityId=data.ABILITY if outgoing == "wrong" else s.ability,
+                abilityName="Sweeping Strike", targets={data.A: True, data.B: True},
+                distinctTargets=2, targetOverflow=False, firstSequence=count-1, sequence=count,
                 firstClock=t-.05, clock=t-.04))
+        f["combatLatch"].update(self.outgoing)
         s.omit_flags(f)
         if avoidance:
             group = f["combatLatch"]
@@ -95,7 +99,7 @@ class ReplayTests(unittest.TestCase):
                             preflight_pending=pending_loss,
                             awaiting_release=not pending_loss and s.p.action == "release-motion"))
 
-    def encounter(self, *, simultaneous=False):
+    def strike(self):
         self.push(attack=True)
         s = self.source
         ready = s.p.released(self.receipt(), now=s.clock+.08, utc_now=s.utc(.08))
@@ -104,8 +108,11 @@ class ReplayTests(unittest.TestCase):
         self.log(ready, .0803)  # action logger runs just after policy evaluation
         self.doc["releasedAtMonotonic"] = s.clock+.15
         self.log(s.p.receipt(self.receipt(sent=True), now=s.clock+.15, utc_now=s.utc(.15)), .15)
+
+    def encounter(self, *, simultaneous=False):
+        self.strike()
         self.push()
-        s.marker = s.w.mark()
+        self.source.marker = self.source.w.mark()
         self.push(hit=True, attack=simultaneous)
 
     def write(self):
@@ -352,6 +359,7 @@ class ReplayTests(unittest.TestCase):
     def test_post_release_group_is_not_key_causality_or_npc_classification(self):
         self.encounter()
         r = self.result()
+        self.assertIsNone(r["uncreditedPreBarrierDamage"])
         self.assertEqual(r["preflights"], 1)
         self.assertTrue(r["strikeReleased"] and r["hitCandidate"])
         self.assertEqual(r["distinctHostileHitCandidates"], 2)
@@ -359,6 +367,76 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(r["nativeRoundTripMs"]["maximum"], 80)
         self.assertTrue(r["STOP"])
         self.assertFalse(any(r[k] for k in replay.LIMITS if k != "STOP"))
+
+    def test_uncredited_damage_during_press_on_unconsumed_tail(self):
+        self.strike()
+        self.push(outgoing=True, delay=.14, tail=True)
+        r = self.result()
+        early = r["uncreditedPreBarrierDamage"]
+        self.assertEqual(early["hostReadPhase"], "during-press")
+        self.assertFalse(early["consumedByPolicy"] or early["releaseBarrierFrame"])
+        self.assertEqual(early["observedRecipients"], 2)
+        self.assertFalse(early["credited"] or early["keyCausalityVerified"] or r["hitCandidate"])
+        self.assertEqual(r["distinctHostileHitCandidates"], 0)
+        self.assertFalse(r["movementAuthorized"] or r["automaticResume"])
+        self.rejected(self.doc, defenseEnabled=False)
+        self.rejected(self.rows[-1], sampledAt=self.rows[-1]["sampledAt"]+1)
+
+    def test_barrier_frame_damage_stays_separate_from_later_hit(self):
+        self.strike()
+        self.push(outgoing=True, attack=True)
+        r = self.result()
+        early = r["uncreditedPreBarrierDamage"]
+        self.assertTrue(early["releaseBarrierFrame"] and early["consumedByPolicy"])
+        self.assertEqual(early["hostReadPhase"], "after-key-up")
+        self.assertFalse(r["hitCandidate"])
+        self.assertEqual(r["incoming"], 2)
+        self.source.marker = self.source.w.mark()
+        self.push(hit=True, delay=.35)
+        later = self.result()
+        self.assertEqual(later["uncreditedPreBarrierDamage"], early)
+        self.assertTrue(later["hitCandidate"])
+        self.assertEqual(later["distinctHostileHitCandidates"], 2)
+        self.assertEqual(later["preflights"], 1)
+        self.assertFalse(later["keyCausalityVerified"])
+
+    def test_read_overlapping_release_then_repeated_group_earns_no_credit(self):
+        self.strike()
+        self.push(outgoing=True, delay=.155)
+        self.push()
+        self.push()
+        r = self.result()
+        early = r["uncreditedPreBarrierDamage"]
+        self.assertEqual(early["hostReadPhase"], "overlaps-press")
+        self.assertTrue(early["consumedByPolicy"])
+        self.assertFalse(early["releaseBarrierFrame"] or r["hitCandidate"])
+        self.assertEqual(early["sequence"], self.rows[-3]["sequence"])
+
+    def test_missing_unrelated_and_post_barrier_damage_never_backfilled(self):
+        self.strike()
+        with self.assertRaisesRegex(ValueError, "invalid-native-order"):
+            self.result()  # No sample spanning the release yet.
+        self.push(outgoing="wrong")
+        self.push(outgoing=True, delay=.35, tail=True)
+        r = self.result()
+        self.assertIsNone(r["uncreditedPreBarrierDamage"])
+        self.assertFalse(r["hitCandidate"])
+
+    def test_no_outgoing_evidence_after_release_stays_inconclusive(self):
+        self.strike()
+        self.push()
+        r = self.result()
+        self.assertTrue(r["strikeReleased"])
+        self.assertIsNone(r["uncreditedPreBarrierDamage"])
+        self.assertFalse(r["hitCandidate"])
+
+    def test_older_damage_retained_through_barrier_is_not_new(self):
+        self.push(outgoing=True)
+        self.strike()
+        self.push()
+        r = self.result()
+        self.assertIsNone(r["uncreditedPreBarrierDamage"])
+        self.assertFalse(r["hitCandidate"])
 
     def test_data_integrity_and_bindings(self):
         row = self.rows[-1]
