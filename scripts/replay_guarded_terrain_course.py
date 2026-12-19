@@ -330,11 +330,14 @@ def _stage(folder, basis, lane):
     check(start["zone"]["sha256"].upper() == zone_sha and info["selfKey"] == key == basis["identity"]["unitKey"]
           and target["hostName"] == "LEGION"
           and info["zoneIdCandidate"] == "z0000000CB7B53FD7" and binding["basisSha256"] == BASIS
-          and binding["calibrationIdentity"] == basis["identity"]
           and target["executableSha256"].upper() == basis["identity"]["gameBuildSha256"], "stage binding")
+    _same(binding["calibrationIdentity"], basis["identity"], "calibration identity")
     _same(binding["runtimeIdentity"], dict(machine="LEGION", processId=target["processId"], unitKey=key,
           processStartUtcTicks=target["processStartUtcTicks"], gameBuildSha256=target["executableSha256"]),
           "runtime identity")
+    # PhysicalAdapter reuses only the numerical seed across process epochs.
+    reused = any(target[k] != basis["identity"][k] for k in ("processId", "processStartUtcTicks"))
+    check(binding.get("mode") == ("reused-seed" if reused else "measured-epoch"), "calibration mode")
     model = start["terrain"]
     check(0 < model["distanceXZ"] <= 4, "invalid lane length")
     source = _lane_source(model)
@@ -365,8 +368,8 @@ def _stage(folder, basis, lane):
         check(wp.spatial_distance(goal, guard.goal(distance)) < 1e-7
               and .30 < planar_distance(anchor, goal) <= 3.25
               and heading == math.degrees(math.atan2(goal.x-anchor.x, goal.z-anchor.z))
-              and result["goal"] == start["goal"] and result["start"] == asdict(poses[2].position)
-              and result["calibrationBinding"] == binding, "wrong goal")
+              and result["goal"] == start["goal"] and result["start"] == asdict(poses[2].position), "wrong goal")
+        _same(result["calibrationBinding"], binding, "result calibration binding")
     rates = {k: basis["turnCalibrationCandidate"]["rates"][k]["degreesPerMillisecondCandidate"]
              for k in ("a", "d")}
     if approach:

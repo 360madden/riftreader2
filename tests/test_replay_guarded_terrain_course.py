@@ -129,6 +129,44 @@ class CourseJoinTests(unittest.TestCase):
                      and (audit.wp.ROOT/".local/waypoints-calibration/legion").is_dir(),
                      "Ignored guarded stages and calibration unavailable")
 class RetainedCourseTests(unittest.TestCase):
+    def test_reused_seed_with_synthetic_ring_preserves_epoch_and_player_binding(self):
+        source = NAV/"stage-leg20"
+        if not (source/"receipts.json").is_file():
+            self.skipTest("Damping-enabled retained leg unavailable")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))/source.name
+        shutil.copytree(source, folder)
+        # Only the acquisition metadata is simulated. Keep every original
+        # frame, native sample, action and measured response from this leg.
+        path = folder/"observations.jsonl"
+        rows = list(map(json.loads, path.read_bytes().splitlines()))
+        slots = [f"{i:064X}" for i in range(8)]
+        for row in rows:
+            slot = (row["sequence"]-1) % 8
+            slots[slot] = row["wireSha256"]
+            info = row["acquisition"]
+            del info["matchingBands"]
+            info.update(matchingGenerations=8, slotFrameSha256=list(slots), selectedSlot=slot,
+                        scope=dict(mode="publisher-ring", slotCount=8, slotBytes=8, frameByteLimit=8192,
+                                   frameSearchExhausted=False, ringSearchExhausted=True))
+        path.write_text("".join(json.dumps(row)+"\n" for row in rows), encoding="utf-8")
+        basis, _ = audit.wp.read_waypoints_basis(audit.wp.ROOT/".local/waypoints-calibration/legion")
+        lane = audit._lane_reader(NAV.parent)
+        start = json.loads((folder/"start.json").read_bytes())
+        result = json.loads((folder/"result.json").read_bytes())
+        binding = start["binding"]
+        old, new = binding["calibrationIdentity"], binding["runtimeIdentity"]
+        self.assertEqual(old["unitKey"], new["unitKey"])
+        self.assertNotEqual(old["processStartUtcTicks"], new["processStartUtcTicks"])
+        self.assertEqual(audit._stage(folder, basis, lane)[0]["pulses"], 3)
+        for change, error in ((dict(mode="measured-epoch"), "calibration mode"),
+                              (dict(runtimeIdentity=old), "runtime identity"),
+                              (dict(calibrationIdentity=dict(old, unitKey="0")), "calibration identity")):
+            changed = dict(binding, **change)
+            (folder/"start.json").write_text(json.dumps(dict(start, binding=changed)))
+            (folder/"result.json").write_text(json.dumps(dict(result, calibrationBinding=changed)))
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                audit._stage(folder, basis, lane)
+
     def test_first_recorded_shortening_matches_fresh_pose_and_hold(self):
         if not (NAV/"stage-leg20/receipts.json").is_file():
             self.skipTest("First shortened turn unavailable")
