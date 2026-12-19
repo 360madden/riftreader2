@@ -71,6 +71,46 @@ def assemble(document):
                 continuousRecording=False, worldCollisionVerified=False)
 
 
+def join_approach(document, approach, index, *, toward_start=False):
+    """Follow a separate offline corridor to an explicit XYZ junction.
+
+    Never snap to the nearest waypoint. A bridge can cross another floor
+    at the same XZ and adjacent observations can share the same XYZ. Retain
+    repeated observations after the chosen index, even on a reverse trip.
+    """
+    target = assemble(document)
+    prefix = assemble(approach)
+    points = target["pointsXYZ"]
+    if type(index) is not int or not 0 <= index < len(points):
+        raise ValueError("invalid corridor junction index")
+    if prefix["pointsXYZ"][-1] != points[index]:
+        raise ValueError("approach must end at the exact XYZ junction")
+    if index == (0 if toward_start else len(points)-1):
+        raise ValueError("no onward corridor at this junction")
+
+    # Slice at the shared observation. At a section boundary only the
+    # section with actual onward legs contributes to the new trip.
+    segments = list(approach["segments"])
+    pairs = list(zip(document["segments"], target["sections"]))
+    if toward_start:
+        pairs.reverse()
+    for part, scope in pairs:
+        first, last = scope["first"], scope["last"]
+        if toward_start:
+            tail = points[first:min(index, last)+1][::-1] if first < index else []
+        else:
+            tail = points[max(index, first):last+1] if last > index else []
+        if len(tail) >= 2:
+            segments.append(dict(part, pointsXYZ=tail))
+
+    # Enforce the total distance, waypoint count and provenance checks
+    # again across the splice. The returned review never enables playback.
+    result = assemble(dict(document, segments=segments))
+    result["junction"] = dict(corridorIndex=index, tripIndex=prefix["pointCount"]-1,
+                              towardStart=toward_start)
+    return result
+
+
 def compare_surfaces(points, floor, obstacles, **errors):
     """Report support faces repeated in obstacle crops without hiding raw hits.
 
@@ -137,6 +177,9 @@ def main(argv=None):
     parser.add_argument("--obstacles", type=Path, help="optional obstacle OBJ to compare with the floor")
     parser.add_argument("--obstacle-sha256")
     parser.add_argument("--detour", type=Path, help="replacement modeled section with identical XYZ endpoints")
+    parser.add_argument("--approach", type=Path, help="stopped offline corridor leading to the junction")
+    parser.add_argument("--join-at", type=int, help="zero-based junction in the corridor after detour substitution")
+    parser.add_argument("--toward-start", action="store_true", help="from the junction follow the corridor in reverse")
     parser.add_argument("--terrain", type=Path, help="independently exported terrain-only subset of the floor")
     parser.add_argument("--terrain-sha256")
     parser.add_argument("--select-strict", action="store_true",
@@ -145,6 +188,10 @@ def main(argv=None):
     parser.add_argument("--height-error", type=float, default=0, help="independent absolute Y error")
     args = parser.parse_args(argv)
     try:
+        if (args.approach is None) != (args.join_at is None) or (args.toward_start and not args.approach):
+            raise ValueError("supply --approach and --join-at together")
+        if args.approach and args.select_strict:
+            raise ValueError("apply an explicit detour before joining an approach")
         errors = dict(horizontal_error=args.horizontal_error, height_error=args.height_error)
         if any(errors.values()) and not args.obstacles:
             raise ValueError("position errors require an obstacle and floor review")
@@ -163,7 +210,12 @@ def main(argv=None):
         if args.detour:
             detour, detour_hash = _read_document(args.detour, MAX_CANDIDATE_BYTES)
             doc = substitute(doc, detour)
-        result = assemble(doc)
+        if args.approach:
+            approach, approach_hash = _read_document(args.approach, MAX_CANDIDATE_BYTES)
+            result = join_approach(doc, approach, args.join_at, toward_start=args.toward_start)
+            result["approachSha256"] = approach_hash
+        else:
+            result = assemble(doc)
         result["corridorSha256"] = digest
         if detour_hash:
             result["detourSha256"] = detour_hash
