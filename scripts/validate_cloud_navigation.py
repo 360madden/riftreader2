@@ -20,7 +20,10 @@ LANES = {
         "tests.test_export_continuous_route",
         "tests.test_physical_calibration_segments",
         "tests.test_waypoint_heading",
+        "tests.test_navigation_sweep",
+        "tests.test_waypoint_pulse_heights",
         "tests.test_waypoint_long_routes.LongRouteTests.test_west_approaches_with_reloaded_build_speeds",
+        "tests.test_waypoint_long_routes.LongRouteTests.test_west_rejects_replayed_pulse_feedback_and_arrival_confirmation",
     ),
     "adoption": (
         "tests.test_waypoint_destination_plan",

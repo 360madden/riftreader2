@@ -1,0 +1,90 @@
+"""Synthetic offline checks of the continuous upright capsule bound."""
+import hashlib
+import json
+import math
+from pathlib import Path
+import tempfile
+import unittest
+
+from scripts.verify_navigation_sweep import sweep, verify
+
+
+def wall(x):
+    return [(x, -4, -4), (x, 6, -4), (x, 1, 6)]
+
+
+class SweepTests(unittest.TestCase):
+    def test_thin_wall_between_clear_samples(self):
+        a, b = (-2, 0, 0), (2, 0, 0)
+        for point in (a, b):
+            self.assertTrue(sweep([point, point], [wall(0)])["suppliedSurfaceMarginProved"])
+        report = sweep([a, a, b], [wall(8), wall(0)])
+        self.assertEqual(report["firstUnresolved"], {"segment": 1, "face": 1})
+        self.assertEqual(report["unresolvedPairs"], 1)
+        self.assertFalse(report["suppliedSurfaceMarginProved"])
+
+    def test_y_up_spine_and_strict_margin(self):
+        path = [(0, 0, 0), (1, 0, 0)]
+        def floor(y):
+            return [(-5, y, -4), (5, y, -4), (0, y, 6)]
+        for height, ok in ((-.25, False), (-.5, True), (2, False), (2.25, True)):
+            self.assertEqual(sweep(path, [floor(height)])["suppliedSurfaceMarginProved"], ok)
+        # Exact 3-4-5 normal: plane 3x + 4z = 4 is exactly 0.8 away.
+        face = [(0, -5, 1), (0, 6, 1), (4, 1, -2)]
+        for x, ok in ((0, False), (-1e-6, True), (1e-14, False)):
+            report = sweep([(x, 0, 0)]*2, [face])
+            self.assertEqual(report["suppliedSurfaceMarginProved"], ok)
+
+    def test_decimal_margin_rounded_outward(self):
+        for x in (0, 7212):
+            report = sweep([(x, 0, 0)]*2, [wall(x + .8)])
+            self.assertFalse(report["suppliedSurfaceMarginProved"])
+
+    def test_vertical_segment_and_degenerate_face(self):
+        point = [(0, 2.5, 0)]*3
+        self.assertFalse(sweep([(0, 0, 0), (0, 4, 0)], [point])["suppliedSurfaceMarginProved"])
+        self.assertTrue(sweep([(0, 0, 0)]*2, [point])["suppliedSurfaceMarginProved"])
+
+    def test_rounded_corner_and_sloped_path(self):
+        # Both coordinate gaps are below 0.8, but the nearest vertical
+        # edge is more than 0.8 away throughout the climb.
+        edge = [(.6, -2, .6), (.6, 5, .6), (1, 0, 1)]
+        report = sweep([(-1, 0, 0), (0, 1, 0)], [edge])
+        self.assertTrue(report["suppliedSurfaceMarginProved"])
+        self.assertAlmostEqual(report["approximateLowerBound"], math.hypot(.6, .6)-.5)
+        self.assertFalse(report["navigationQualified"])
+        self.assertFalse(report["executionEligible"])
+        self.assertTrue(report["STOP"])
+
+    def test_invalid_geometry(self):
+        for bad in (True, math.inf, math.nan, 1e12):
+            with self.assertRaises(ValueError):
+                sweep([(0, 0, 0), (1, bad, 0)], [wall(0)])
+        for points, faces in (([(0, 0, 0)], [wall(1)]), ([(0, 0, 0)]*2, []),
+                              ([(0, 0, 0)]*2, [wall(0)[:2]])):
+            with self.assertRaises(ValueError):
+                sweep(points, faces)
+
+    def test_bound_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "path.json"
+            obj = Path(directory) / "source.obj"
+            mesh = b"v 4 0 0\nv 4 1 0\nv 4 0 1\nf 1 2 3\n"
+            obj.write_bytes(mesh)
+            digest = hashlib.sha256(mesh).hexdigest()
+            sim = dict(simulationOnly=True, inputSent=False, executionEligible=False,
+                       pointsXYZ=[[0, 0, 0], [1, 0, 0]])
+            path.write_text(json.dumps(sim))
+            result = verify(path, obj, digest)
+            self.assertEqual(result["pathSha256"], hashlib.sha256(path.read_bytes()).hexdigest().upper())
+            self.assertTrue(result["suppliedSurfaceMarginProved"])
+            with self.assertRaisesRegex(ValueError, "SHA256"):
+                verify(path, obj, "0"*64)
+            for data in (mesh + b"l 1 2\n", mesh + b"f 0 1 2\n", mesh + b"f 1 2 3 4\n"):
+                obj.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    verify(path, obj, hashlib.sha256(data).hexdigest())
+            obj.write_bytes(mesh)
+            path.write_text(json.dumps(dict(sim, executionEligible=True)))
+            with self.assertRaises(ValueError):
+                verify(path, obj, digest)

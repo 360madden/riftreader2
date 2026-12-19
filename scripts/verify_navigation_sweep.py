@@ -1,0 +1,197 @@
+"""Offline continuous clearance for an upright capsule against supplied OBJ faces.
+
+The polyline is piecewise linear, Y-up, with XYZ at the feet. Use the same
+0.50 radius, 1.80 total height and 0.30 strict separation as the western
+approach checks. A result says nothing about omitted shapes, floor support,
+solid containment, frame registration, or where a real controller will move.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+
+if __package__:
+    from . import waypoint_navigation_candidate as candidate
+else:
+    import waypoint_navigation_candidate as candidate
+
+
+def _sub(a, b):
+    return tuple(x - y for x, y in zip(a, b))
+
+
+def _dot(a, b):
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+
+
+def _cross(a, b):
+    x, y, z = a
+    i, j, k = b
+    return y*k - z*j, z*i - x*k, x*j - y*i
+
+
+def _edges(poly):
+    return [_sub(b, a) for a, b in zip(poly, poly[1:] + poly[:1])]
+
+
+def _axes(spine, face):
+    # Face normals and edge-edge axes cover interior closest features.
+    # For rounded clearance also try vertex-vertex and vertex-edge axes.
+    # Missing/zero axes can only leave a pair unresolved.
+    left, right = _edges(spine), _edges(face)
+    yield _cross(left[0], left[1])
+    yield _cross(right[0], right[1])
+    for edge in left[:2]:
+        for other in right:
+            yield _cross(edge, other)
+    for a in spine:
+        for b in face:
+            yield _sub(a, b)
+    for vertices, target, edges in ((spine, face, right), (face, spine, left)):
+        for vertex in vertices:
+            for base, edge in zip(target, edges):
+                yield _cross(_cross(edge, _sub(vertex, base)), edge)
+
+
+def _gap(a, b):
+    return max(0, min(a) - max(b), min(b) - max(a))
+
+
+def _bound(spine, face, scale):
+    # Every positive projection gap divided by axis length is a lower
+    # bound on Euclidean separation everywhere on the two convex hulls.
+    # Retain the squared ratio as integers, even at exact guard contact.
+    gap = max(_gap(a, b) for a, b in zip(zip(*spine), zip(*face)))
+    best, denom = gap*gap, 1
+    if gap > 2*scale:  # Distant faces need no tighter bound.
+        return best, denom
+    for axis in _axes(spine, face):
+        norm = _dot(axis, axis)
+        if norm:
+            gap = _gap([_dot(axis, p) for p in spine], [_dot(axis, p) for p in face])
+            if gap*gap*denom > best*norm:
+                best, denom = gap*gap, norm
+    return best, denom
+
+
+def sweep(points, triangles):
+    """Check all segment/face pairs. Segment and OBJ face indices are zero-based."""
+    if len(points) < 2 or not triangles or (len(points)-1)*len(triangles) > 100_000:
+        raise ValueError("expected 1..100000 segment/triangle pairs")
+    if any(len(face) != 3 for face in triangles):
+        raise ValueError("only triangles are supported")
+    vertices = list(points) + [v for face in triangles for v in face]
+    # At |coordinate| <= 1e7 a binary64 ULP is at most 2^-29. Even
+    # allowing a full ULP per axis on both shapes, their relative error
+    # is below 1e-8. Include that guard for decimal input rounded outward.
+    scale = 100_000_000
+    for v in vertices:
+        if len(v) != 3 or any(type(x) not in (int, float) or abs(x) > 1e7
+                              or not math.isfinite(x) for x in v):
+            raise ValueError("expected bounded finite XYZ")
+        for x in v:
+            scale = math.lcm(scale, x.as_integer_ratio()[1])
+
+    def integer_point(v):
+        return tuple(n*(scale//d) for n, d in (x.as_integer_ratio() for x in v))
+
+    def end_caps(v):
+        x, y, z = integer_point(v)
+        return (x, y + scale//2, z), (x, y + 13*scale//10, z)
+
+    mesh = [[integer_point(v) for v in face] for face in triangles]
+    caps = [end_caps(v) for v in points]
+    threshold = 8*scale//10 + scale//100_000_000
+    weakest = first = None
+    unresolved = 0
+    for i, ((low, high), (next_low, next_high)) in enumerate(zip(caps, caps[1:])):
+        # The entire moving spine fills this parallelogram. It may collapse
+        # to a segment when standing still or moving straight up/down.
+        spine = [low, high, next_high, next_low]
+        for j, face in enumerate(mesh):
+            n, d = _bound(spine, face, scale)
+            if weakest is None or n*weakest[1] < weakest[0]*d:
+                weakest = n, d, i, j
+            if n <= threshold**2*d:
+                unresolved += 1
+                if first is None:
+                    first = {"segment": i, "face": j}
+    n, d, i, j = weakest
+    return dict(segments=len(points)-1, triangles=len(mesh), unresolvedPairs=unresolved,
+                firstUnresolved=first, weakestBound={"segment": i, "face": j},
+                approximateLowerBound=math.sqrt(n / (d*scale**2)) - 0.5 - 1e-8,
+                radius=0.5, totalHeight=1.8, strictMargin=0.30, roundingGuard=1e-8,
+                suppliedSurfaceMarginProved=unresolved == 0, navigationQualified=False,
+                executionEligible=False, inputSent=False, STOP=True)
+
+
+def read_mesh(path, expected_hash):
+    """Read only explicit, already-triangulated source OBJ exports."""
+    with Path(path).open("rb") as stream:
+        data = stream.read(8*1024*1024 + 1)
+    if len(data) > 8*1024*1024:
+        raise ValueError("oversized mesh")
+    digest = hashlib.sha256(data).hexdigest().upper()
+    if digest != expected_hash.upper():
+        raise ValueError("mesh SHA256 mismatch")
+    vertices, faces = [], []
+    for line in data.decode("utf-8-sig").splitlines():
+        fields = line.partition("#")[0].split()
+        if not fields:
+            continue
+        if len(fields) == 4 and fields[0] == "v":
+            vertices.append(tuple(map(float, fields[1:])))
+        elif len(fields) == 4 and fields[0] == "f":
+            indices = list(map(int, fields[1:]))
+            if not all(1 <= n <= len(vertices) for n in indices):
+                raise ValueError("invalid face index")
+            faces.append([vertices[n-1] for n in indices])
+        else:
+            raise ValueError("expected only XYZ vertices and triangular OBJ faces")
+    return faces, digest
+
+
+def verify(path, obj, mesh_sha256):
+    """Accept complete candidates, explicitly simulated tracks or bare XYZ arrays."""
+    doc, path_hash = candidate._read_document(path, candidate.MAX_CANDIDATE_BYTES)
+    if isinstance(doc, list):
+        points, kind = doc, "polyline"
+    elif isinstance(doc, dict) and doc.get("schema") == "riftworld.candidate-path/1":
+        candidate.inspect_candidate(doc)
+        if doc["status"] != "complete":
+            raise ValueError("expected a complete candidate")
+        points, kind = [p["xyz"] for p in doc["points"]], "candidate"
+    elif (isinstance(doc, dict) and doc.get("simulationOnly") is True
+          and doc.get("inputSent") is False and doc.get("executionEligible") is False):
+        points, kind = doc.get("pointsXYZ"), "simulation"
+    else:
+        raise ValueError("unsupported polyline")
+    if not isinstance(points, list) or any(not isinstance(p, list) for p in points):
+        raise ValueError("expected a list of XYZ points")
+    triangles, mesh_hash = read_mesh(obj, mesh_sha256)
+    return dict(sweep(points, triangles), schema="rr2.offline-sweep/1", pathKind=kind,
+                pathSha256=path_hash, geometrySha256=mesh_hash,
+                scope="Supplied triangle surfaces only. No support, containment or world proof.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", type=Path)
+    parser.add_argument("obj", type=Path)
+    parser.add_argument("--mesh-sha256", required=True)
+    args = parser.parse_args(argv)
+    try:
+        report = verify(args.path, args.obj, args.mesh_sha256)
+    except (ValueError, OSError, RecursionError, OverflowError) as error:
+        print(f"Invalid sweep input: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2))
+    return 0 if report["suppliedSurfaceMarginProved"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
