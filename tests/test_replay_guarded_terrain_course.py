@@ -14,13 +14,58 @@ NAV = audit.wp.ROOT/"artifacts/patch-recovery/patch-20261219-01/navigation-live-
 def stage(i, x, goal, bearing, yaw, *, owner="observer"):
     start = audit.wp.Snapshot(audit.Position(x, 0., 0.), bearing, i*10., f"s{i}")
     end = audit.wp.Snapshot(audit.Position(goal, 0., 0.), yaw, i*10.+1, f"e{i}")
-    row = dict(pulses=1, handoffsRecorded=False, turnTravelDegrees=abs(audit.wp.heading_error(yaw, bearing)),
+    row = dict(pulses=1, handoffsRecorded=False, laneTurnDamping=None, turnRequests=[],
+               turnTravelDegrees=abs(audit.wp.heading_error(yaw, bearing)),
                maxHeightBound=.01, maxLateral=.1, arrivalErrorXZ=.01, minimumObstacleXZ=.7,
                floorLower=.3, traces=[] if x == goal else [dict(
                    pathXZ=abs(goal-x), heldIntermediate=2, sampleCount=8, maxSlopeDegrees=3.,
                    captureAttempts=[1, 1, 2, 3, 1, 1, 1, 1],
                    maxCrossTrack=.01, maxHeightBound=.02, maxLateral=.2)])
     return row, (owner,), [start, end], i*10, i*10+2
+
+
+class SteeringTests(unittest.TestCase):
+    def setUp(self):
+        # The fresh run_leg start shifted 4 cm from the saved anchor, making
+        # the actual target zero degrees instead of the reviewed 1.146 degrees.
+        self.start = dict(goal=dict(x=.04, y=0., z=2.), heading=1.14576,
+                          laneTurnDamping=True, terrain=dict(bearing=3.))
+
+    def audit(self, bearings, holds):
+        poses = [audit.wp.Snapshot(audit.Position(.04, 0., 0.), b, i, str(i))
+                 for i, b in enumerate([7., 7., *bearings, *([bearings[-1]]*4)])]
+        actions = [dict(keys=["d"], holdMilliseconds=h) for h in holds] + [dict(keys=["w"])]
+        return audit._steering(self.start, poses, actions, dict(a=.17, d=-.17))
+
+    def test_fresh_origin_and_only_first_turn_shortened(self):
+        result = self.audit([7., 5., 1.], [27, 24])
+        self.assertEqual([r["nominalHoldMs"] for r in result], [35, 24])
+        self.assertEqual([r["shortenedMs"] for r in result], [8, 0])
+        self.assertEqual(result[0]["targetDegrees"], 0)
+        for holds in ([35, 24], [27, 20], [26, 24], [27., 24]):
+            with self.subTest(holds=holds), self.assertRaisesRegex(ValueError, "request mismatch"):
+                self.audit([7., 5., 1.], holds)
+
+    def test_legacy_and_disabled_require_original_request(self):
+        del self.start["laneTurnDamping"]
+        for _ in range(2):
+            self.assertEqual(self.audit([7., 1.], [35])[0]["shortenedMs"], 0)
+            with self.assertRaisesRegex(ValueError, "request mismatch"):
+                self.audit([7., 1.], [27])
+            self.start["laneTurnDamping"] = False
+
+    def test_enabled_does_not_weaken_progress_or_alignment(self):
+        self.assertFalse(self.audit([4.], []))
+        for bearings, holds in (([4.01], []), ([7., 4.01], [27]), ([7., 6.5], [27]), ([4.], [20])):
+            with self.subTest(bearings=bearings), self.assertRaises(ValueError):
+                self.audit(bearings, holds)
+        for flag in (None, 1, "true"):
+            self.start["laneTurnDamping"] = flag
+            with self.assertRaisesRegex(ValueError, "invalid lane damping"):
+                self.audit([7., 1.], [27])
+        self.start.update(goal=None, laneTurnDamping=True)
+        with self.assertRaisesRegex(ValueError, "invalid lane damping"):
+            self.audit([7., 1.], [27])
 
 
 class CourseJoinTests(unittest.TestCase):
@@ -63,6 +108,25 @@ class CourseJoinTests(unittest.TestCase):
                      and (audit.wp.ROOT/".local/waypoints-calibration/legion").is_dir(),
                      "Ignored guarded stages and calibration unavailable")
 class RetainedCourseTests(unittest.TestCase):
+    def test_first_recorded_shortening_matches_fresh_pose_and_hold(self):
+        if not (NAV/"stage-leg20/receipts.json").is_file():
+            self.skipTest("First shortened turn unavailable")
+        report = audit.replay(NAV, ["stage-leg20"])
+        self.assertEqual((report["shortenedTurns"], report["shortenedHoldMs"]), (1, 6))
+        turn, = report["stages"][0]["turnRequests"]
+        self.assertEqual((turn["key"], turn["nominalHoldMs"], turn["requestedHoldMs"]), ("d", 26, 20))
+        self.assertAlmostEqual(turn["remainingDegrees"], 2.117377972)
+
+    def test_enabled_leg_outside_damping_range_keeps_nominal_turn(self):
+        if not (NAV/"stage-leg18a/receipts.json").is_file():
+            self.skipTest("First damping-enabled leg unavailable")
+        report = audit.replay(NAV, ["stage-leg18a"])
+        self.assertEqual((report["dampingEnabledLegs"], report["shortenedTurns"], report["shortenedHoldMs"]),
+                         (1, 0, 0))
+        turn, = report["stages"][0]["turnRequests"]
+        self.assertEqual((turn["key"], turn["nominalHoldMs"], turn["requestedHoldMs"]), ("d", 51, 51))
+        self.assertAlmostEqual(turn["holdMidpointMs"], 58.1723)
+
     def test_turns_and_first_leg_with_native_pose_and_disk_replay(self):
         stages = ["stage-turn01", "stage-turn02", "stage-turn03", "stage-leg01"]
         with patch.object(audit.wp.physical_rift, "read_native", side_effect=AssertionError):

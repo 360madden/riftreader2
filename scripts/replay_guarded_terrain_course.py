@@ -15,6 +15,7 @@ from scripts import replay_physical_defense as defense, replay_physical_telemetr
 from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import MovementAction, Position, planar_distance
 from scripts.replay_physical_defense import check, ticks
+from scripts.waypoint_heading import choose_turn, damp_lane_turn
 from scripts.waypoint_terrain_feedback import TerrainFeedback
 from scripts.waypoint_west_reference import DIRECT, PROJECTION
 
@@ -118,6 +119,40 @@ def _direct_west(model):
     return True
 
 
+def _steering(start, poses, actions, rates):
+    """Replay a fresh stage's untrimmed alignment and its first-turn option."""
+    enabled = start.get("laneTurnDamping", False)
+    turn = start["goal"] is None
+    check(type(enabled) is bool and not (turn and enabled), "invalid lane damping flag")
+    first = 1 if turn else 2
+    target = start["heading"]
+    if not turn:
+        # run_leg recomputes its target at the extra pose read after start.json.
+        goal, origin = Position(**start["goal"]), poses[first].position
+        target = math.degrees(math.atan2(goal.x-origin.x, goal.z-origin.z))
+    decisions = []
+    for i, action in enumerate(actions):
+        before, after = poses[first+i:first+i+2]
+        residual = abs(wp.heading_error(target, after.bearing))
+        if action["keys"] == ["w"]:
+            check(not turn and abs(wp.heading_error(target, before.bearing)) <= 4
+                  and residual <= 4, "fresh forward heading")
+            continue
+        nominal = choose_turn(before.bearing, target, rates)
+        check(nominal is not None and len(decisions) == i, "unexpected steering request")
+        expected = (damp_lane_turn(nominal, before.bearing, target, start["terrain"]["bearing"])
+                    if enabled and i == 0 else nominal)
+        actual = action["holdMilliseconds"]
+        check(action["keys"] == [expected.key] and defense.integer(actual, 20, 150)
+              and actual == expected.hold_ms and 0 <= nominal.hold_ms-actual <= 8, "steering request mismatch")
+        check(residual <= 4 or residual < abs(nominal.error_degrees)-.5, "steering did not improve")
+        decisions.append(dict(key=expected.key, targetDegrees=target, errorDegrees=nominal.error_degrees,
+                              nominalHoldMs=nominal.hold_ms, requestedHoldMs=actual,
+                              shortenedMs=nominal.hold_ms-actual, remainingDegrees=residual))
+    check(abs(wp.heading_error(target, poses[-3].bearing)) <= 4, "fresh result heading")
+    return decisions
+
+
 def _stage(folder, basis, floor, lane):
     doc, receipt_sha = load(folder/"receipts.json")
     check(doc["stopped"] is False and doc["defenseEnabled"] is True, "incomplete stage")
@@ -128,6 +163,8 @@ def _stage(folder, basis, floor, lane):
           and all(r["released"] and r["followingNativeTickObserved"] for r in movement["deliveries"]),
           "unresolved guarded window")
     start, start_sha = load(folder/"start.json")
+    check("laneTurnDamping" not in start or movement["handoffsRecorded"],
+          "missing steering handoff evidence")
     result, result_sha = load(folder/"result.json")
     settle, settle_sha = load(folder/"settled.json")
     target, binding = doc["target"], start["binding"]
@@ -167,6 +204,9 @@ def _stage(folder, basis, floor, lane):
               and heading == math.degrees(math.atan2(goal.x-anchor.x, goal.z-anchor.z))
               and result["goal"] == start["goal"] and result["start"] == asdict(poses[2].position)
               and result["calibrationBinding"] == binding, "wrong goal")
+    rates = {k: basis["turnCalibrationCandidate"]["rates"][k]["degreesPerMillisecondCandidate"]
+             for k in ("a", "d")}
+    requests = _steering(start, poses, actions, rates)
     traces, yaw, files = [], [], set()
     for i, entry in enumerate(actions, 1):
         action = dict(entry)
@@ -190,8 +230,8 @@ def _stage(folder, basis, floor, lane):
         else:
             check(not traces and angle <= (100 if turn else 35) and (turn or i <= 2)
                   and wp.spatial_distance(after.position, anchor) < .020, "invalid turn")
-            rate = basis["turnCalibrationCandidate"]["rates"][key_name]["degreesPerMillisecondCandidate"]
-            seed = wp.verify_turn(before, after, key_name, rate, action)
+            seed = wp.verify_turn(before, after, key_name, rates[key_name], action)
+            requests[i-1].update(holdMidpointMs=seed["holdMilliseconds"], yawDegrees=seed["observedDegrees"])
             yaw.append(seed["observedDegrees"])
         _same(feedback, dict(seed, beforeSource=before.source, afterSource=after.source), "seed feedback")
     if traces:
@@ -223,6 +263,7 @@ def _stage(folder, basis, floor, lane):
               and all(abs(p.position.y-goal.y) <= .5-.020327 for p in poses[-4:]), "arrival")
     rows = [guard.check(p.position) for p in poses]
     metrics = dict(name=folder.name, pulses=len(actions), poses=len(poses), traces=traces,
+                   laneTurnDamping=start.get("laneTurnDamping"), turnRequests=requests,
                    handoffsRecorded=movement["handoffsRecorded"], turnTravelDegrees=math.fsum(map(abs, yaw)),
                    signedTurnDegrees=math.fsum(yaw), arrivalErrorXZ=error, settleDrift=drift,
                    displacementXZ=planar_distance(anchor, poses[-1].position),
@@ -265,9 +306,12 @@ def replay(directory, stages):
         rows.append(row)
     traces = [t for r in rows for t in r["traces"]]
     counts = [c for t in traces for c in (t["captureAttempts"] or [])]
+    reductions = [request["shortenedMs"] for r in rows for request in r["turnRequests"]]
     return dict(schema="rr2.guarded-terrain-course-replay/1", status="consistent", stages=rows,
                 target=identity[0], basisSha256=pin, start=asdict(initial), end=asdict(previous),
                 legs=sum(bool(r["traces"]) for r in rows), pulses=sum(r["pulses"] for r in rows),
+                dampingEnabledLegs=sum(r["laneTurnDamping"] is True for r in rows),
+                shortenedTurns=sum(ms > 0 for ms in reductions), shortenedHoldMs=sum(reductions),
                 recordedHandoffs=sum(r["pulses"] for r in rows if r["handoffsRecorded"]),
                 heldIntermediate=sum(t["heldIntermediate"] for t in traces),
                 sampledPathXZ=math.fsum(t["pathXZ"] for t in traces),
