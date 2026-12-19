@@ -1,8 +1,8 @@
 """Offline geometry check of the pinned LEGION 1182 West stationary sample.
 
-python -B -m scripts.waypoint_player_support_1182 PATCH_DIR
+python -B -m scripts.waypoint_player_support_1182 PATCH_DIR [--sample-dir DIR --sample-sha256 HASH]
 
-Use only retained files under PATCH_DIR. The two mesh projections share a
+The optional pin covers DIR/report.json. The two mesh projections share a
 source. No fresh, simultaneous, source-joined or bridge contact is asserted.
 A completed diagnostic (including a prediction mismatch) always leaves STOP.
 """
@@ -15,7 +15,7 @@ from pathlib import Path
 import struct
 
 from scripts import waypoint_seam_reference as seam, waypoint_west_reference as west
-from scripts.compare_physical_player_context_pair import load
+from scripts.compare_physical_player_context_pair import _unique_pairs, load
 from scripts.physical_rift import _utc_tick_order_key as tick
 from scripts.summarize_native_vitals_burst import BUILD_1182
 from scripts.verify_navigation_sweep import _cross, _dot, _sub, read_mesh
@@ -41,18 +41,52 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest().upper()
 
 
-def _capture(directory, report):
-    """Only called after hashing the entire owner report against the fixed pin."""
+def _loop(doc, invocation):
+    """The reader starts its monotonic timer immediately after the UTC start."""
+    summary = json.loads(invocation["stdout"], object_pairs_hook=_unique_pairs)
+    elapsed = summary["readElapsedMilliseconds"]
+    start, end, done = map(tick, (doc["startedAtUtc"], summary["readCompletedAtUtc"], doc["completedAtUtc"]))
+    utc_ms = (end[0]-start[0]).total_seconds()*1000+(end[1]-start[1])/10000
+    _require(summary["status"] == "complete" and summary["chunkCount"] == summary["successfulChunkCount"] == 7
+             and summary["requestSha256"] == doc["source"]["requestSha256"]
+             and all(summary[k] == doc[k] for k in ("startedAtUtc", "completedAtUtc"))
+             and start < end <= done and type(elapsed) in (float, int) and 0 < elapsed <= 100
+             and abs(utc_ms-elapsed) <= 2, "joint-read-window")
+    return {k: summary[k] for k in ("requestSha256", "startedAtUtc", "readCompletedAtUtc",
+                                    "completedAtUtc", "readElapsedMilliseconds")}
+
+
+def _verify_joint(samples, *, proxy, component, phantom, shape, cached, points):
+    """Compare both seven-range samples and both outer brackets, ignoring unrelated mutable fields."""
+    sizes = {points: 64, proxy: 152, component+0xE0: 8, phantom+0x20: 8,
+             shape: 80, phantom+0xF0: 64, cached: 272}
+
+    def fields(chunks):
+        _require(len(sizes) == 7 and {k: len(v) for k, v in chunks.items()} == sizes, "joint-ranges")
+        data = dict(chunks)
+        header, position = data[proxy], data[cached]
+        data[proxy] = header[:8]+header[0x40:0x48]+header[0x88:0x98]
+        data[cached] = position[:8]+position[0x10:0x18]+position[0x48:0x54]
+        return data
+
+    reference = fields(samples[0])
+    _require(all(fields(sample) == reference for sample in samples[1:]), "changed-joint-support")
+
+
+def _capture(directory, report, *, joint=False):
+    """Only called after hashing the entire owner report against its pin."""
     files, hashes = {}, {}
+    _require(len(report["retainedAcquisitionFiles"]) == 76, "incomplete")
     for row in report["retainedAcquisitionFiles"]:
         name = row["path"]
-        _require(Path(name).name == name and name not in files, "file-name")
+        _require(Path(name).name == name and ":" not in name and name.endswith(".json")
+                 and name not in files and isinstance(row["sha256"], str), "file-name")
         files[name], hashes[name] = load(directory/name, row["sha256"])
-    _require(len(files) == 76, "incomplete")
+        _require((directory/name).stat().st_size == row["byteLength"], "file-size")
     identity = dict(report["identity"])
     _require(identity.pop("processStartUtcTicksDecimal") == str(identity["processStartUtcTicks"])
              and identity["executableSha256"] == BUILD_1182, "epoch")
-    stamps = []
+    stamps, loops = [], []
 
     def snapshot(name):
         doc = files[name+".snapshot.json"]
@@ -63,6 +97,8 @@ def _capture(directory, report):
                          ("processId", "processStartUtcTicks", "executableSha256"))
                  and files[name+".invocation.json"]["exitCode"] == 0, "snapshot")
         stamps.extend([doc["startedAtUtc"], doc["completedAtUtc"]])
+        if joint and name.startswith("stored-manifold-points-"):
+            loops.append(_loop(doc, files[name+".invocation.json"]))
         chunks = {}
         for row in doc["chunks"]:
             raw = base64.b64decode(row["bytesBase64"], validate=True)
@@ -104,7 +140,8 @@ def _capture(directory, report):
               "stored-manifold-header", "stored-manifold-points")
     initial = {stage: snapshot(stage+"-before") for stage in stages}
     final = {stage: snapshot(stage+"-after") for stage in (stages[3], stages[2], stages[0], stages[1])}
-    _require(snapshot("ownership-recheck")[phantom+0x20] == shape_link
+    owner = snapshot("ownership-recheck")
+    _require(owner[phantom+0x20] == shape_link
              and all(tick(i) <= tick(j) for i, j in zip(stamps, stamps[1:])), "bracket")
     for group in (initial, final):
         transform = group[stages[0]][phantom+0xF0]
@@ -136,8 +173,53 @@ def _capture(directory, report):
                  and struct.unpack_from("<3f", transform, 16) == (0, 1, 0)
                  and center == [x+y for x, y in zip(root, lower)], "shape-or-pose")
     _require(initial[stages[0]] == final[stages[0]], "changed-pose")
+    extra = {}
+    if joint:
+        candidate = report["jointSupportCandidate"]
+        elapsed = [item["readElapsedMilliseconds"] for item in loops]
+        _require(candidate["STOP"] is True and candidate["sampledSimultaneously"] is False
+                 and candidate["navigationQualified"] is False and candidate["currentFrameContactQualified"] is False
+                 and type(candidate["rangesPerSnapshot"]) is int and candidate["rangesPerSnapshot"] == 7
+                 and candidate["readLoopMilliseconds"] == elapsed
+                 and all(type(v) in (float, int) for v in candidate["readLoopMilliseconds"])
+                 and type(candidate["maxReadLoopMilliseconds"]) in (float, int)
+                 and candidate["maxReadLoopMilliseconds"] == max(elapsed), "joint-summary")
+        # The retained owner recheck includes a 24-byte bucket node with a
+        # key/entity pair, plus the independently read local player key.
+        key = report["playerUnitKey"]
+        _require(type(key) is int and 0 < key < 2**64, "player-key")
+        pair = struct.pack("<QQ", key, int(report["localPlayerEntity"], 16))
+        _require(pair[:8] in owner.values() and any(data[8:] == pair for data in owner.values())
+                 and manifold["localPlayerEntity"] == report["localPlayerEntity"]
+                 and manifold["ownedHavokWorld"] == report["world"], "joint-player")
+        _require(report["schema"] == "riftworld.local-player-havok-ownership/1"
+                 and all(report["target"][k] == v for k, v in report["identity"].items() if k in
+                         ("processId", "processStartUtcTicks", "processStartUtcTicksDecimal", "executableSha256"))
+                 and manifold["target"] == {k: v for k, v in identity.items() if k != "executablePath"}
+                 and manifold["proxyAddress"] == report["proxy"] and manifold["componentAddress"] == report["component"]
+                 and manifold["storedManifoldCount"] == 1 and report["directEntityEquality"] is True
+                 and all(d["playerEntity"] == report["localPlayerEntity"] and d["ownedHavokWorld"] == report["world"]
+                         and d["sameEntityAsHavokProxy"] is True for d in (position, pose)), "joint-owner")
+        for side, stamp in (("before", stamps[0]), ("after", stamps[-1])):
+            attestation = files[f"identity-{side}.json"]
+            target = dict(attestation["target"])
+            target["moduleBaseAddress"] = int(target["moduleBaseAddress"], 16)
+            at = tick(attestation["capturedAtUtc"])
+            _require(target == identity and (at <= tick(stamp) if side == "before" else at >= tick(stamp)),
+                     "joint-identity")
+        pointer = int(manifold["storedManifoldPointer"], 16)
+        samples = []
+        for group in (initial, final):
+            inside = group[stages[3]]
+            outer = {**group[stages[0]], **group[stages[1]], **group[stages[2]],
+                     phantom+0x20: shape_link, pointer: inside[pointer]}
+            samples.extend((outer, inside))
+        _verify_joint(samples, proxy=proxy, component=component, phantom=phantom, shape=shape,
+                      cached=int(position["positionComponent"], 16), points=pointer)
+        extra["jointRead"] = dict(rangesPerSnapshot=7, maxReadLoopMilliseconds=max(elapsed), windows=loops,
+                                  sampledSimultaneously=False)
     # Drop the initial phantom list and closing ownership check from the pose window.
-    return root, point, capsule, [stamps[2], stamps[-3]]
+    return root, point, capsule, [stamps[2], stamps[-3]], extra
 
 
 def _support(mesh, point):
@@ -186,10 +268,14 @@ def _measure(root, point, radius, west_mesh, seam_mesh):
                 float32MatchesStoredPoint=rounded == p)
 
 
-def review(patch):
+def review(patch, *, sample_dir=None, sample_sha256=None):
     patch = Path(patch)
-    report, digest = load(patch/OWNER/"report.json", REPORT)
-    root, point, capsule, times = _capture(patch/OWNER, report)
+    _require((sample_dir is None) == (sample_sha256 is None), "sample-pair")
+    joint = sample_dir is not None
+    directory = Path(sample_dir) if joint else patch/OWNER
+    report, digest = load(directory/"report.json", sample_sha256 if joint else REPORT)
+    _require(not joint or isinstance(report.get("jointSupportCandidate"), dict), "missing-joint-support")
+    root, point, capsule, times, extra = _capture(directory, report, joint=joint)
     west_mesh, _ = read_mesh(patch/"livecheck-position-01/terrain-6912-3072.obj", west.FLOOR)
     seam_mesh, _ = read_mesh(patch/"seam-01/terrain.obj", seam.FLOOR)
     return dict(schema="rr2.player-support-1182/1", reportSha256=digest,
@@ -202,16 +288,18 @@ def review(patch):
                 comparison=_measure(root, point, capsule["radius"], west_mesh, seam_mesh),
                 scope="One stationary stored point. The scalar is tested as distance. "
                       "West and Seam share terrain data. No freshness, bridge or travel inference.",
-                **FLAGS)
+                **extra, **FLAGS)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("patch", type=Path)
+    parser.add_argument("--sample-dir", type=Path, help="Directory containing the joint report and all retained reads")
+    parser.add_argument("--sample-sha256", help="Exact SHA256 of that report.json")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(review(args.patch), allow_nan=False))
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, struct.error):
+        print(json.dumps(review(**vars(args)), allow_nan=False))
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError, IndexError, struct.error):
         print(json.dumps(dict(status="unqualified", **FLAGS)))
         return 2
     return 0

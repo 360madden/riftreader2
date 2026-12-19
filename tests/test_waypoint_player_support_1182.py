@@ -10,6 +10,8 @@ from unittest.mock import patch
 from scripts import waypoint_player_support_1182 as support
 
 ARCHIVE = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
+JOINT = ARCHIVE/"bridge-variant/player-1182-03"
+JOINT_PIN = "DCB764F60E9C832F1E36731BE801A50D3ADB87FC9CE535340033A9685A4FB92A"
 ROOT = [7164.19189453125, 871.771484375, 3075.890625]
 POINT = dict(pointXYZ=[7164.19189453125, 871.7664794921875, 3075.88916015625],
              normalXYZ=[-0., 0.9999861717224121, 0.005279467906802893],
@@ -19,6 +21,63 @@ FACE = [(7166., 871.7266845703125, 3074.), (7164., 871.7161865234375, 3076.),
 
 
 class PlayerSupportTests(unittest.TestCase):
+    def test_explicit_sample_requires_both_arguments_and_no_old_style_downgrade(self):
+        for args in (["--sample-dir", "unused"], ["--sample-sha256", support.REPORT]):
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(support.main(["unused", *args]), 2)
+            self.assertTrue(json.loads(output.getvalue())["STOP"])
+        with self.assertRaisesRegex(ValueError, "sample-pair"):
+            support.review(ARCHIVE, sample_dir=ARCHIVE/support.OWNER)
+        if (ARCHIVE/support.OWNER/"report.json").exists():
+            with self.assertRaisesRegex(ValueError, "missing-joint-support"):
+                support.review(ARCHIVE, sample_dir=ARCHIVE/support.OWNER, sample_sha256=support.REPORT)
+
+    def test_joint_loop_bound_and_utc_request_agreement(self):
+        start = "2026-12-19T00:00:00.0000001Z"
+        end = "2026-12-19T00:00:00.1020001Z"
+        doc = dict(startedAtUtc=start, completedAtUtc=end, source=dict(requestSha256="AB"*32))
+        summary = dict(status="complete", chunkCount=7, successfulChunkCount=7,
+                       startedAtUtc=start, completedAtUtc=end, requestSha256="AB"*32,
+                       readElapsedMilliseconds=100, readCompletedAtUtc=end)
+
+        def loop(**kwargs):
+            return support._loop(doc, dict(stdout=json.dumps({**summary, **kwargs})))
+
+        self.assertEqual(loop()["readElapsedMilliseconds"], 100)
+        for changes in (dict(readElapsedMilliseconds=100.01), dict(readElapsedMilliseconds=0),
+                        dict(readElapsedMilliseconds=99.99), dict(readElapsedMilliseconds=True),
+                        dict(readCompletedAtUtc=start), dict(readCompletedAtUtc="2026-12-19T00:00:00.1020002Z"),
+                        dict(startedAtUtc=end), dict(completedAtUtc=start), dict(requestSha256="BA"*32),
+                        dict(status="partial"), dict(chunkCount=8), dict(successfulChunkCount=6)):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "joint-read-window"):
+                loop(**changes)
+
+    def test_joint_semantics_recheck_every_range_in_both_brackets(self):
+        addresses = dict(proxy=1024, component=2048, phantom=3072, shape=4096, cached=5120, points=6144)
+        original = {1024: bytes(152), 2048+224: bytes(8), 3072+32: bytes(8), 3072+240: bytes(64),
+                    4096: bytes(80), 5120: bytes(272), 6144: bytes(64)}
+
+        def changed(index, address, offset):
+            samples = [dict(original) for _ in range(4)]
+            row = samples[index]
+            if offset is None:
+                del row[address]
+            else:
+                data = bytearray(row[address])
+                data[offset] = 1
+                row[address] = bytes(data)
+            support._verify_joint(samples, **addresses)
+
+        # Do not require unrelated proxy and position state to be static.
+        changed(1, 1024, 8)
+        changed(2, 5120, 84)
+        for index in range(4):
+            for address, offset in ((1024, 0), (1024, 64), (1024, 151), (2048+224, 0),
+                                    (3072+32, 7), (3072+240, 63), (4096, 24), (5120, 0),
+                                    (5120, 16), (5120, 83), (6144, 63), (6144, None)):
+                with self.subTest(index=index, address=address, offset=offset), self.assertRaises(ValueError):
+                    changed(index, address, offset)
+
     def test_observed_point_matches_only_after_final_rounding(self):
         value = support._measure(ROOT, POINT, .25, [FACE], [FACE])
         self.assertNotEqual(value["predictedPointXYZ"], POINT["pointXYZ"])
@@ -80,6 +139,36 @@ class PlayerSupportTests(unittest.TestCase):
                     "manifoldFreshnessVerified", "storedScalarMeaningVerified", "sourceObjectJoined",
                     "worldCollisionVerified", "physicalBlockingQualified", "sampledSimultaneously"):
             self.assertIs(result[key], False)
+
+    @unittest.skipUnless((JOINT/"report.json").exists() and (ARCHIVE/support.OWNER/"report.json").exists(),
+                         "local stationary comparisons absent")
+    def test_joint_projection_uses_outer_and_nested_reads(self):
+        actual = support.review(ARCHIVE, sample_dir=JOINT, sample_sha256=JOINT_PIN)
+        baseline = support.review(ARCHIVE)
+        self.assertNotIn("jointRead", baseline)
+        self.assertEqual(actual["comparison"], baseline["comparison"])
+        self.assertEqual(actual["pointsSha256"], baseline["pointsSha256"])
+        self.assertEqual(actual["reportSha256"], JOINT_PIN)
+        self.assertTrue(actual["STOP"])
+        self.assertFalse(actual["sampledSimultaneously"] or actual["currentFrameContactQualified"])
+        reads = actual["jointRead"]
+        self.assertFalse(reads["sampledSimultaneously"])
+        self.assertEqual(reads["rangesPerSnapshot"], 7)
+        self.assertEqual(reads["maxReadLoopMilliseconds"], max(w["readElapsedMilliseconds"]
+                                                             for w in reads["windows"]))
+        with self.assertRaisesRegex(ValueError, "sha-mismatch"):
+            support.review(ARCHIVE, sample_dir=JOINT, sample_sha256="AB"*32)
+
+    @unittest.skipUnless((JOINT/"report.json").exists(), "local joint 1182 archive absent")
+    def test_joint_checks_summary_and_player_against_retained_inputs(self):
+        report, _ = support.load(JOINT/"report.json", JOINT_PIN)
+        joint = report["jointSupportCandidate"]
+        with self.assertRaisesRegex(ValueError, "joint-player"):
+            support._capture(JOINT, dict(report, playerUnitKey=report["playerUnitKey"]+1), joint=True)
+        for change in (dict(sampledSimultaneously=True), dict(maxReadLoopMilliseconds=1.),
+                       dict(rangesPerSnapshot=6), dict(readLoopMilliseconds=joint["readLoopMilliseconds"][::-1])):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "joint-summary"):
+                support._capture(JOINT, dict(report, jointSupportCandidate=dict(joint, **change)), joint=True)
 
     @unittest.skipUnless((ARCHIVE/support.OWNER/"report.json").exists(), "local 1182 archive absent")
     def test_rechecks_both_raw_brackets_independently_of_summary(self):
