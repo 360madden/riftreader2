@@ -429,6 +429,27 @@ class WireTests(unittest.TestCase):
                 self.assertEqual(scanner.main(args[:-1]+["33"]), 2)
             self.assertEqual(json.loads(output.getvalue())["status"], "blocked")
 
+    def test_cli_captures_discovered_hint_before_close_and_prints_after_check(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp)/"target.json"
+            path.write_text(json.dumps(TARGET), encoding="ascii")
+            region = self.open.return_value = Bands()
+            region.publish(1, sample())
+            def emit(_):
+                self.advance(.2)
+                if self.seconds < .3:
+                    region.publish(-1, sample(11, 40.2))
+                else:
+                    region.publish(2, sample(12, 40.4))
+            self.sleep.side_effect = emit
+            args = ["--target", str(path), "--session-id", NONCE, "--player-id", PLAYER, "--samples", "3"]
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(scanner.main(args), 0)
+            self.assertTrue(region.closed)
+            self.assertEqual(self.pin.call_count, 3)
+            self.assertEqual(json.loads(output.getvalue())["coverageSha256"],
+                             scanner._fingerprint(TARGET, NONCE, PLAYER, START//scanner.BAND-1))
+
 
 if __name__ == "__main__":
     unittest.main()

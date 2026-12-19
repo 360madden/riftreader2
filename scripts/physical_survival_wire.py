@@ -350,8 +350,9 @@ def main(argv=None):
                 report = consumer.snapshot()
                 samples.append({key: report[key] for key in
                                 ("epoch", "sequence", "frameTime", "baseline", "wireSha256", "acquisition")})
+            hint = consumer.coverage_sha256
         print(json.dumps(dict(status="observed-candidate", samples=samples,
-                              coverageSha256=consumer.coverage_sha256,
+                              coverageSha256=hint,
                               inputSent=False, STOP=True, executionEligible=False), allow_nan=False))
     except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError) as exc:
         reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("survival-wire-") else "invalid-capture"
