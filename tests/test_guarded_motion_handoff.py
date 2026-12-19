@@ -26,6 +26,27 @@ def withheld(key="w", *, combat=True, hp=18208):
 
 
 class HandoffTests(unittest.TestCase):
+    def test_interior_start_rechecks_current_lua_position_before_dispatch(self):
+        window, pool = Mock(), Mock()
+        window.reader, window.key, window.defend = Path("native"), 10, True
+        window.remaining.return_value = 10.
+        window.last.frame = dict(player=dict(id="u000000000000000A", player=True, coordX=0.,
+                                             coordY=10., coordZ=1.))
+        gate = guarded.MotionGate(window, pool)
+        gate.check, gate.idle = Mock(), Mock()
+        gate.watch_entry = Mock(side_effect=ValueError("outside interior"))
+        command = ["native", "move-key", "--no-focus", "--execute", "--trace-xyz"]
+        action = SimpleNamespace(key="w", hold_ms=100)
+        pose = SimpleNamespace(acquired=time.monotonic(), position=guarded.wp.Position(0., 10., 1.))
+        with self.assertRaisesRegex(ValueError, "outside interior"):
+            gate.move(Mock(), command, action, pose)
+        gate.watch_entry.assert_called_once_with(pose.position)
+        window.last.frame["player"]["coordZ"] = 1.2
+        with self.assertRaisesRegex(guarded.DefenseError, "lua-pose"):
+            gate.move(Mock(), command, action, pose)
+        pool.submit.assert_not_called()
+        self.assertEqual(gate.pulses, 0)
+
     def test_inflight_hazard_waits_for_release_and_rejects_mixed_evidence(self):
         for kind in ("normal", "stop-during-hold", "stop-during-settle", "external", "gap", "lost",
                      "failed-exit", "unexpected-success"):

@@ -33,9 +33,51 @@ class CheckpointStageTests(unittest.TestCase):
         for op in ("align_heading", "run_leg"):
             self.enterContext(patch.object(stage.wp, op, side_effect=AssertionError))
 
-    def run_one(self):
+    def run_one(self, **options):
         return stage.run_stage(self.adapter, self.window, None, cp.ZONE,
-                               approach=True, damp_lane=True, next_watch_root=self.root)
+                               approach=True, damp_lane=True, next_watch_root=self.root, **options)
+
+    def midlane(self, z=1.):
+        self.window.last.frame.update(sequence=23)
+        self.window.last.frame["player"]["coordZ"] = z
+        self.read.return_value = stage.wp.Snapshot(stage.wp.Position(0., 10., z), 0., 2., "mock")
+
+    def test_interior_run_requires_explicit_mode_and_rechecks_remaining_lane(self):
+        self.midlane()
+        with self.assertRaisesRegex(ValueError, "one Watch"):
+            self.run_one()
+        result = self.run_one(watch_interior=True)
+        self.assertFalse(result["inputSent"])
+        self.assertEqual(result["approach"]["action"], "walk")
+        self.assertEqual(result["approach"]["station"], dict(x=0., y=10., z=2.))
+        interior = dict(luaSequence=23, luaPosition=dict(x=0., y=10., z=1.),
+                        luaSelectedAt=result["watchInterior"]["luaSelectedAt"],
+                        nativeProjection=dict(along=1., lateral=0., remaining=1.))
+        self.assertGreater(interior["luaSelectedAt"], 0)
+        self.assertEqual(result["watchInterior"], interior)
+        self.assertEqual(json.loads((self.root/"start.json").read_bytes())["watchInterior"], interior)
+        with self.assertRaisesRegex(stage.DefenseError, "interior-moved"):
+            self.gate.watch_entry(stage.wp.Position(.04, 10., 1.))
+        self.adapter.pulse.assert_not_called()
+
+    def test_interior_cannot_fall_back_to_anchor_or_cross_an_end_boundary(self):
+        for z in (0., .301, .31, 1.70, 2.):
+            self.midlane(z)
+            with self.subTest(z=z), self.assertRaises(ValueError):
+                self.run_one(watch_interior=True)
+        self.midlane(.32)
+        self.read.return_value = stage.wp.Snapshot(stage.wp.Position(0., 10., .305), 0., 2., "mock")
+        with self.assertRaises(ValueError):
+            self.run_one(watch_interior=True)
+        self.gate.idle.assert_not_called()
+        self.adapter.pulse.assert_not_called()
+
+    def test_interior_needs_explicit_watch_approach(self):
+        for root, option in ((None, True), (self.root, 1), (self.root, "yes")):
+            with self.subTest(option=option), self.assertRaisesRegex(stage.DefenseError, "invalid-watch-interior"):
+                stage.run_stage(self.adapter, self.window, None, cp.ZONE, approach=True,
+                                next_watch_root=root, watch_interior=option)
+        self.build.assert_not_called()
 
     def test_one_dry_turn_replays_against_stationary_pose(self):
         result = self.run_one()
@@ -90,6 +132,8 @@ class CheckpointStageTests(unittest.TestCase):
                 " --basis-sha256 b --review-dir r --reviewed-image-sha256 i --output-dir o").split()
         with patch.object(stage, "_load", side_effect=AssertionError), redirect_stderr(StringIO()):
             for extra in ("--approach", "--next-watch-root r --turn-to 0",
+                          "--watch-interior --approach --floor f --origin 0 1 2 --reference p s "
+                          "--lane-bearing 0 --lane-length 2",
                           "--next-watch-root r --approach --origin 0 1 2",
                           "--next-watch-root r --approach --lane-bearing 0",
                           "--next-watch-root r --approach --watch-root s"):
