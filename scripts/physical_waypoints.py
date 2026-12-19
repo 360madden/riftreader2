@@ -434,17 +434,20 @@ def pose_drift(first, second):
             abs(heading_error(second.bearing, first.bearing)))
 
 
-def verify_stopped_pose(adapter, *, after="STOP"):
+def verify_stopped_pose(adapter, *, after="STOP", stop=None):
     """Measure two post-action poses; native key-release evidence stays separate."""
     evidence = {"status": "unavailable", "samples": [], "xyzDrift": None,
                 "yawDriftDegrees": None, "maxXyzDrift": .05, "maxYawDriftDegrees": .5,
                 "qualification": f"Two native candidate poses after {after}; separate from per-pulse key-release evidence"}
     try:
-        time.sleep(.35)
+        wait = time.sleep if stop is None else stop.wait
+        if wait(.35) and stop is not None:
+            raise Stopped("Stopped during pose verification")
         first = adapter.read()
         evidence["samples"].append({"source": first.source, "position": asdict(first.position),
                                     "bearing": first.bearing, "acquired": first.acquired})
-        time.sleep(.25)
+        if wait(.25) and stop is not None:
+            raise Stopped("Stopped during pose verification")
         second = adapter.read()
         evidence["samples"].append({"source": second.source, "position": asdict(second.position),
                                     "bearing": second.bearing, "acquired": second.acquired})
@@ -901,7 +904,8 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
                     controller.observe(current.position, time.monotonic() - started)
                 check_stop()
                 settling = time.monotonic()
-                time.sleep(.15)
+                if stop.wait(.15):
+                    raise Stopped("Stopped while confirming arrival")
                 settled = _read_feedback(adapter, current, settling)
                 controller.confirm_released_settle(settled.position, current.position)
                 if controller.status != "arrived":

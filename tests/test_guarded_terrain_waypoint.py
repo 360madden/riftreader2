@@ -14,6 +14,17 @@ def pose(x=0, z=0, heading=0, delay=0, source="position-b"):
 
 
 class GuardedTerrainTests(unittest.TestCase):
+    def test_stop_verification_services_the_guard_during_both_waits(self):
+        for abort, expected in [(0, 0), (1, 1), (2, 2)]:
+            adapter, gate = Mock(), Mock()
+            adapter.read.side_effect = [pose(source="first"), pose(source="second")]
+            gate.wait.side_effect = [abort == 0, abort == 1]
+            with patch.object(guarded.wp.time, "sleep", side_effect=AssertionError):
+                result = guarded.wp.verify_stopped_pose(adapter, stop=gate)
+            self.assertEqual(result["status"], "pass" if abort == 2 else "unavailable")
+            self.assertEqual(adapter.read.call_count, expected)
+            self.assertEqual([c.args[0] for c in gate.wait.call_args_list], [.35, .25][:abort+1])
+
     def test_goal_checks_the_actual_start_and_required_turn(self):
         start = pose()
         adapter = NS()

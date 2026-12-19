@@ -294,7 +294,7 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None):
                                 arrival_bounds=wp.ArrivalBounds.independent_reads(
                                     horizontal_error=.01, height_error=.020327))
         _save(window.root / "result.json", result)
-        settled = wp.verify_stopped_pose(adapter, after=result["status"])
+        settled = wp.verify_stopped_pose(adapter, after=result["status"], stop=gate)
         _save(window.root / "settled.json", settled)
         _check(settled["status"] == "pass" and result["allPulsesReleased"]
                and result["pulses"] == gate.pulses, "unverified-stop")
