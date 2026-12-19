@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import PureWindowsPath
 import unittest
 
-from scripts.waypoint_motion_interlock import BUILD_1182, validate_release
+from scripts.waypoint_motion_interlock import BUILD_1182, validate_position_veto, validate_release, validate_withheld
 
 
 BASE = datetime(2026, 12, 20, tzinfo=timezone.utc)
@@ -76,8 +76,34 @@ def fixture(key="a", *, stopped=False, sent=True, early=False, completed=True):
     return r, config
 
 
+def position_fixture(key="a", **options):
+    row, cfg = fixture(key, **options)
+    cfg["expected_position"] = (7164.19, 871.772, 3075.89)
+    sample = dict(unitKey="789", startedAtUtc=at(-20), completedAtUtc=at(-10), captureAttempts=1)
+    row["interlock"]["positionCheck"] = dict(
+        sample, expected=dict(zip("xyz", cfg["expected_position"])),
+        observed=dict(x=7164.19189453125, y=871.771484375, z=3075.890625))
+    if key == "w":
+        row["xyzFeedback"]["beforeXYZ"] = dict(sample, x=7164.192, y=871.7715, z=3075.8906)
+    return row, cfg
+
+
+def position_veto(key="a"):
+    row, cfg = fixture(key, stopped=True, sent=False, early=True)
+    del cfg["hazard"]
+    cfg.update(now=BASE+timedelta(milliseconds=200), expected_position=(7164.23, 871.772, 3075.89))
+    check = position_fixture(key)[0]["interlock"]["positionCheck"]
+    check["expected"] = dict(zip("xyz", cfg["expected_position"]))
+    row["reason"] = "interlock-position-changed-before-admission"
+    row["interlock"].update(
+        reason="position-changed", stopRequested=False, checkedAtUtc=at(25), positionCheck=check,
+        idle=dict(playerKey="789", selectedTargetKey="0", combat=False, health=18208,
+                  maximumHealth=18208, sampledAtUtc=at(0)))
+    return row, cfg
+
+
 class ReleaseTests(unittest.TestCase):
-    def invalid(self, r, config, *changes):
+    def invalid(self, r, config, *changes, validator=validate_release):
         for dotpath, value in changes:
             with self.subTest(path=dotpath, value=value), self.assertRaises(ValueError):
                 row = deepcopy(r)
@@ -86,7 +112,102 @@ class ReleaseTests(unittest.TestCase):
                 for part in parts:
                     node = node[int(part) if part.isdigit() else part]
                 node[key] = value
-                validate_release(row, **config)
+                validator(row, **config)
+
+    def test_position_pin_required_on_all_admitted_pulses_including_interrupts(self):
+        for key in "adw":
+            for options in ({}, dict(stopped=True), dict(stopped=True, completed=False),
+                            dict(stopped=True, completed=False, sent=False)):
+                with self.subTest(key=key, options=options):
+                    r, cfg = position_fixture(key, **options)
+                    tick = 300 if options.get("sent", True) else 100
+                    self.assertEqual(validate_release(r, **cfg), tick)
+                    for pos in ((1, 2, 3), (True, 0, 0), (0, 1), list(cfg["expected_position"])):
+                        with self.assertRaises(ValueError):
+                            validate_release(r, **dict(cfg, expected_position=pos))
+                    del r["interlock"]["positionCheck"]
+                    with self.assertRaises(ValueError):
+                        validate_release(r, **cfg)
+                    del cfg["expected_position"]
+                    self.assertEqual(validate_release(r, **cfg), tick)
+        early, cfg = fixture("w", stopped=True, sent=False, early=True)
+        self.assertEqual(validate_release(early, expected_position=(1., 2., 3.), **cfg), 100)
+        self.invalid(early, cfg, ("interlock.positionCheck", None))
+
+    def test_position_check_always_verified_and_matches_w_trace_single_precision(self):
+        r, cfg = position_fixture("w")
+        del cfg["expected_position"]
+        self.assertEqual(validate_release(r, **cfg), 300)
+        self.invalid(r, cfg, ("interlock.positionCheck", None),
+                     ("interlock.positionCheck.unitKey", "9"),
+                     ("interlock.positionCheck.expected.x", float("nan")),
+                     ("interlock.positionCheck.expected.y", 870.),
+                     ("interlock.positionCheck.observed.z", float("inf")),
+                     ("interlock.positionCheck.observed.x", 7164.192),
+                     ("interlock.positionCheck.observed.extra", 1),
+                     ("interlock.positionCheck.captureAttempts", True),
+                     ("interlock.positionCheck.captureAttempts", 4),
+                     ("interlock.positionCheck.extra", False),
+                     ("xyzFeedback.beforeXYZ.x", 7164.193),
+                     ("xyzFeedback.beforeXYZ.y", False),
+                     ("xyzFeedback.beforeXYZ.z", 3075.889),
+                     ("xyzFeedback.beforeXYZ.captureAttempts", 2),
+                     ("xyzFeedback.beforeXYZ.startedAtUtc", at(-21)),
+                     ("xyzFeedback.beforeXYZ.completedAtUtc", at(-9)))
+        r["interlock"]["positionCheck"]["captureAttempts"] = 3
+        r["xyzFeedback"]["beforeXYZ"]["captureAttempts"] = 3
+        self.assertEqual(validate_release(r, **cfg), 300)
+
+    def test_xyz_window_ends_at_actual_down_or_executor_start_without_down(self):
+        for sent, first in ((True, -230), (False, -240)):
+            r, cfg = position_fixture("d", stopped=True, sent=sent, completed=sent)
+            r["interlock"]["positionCheck"]["startedAtUtc"] = at(first)
+            self.assertEqual(validate_release(r, **cfg), 300 if sent else 100)
+            self.invalid(r, cfg, ("interlock.positionCheck.startedAtUtc", at(first-.001)),
+                         ("interlock.positionCheck.startedAtUtc", at(-9)),
+                         ("interlock.positionCheck.completedAtUtc", at(.001)))
+
+    def test_distance_is_strict_xyz_with_equality_only_a_veto(self):
+        for make, validate, tick in ((position_fixture, validate_release, 300),
+                                     (position_veto, validate_position_veto, 100)):
+            r, cfg = make()
+            pin = r["interlock"]["positionCheck"]
+            pin["observed"] = dict.fromkeys("xyz", 0.)
+            for position, veto in (((.019999, 0., 0.), False), ((0., .020, 0.), True),
+                                   ((.012, .012, .012), True)):
+                with self.subTest(make=make.__name__, position=position):
+                    cfg["expected_position"] = position
+                    pin["expected"] = dict(zip("xyz", position))
+                    if veto == (make is position_veto):
+                        self.assertEqual(validate(r, **cfg), tick)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "position-drift"):
+                            validate(r, **cfg)
+
+    def test_position_veto_requires_exact_idle_pins_no_input_and_unchanged_tick(self):
+        for key in "adw":
+            r, cfg = position_veto(key)
+            self.assertEqual(validate_position_veto(r, **cfg), 100)
+            with self.assertRaises(ValueError):
+                validate_release(r, hazard=True, **cfg)
+            with self.assertRaises(ValueError):
+                validate_withheld(r, **{k: v for k, v in cfg.items() if k != "expected_position"})
+        self.invalid(r, cfg, ("inputSent", True), ("keySendEvents", [{}]), ("keyDownAttempts", 1),
+                     ("keyDownInsertions", False), ("windowsInputAttempted", True),
+                     ("releaseSucceeded", True), ("interlock.lastInputTick", 99),
+                     ("interlock.externalInput", True), ("interlock.stopRequested", True),
+                     ("interlock.idleChange", {}), ("interlock.idle.combat", True),
+                     ("interlock.idle.health", 18207), ("interlock.idle.selectedTargetKey", "1"),
+                     ("interlock.idle.playerKey", "1"), ("interlock.idle.sampledAtUtc", at(-11)),
+                     ("interlock.positionCheck.startedAtUtc", at(-225.001)),
+                     ("interlock.positionCheck.expected.x", 7164.231),
+                     ("interlock.checkedAtUtc", at(-1)), ("interlock.checkedAtUtc", at(201)),
+                     ("interlock.positionCheck.unitKey", "1"), ("interlock.positionCheck.observed.x", 7164.23),
+                     validator=validate_position_veto)
+        for change in (dict(expected_position=None), dict(expected_position=(1., 2., 3.)),
+                       dict(now=BASE+timedelta(milliseconds=251))):
+            with self.assertRaises(ValueError):
+                validate_position_veto(r, **dict(cfg, **change))
 
     def test_full_pulse_new_tick_and_race_after_completion(self):
         for key in "adw":
