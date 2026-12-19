@@ -41,6 +41,56 @@ public sealed class PlayerActionGuardTests
         Assert.Throws<InvalidDataException>(() => Check(after: Context(5, true)));
     }
 
+    private static PlayerActionObservation Watch(CurrentBuildPlayerContextObservation before,
+        CurrentBuildVitalsObservation hp, CurrentBuildPlayerContextObservation after, int elapsed = 7) =>
+        PlayerActionGuard.Validate(Identity, Player, Maximum, false, before, hp, after,
+            Start, Start.AddMilliseconds(elapsed), TimeSpan.FromMilliseconds(elapsed), reportIdleChange: true);
+
+    [Theory]
+    [InlineData(true, Maximum)]
+    [InlineData(true, Maximum - 1)]
+    [InlineData(false, Maximum - 1)]
+    [InlineData(false, 1)]
+    public void WatchVetoRetainsOnlyTheVerifiedIdleChange(bool combat, long health)
+    {
+        var before = Context(1, combat);
+        var after = Context(5, combat);
+        var hp = Vitals(health);
+        var alert = Assert.Throws<PlayerIdleChangedException>(() => Watch(before, hp, after));
+        Assert.Equal("combat-or-health-changed", alert.Message);
+        Assert.Equal(new PlayerActionObservation(combat, 0, health, Maximum, Player, before.StartedAtUtc),
+            alert.Observation);
+        // Opt-in observation can never make a normal action pass.
+        Assert.Throws<InvalidDataException>(() => Check(before: before, vitals: hp, after: after));
+    }
+
+    [Fact]
+    public void UnknownOrChangingStateCannotBeReportedAsAnAlert()
+    {
+        Assert.Equal(Check(), Watch(Context(1), Vitals(), Context(5)));
+        var before = Context(1, true);
+        var after = Context(5, true);
+        var hp = Vitals(1);
+        foreach (var bad in new[]
+        {
+            Context(5), Context(5, true, 42), after with { CombatStatus = "unknown" },
+            after with { RawCombat = 0 }, after with { RawCombat = 2 },
+            after with { Owner = 1 }, after with { Entity = 1 }, after with { UnitKey = 1 }
+        })
+            Assert.Throws<InvalidDataException>(() => Watch(before, hp, bad));
+        Assert.Throws<InvalidDataException>(() => Watch(Context(1), hp, after));
+        Assert.Throws<InvalidDataException>(() => Watch(Context(1, true, 42), hp, Context(5, true, 42)));
+        Assert.Throws<InvalidDataException>(() => Watch(before, hp, after, 501));
+        foreach (var bad in new[]
+        {
+            Vitals(0), Vitals(-1), Vitals(Maximum + 1), hp with { UnitKey = 3 },
+            hp with { Health = hp.Health with { Current = null } },
+            hp with { Health = hp.Health with { Maximum = Maximum + 1 } },
+            hp with { Health = hp.Health with { Status = "unknown" } }
+        })
+            Assert.Throws<InvalidDataException>(() => Watch(before, bad, after));
+    }
+
     [Fact]
     public void DefenseRequiresBothCombatObservationsAndPositiveHealthWithoutNeedingSelection()
     {

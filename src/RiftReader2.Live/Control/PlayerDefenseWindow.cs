@@ -16,6 +16,8 @@ internal sealed class PlayerDefenseWindow
     private string[]? readyArguments;
     private int remaining = 64;
     private bool closed;
+    private uint idleTick;
+    private bool alerted;
 
     internal PlayerActionCommand.Options Options { get; }
 
@@ -27,11 +29,26 @@ internal sealed class PlayerDefenseWindow
         template = args.Where(value => value is not ("--standby" or "--execute")).ToArray();
         execute = args.Contains("--execute");
         Options = PlayerActionCommand.Parse(template);
+        idleTick = Options.InputTick;
         if (!Options.Defending || Options.Pins.OldTarget != 0)
             throw new InvalidDataException("Standby requires defend-4 and an initially empty selection.");
     }
 
     internal string[] Initial => Replace(template, "--operation", "idle-check");
+
+    // The guard may become aware of a hazard one generation before the
+    // supervisor. Freeze the idle binding until it closes or asks for the
+    // independently validated, single-use defense preflight.
+    internal void LatchGuardAlert(PlayerActionCommand.Options request,
+        PlayerActionObservation sample, DateTimeOffset now, uint inputTick)
+    {
+        if (closed || alerted || readyArguments is not null
+            || request != (Options with { Operation = "idle-check", InputTick = idleTick })
+            || !sample.Combat && sample.Health == sample.MaximumHealth)
+            throw new InvalidOperationException("Unexpected standby alert.");
+        PlayerActionCommand.ValidatePins(request, sample, now, inputTick);
+        alerted = true;
+    }
 
     private static string[] Replace(string[] args, string name, string value)
     {
@@ -58,15 +75,17 @@ internal sealed class PlayerDefenseWindow
                 throw new InvalidDataException("Invalid or expired strike confirmation.");
             return [.. readyArguments, "--execute", "--attack-ticks", attack];
         }
-        if (parts.Length < 2 || !uint.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out _))
+        if (parts.Length < 2 || !uint.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var tick))
             throw new InvalidDataException("Expected last reviewed input tick.");
-        if (parts is ["idle", _])
+        if (!alerted && parts is ["idle", _])
         {
+            idleTick = tick;
             closed = false;
             return Replace(Initial, "--expect-input-tick", parts[1]);
         }
         if (parts is not ["ready", _, var selection]
-            || !ulong.TryParse(selection, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+            || !ulong.TryParse(selection, NumberStyles.None, CultureInfo.InvariantCulture, out var selected)
+            || alerted && (tick != idleTick || selected != 0))
             throw new InvalidDataException("Expected one preflight with pinned selection.");
         readyTicks = now;
         readyArguments = Replace(Replace(template, "--expect-input-tick", parts[1]),
@@ -107,7 +126,7 @@ internal sealed class PlayerDefenseWindow
             {
                 if (owner.HasExited || game.HasExited || elapsed.Elapsed >= TimeSpan.FromSeconds(30))
                     throw new InvalidOperationException("Standby owner or game expired.");
-                var code = await PlayerActionCommand.RunAsync(request, token, executable: executable);
+                var code = await PlayerActionCommand.RunAsync(request, token, executable: executable, standby: plan);
                 await Console.Out.FlushAsync(token);
                 if (code != 0 || request.Contains("--execute")) return code;
                 var remaining = TimeSpan.FromSeconds(30) - elapsed.Elapsed;

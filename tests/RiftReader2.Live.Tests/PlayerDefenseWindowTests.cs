@@ -14,6 +14,84 @@ public sealed class PlayerDefenseWindowTests
          "--operation", "defend-4", "--review-ticks", Now.ToString(CultureInfo.InvariantCulture),
          "--expect-input-tick", "12", "--json", "--standby", ..extra];
 
+    private static readonly DateTimeOffset At = new(Now, TimeSpan.Zero);
+    private static readonly PlayerActionObservation Damage = new(false, 0, 18207, 18208, 42, At);
+
+    [Fact]
+    public void AlertFreezesTheLastIdlePinsUntilOneNewCombatPreflight()
+    {
+        var plan = new PlayerDefenseWindow(Args("--execute"));
+        var idle = PlayerActionCommand.Parse(plan.Next("idle 25", Now)!);
+        plan.LatchGuardAlert(idle, Damage, At, 25);
+        var request = PlayerActionCommand.Parse(plan.Next("ready 25 0", Now)!);
+        Assert.True(request.Defending);
+        Assert.False(request.Pins.Execute);
+        Assert.Equal(25u, request.InputTick);
+        Assert.Equal(0UL, request.Pins.OldTarget);
+        Assert.Throws<InvalidOperationException>(() => PlayerActionCommand.Validate(request, Damage, At, 25));
+        PlayerActionCommand.Validate(request, Damage with { Combat = true }, At, 25);
+        var strike = PlayerActionCommand.Parse(plan.Next($"strike {Now}", Now)!);
+        Assert.Equal(request with { AttackTicks = Now, Pins = request.Pins with { Execute = true } }, strike);
+        Assert.Throws<InvalidOperationException>(() => plan.Next("idle 25", Now));
+    }
+
+    [Theory]
+    [InlineData("idle 12")]
+    [InlineData("idle 55")]
+    [InlineData("ready 13 0")]
+    [InlineData("ready 12 789")]
+    [InlineData("strike 123")]
+    public void AlertNeverPermitsNewIdleOrChangedPreflightPins(string line)
+    {
+        var plan = new PlayerDefenseWindow(Args("--execute"));
+        var idle = PlayerActionCommand.Parse(plan.Initial);
+        plan.LatchGuardAlert(idle, Damage with { Combat = true, Health = 18208 }, At, 12);
+        Assert.Throws<InvalidDataException>(() => plan.Next(line, Now));
+        Assert.Throws<InvalidOperationException>(() => plan.Next("ready 12 0", Now));
+    }
+
+    [Fact]
+    public void AlertIsReadOnlyAndDryRunRemainsReadOnly()
+    {
+        var plan = new PlayerDefenseWindow(Args());
+        var idle = PlayerActionCommand.Parse(plan.Initial);
+        plan.LatchGuardAlert(idle, Damage, At, 12);
+        Assert.Throws<InvalidOperationException>(() => plan.LatchGuardAlert(idle, Damage, At, 12));
+        Assert.NotNull(plan.Next("ready 12 0", Now));
+        Assert.Throws<InvalidDataException>(() => plan.Next($"strike {Now}", Now));
+        var stopped = new PlayerDefenseWindow(Args("--execute"));
+        stopped.LatchGuardAlert(idle, Damage, At, 12);
+        Assert.Null(stopped.Next("close", Now));
+    }
+
+    [Fact]
+    public void AlertRequiresCurrentIdleRequestUnchangedIdentityAndPositiveHealth()
+    {
+        var plan = new PlayerDefenseWindow(Args("--execute"));
+        var idle = PlayerActionCommand.Parse(plan.Initial);
+        foreach (var wrong in new[]
+        {
+            idle with { InputTick = 22 }, idle with { Operation = "open-chat" },
+            idle with { Pins = idle.Pins with { OwnerStart = 21 } },
+            idle with { Pins = idle.Pins with { Execute = true } },
+            idle with { Pins = idle.Pins with { Hwnd = 10 } },
+            idle with { MaximumHealth = 18209 }, plan.Options
+        })
+            Assert.Throws<InvalidOperationException>(() => plan.LatchGuardAlert(wrong, Damage, At, wrong.InputTick));
+        foreach (var invalid in new[]
+        {
+            Damage with { Health = 18208 }, Damage with { MaximumHealth = 18209 },
+            Damage with { Health = 0, Combat = true }, Damage with { TargetKey = 1 },
+            Damage with { PlayerKey = 1 }, Damage with { SampledAtUtc = At.AddMilliseconds(1) },
+            Damage with { SampledAtUtc = At.AddMilliseconds(-251) }
+        })
+            Assert.Throws<InvalidOperationException>(() => plan.LatchGuardAlert(idle, invalid, At, 12));
+        Assert.Throws<InvalidOperationException>(() => plan.LatchGuardAlert(idle, Damage, At, 13));
+        Assert.Throws<InvalidOperationException>(() =>
+            plan.LatchGuardAlert(idle, Damage with { SampledAtUtc = At.AddSeconds(31) }, At.AddSeconds(31), 12));
+        Assert.Throws<InvalidOperationException>(() => PlayerActionCommand.Validate(idle, Damage, At, 12));
+    }
+
     [Fact]
     public void CheckAndPrepareAreReadOnlyAndOnlyOneConfirmationCanExecute()
     {

@@ -61,6 +61,13 @@ internal static class PlayerActionCommand
 
     internal static void Validate(Options options, PlayerActionObservation sample, DateTimeOffset now, uint inputTick)
     {
+        ValidatePins(options, sample, now, inputTick);
+        if (sample.Combat != options.Defending || !options.Defending && sample.Health != sample.MaximumHealth)
+            throw new InvalidOperationException("player-action-state-changed");
+    }
+
+    internal static void ValidatePins(Options options, PlayerActionObservation sample, DateTimeOffset now, uint inputTick)
+    {
         var ticks = now.UtcTicks;
         if (options.InputTick != inputTick) throw new InvalidOperationException("external-input-since-review");
         if (options.ReviewTicks <= options.Pins.Start || options.ReviewTicks > ticks
@@ -70,15 +77,14 @@ internal static class PlayerActionCommand
             || attack <= options.Pins.Start || ticks - attack > TimeSpan.FromSeconds(1).Ticks))
             throw new InvalidOperationException("stale-incoming-attack");
         if (sample.PlayerKey != options.Pins.Player || sample.TargetKey != options.Pins.OldTarget
-            || sample.MaximumHealth != options.MaximumHealth || sample.Combat != options.Defending
+            || sample.MaximumHealth != options.MaximumHealth
             || sample.Health <= 0 || sample.Health > sample.MaximumHealth
-            || !options.Defending && sample.Health != sample.MaximumHealth
             || sample.SampledAtUtc > now || now - sample.SampledAtUtc > TimeSpan.FromMilliseconds(250))
             throw new InvalidOperationException("player-action-state-changed");
     }
 
     internal static async Task<int> RunAsync(string[] args, CancellationToken token, TextWriter? helpOutput = null,
-        VerifiedNativeExecutablePin? executable = null)
+        VerifiedNativeExecutablePin? executable = null, PlayerDefenseWindow? standby = null)
     {
         if (args is ["--help"] or ["-h"])
         {
@@ -101,6 +107,8 @@ internal static class PlayerActionCommand
                 for a single preflight and optional confirmed press inside the original 30 s review.
                 Start with no attack timestamp or selection. Request 'idle INPUT_TICK' to recheck a released
                 movement, 'ready INPUT_TICK TARGET_KEY' after an attack, then 'strike ATTACK_TICKS' once.
+                A guard-alert ends idle checks. Only close or a fresh combat preflight with the same
+                input tick and empty selection is possible. The alert alone never confirms an attack.
                 --execute must have been supplied for a strike. Send 'close' to exit without input.
                 """);
             return 0;
@@ -149,7 +157,7 @@ internal static class PlayerActionCommand
                 holdMilliseconds = options?.Drafting == true ? 0 : 40,
                 responseVerified = false
             });
-            return status is "ready" or "completed" ? 0 : status == "blocked" ? 2 : 3;
+            return status is "ready" or "completed" or "guard-alert" ? 0 : status == "blocked" ? 2 : 3;
         }
         try
         {
@@ -187,21 +195,33 @@ internal static class PlayerActionCommand
                     catch (FileNotFoundException) { return null; }
                 }
                 if (Safety() is string refused) throw new InvalidOperationException(refused);
-                sample = await PlayerActionGuard.ReadAsync(pins.Pid, pins.Start, pins.Sha, pins.Player,
-                    options.MaximumHealth, options.Defending, token, executable);
+                bool watchIdle = standby is not null && executable is not null && options.Operation == "idle-check";
+                try
+                {
+                    sample = await PlayerActionGuard.ReadAsync(pins.Pid, pins.Start, pins.Sha, pins.Player,
+                        options.MaximumHealth, options.Defending, token, executable, watchIdle);
+                }
+                catch (PlayerIdleChangedException changed) when (watchIdle)
+                {
+                    sample = changed.Observation;
+                    CheckEnvironment();
+                    var tick = WindowsControlDesktop.LastInputTick();
+                    standby!.LatchGuardAlert(options, sample, DateTimeOffset.UtcNow, tick);
+                    return Report("guard-alert", changed.Message, []);
+                }
                 void CheckAgeAndInput()
                 {
                     var tick = WindowsControlDesktop.LastInputTick();
                     Validate(options, sample, DateTimeOffset.UtcNow, tick);
                 }
-                void Admit()
+                void CheckEnvironment()
                 {
                     if (Safety() is string reason) throw new InvalidOperationException(reason);
                     if (WindowsControlDesktop.ReadPlayerActionInputs().Length != 0)
                         throw new InvalidOperationException("external-input-held");
-                    CheckAgeAndInput();
                 }
-                Admit();
+                CheckEnvironment();
+                CheckAgeAndInput();
                 if (!pins.Execute) return Report("ready", null, []);
                 if (options.Drafting)
                 {
