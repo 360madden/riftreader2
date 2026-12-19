@@ -1,0 +1,118 @@
+"""Offline course checks with synthetic joins and optional retained LEGION captures."""
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import replay_guarded_terrain_course as audit
+
+NAV = audit.wp.ROOT/"artifacts/patch-recovery/patch-20261219-01/navigation-live-02"
+
+
+def stage(i, x, goal, bearing, yaw, *, owner="observer"):
+    start = audit.wp.Snapshot(audit.Position(x, 0., 0.), bearing, i*10., f"s{i}")
+    end = audit.wp.Snapshot(audit.Position(goal, 0., 0.), yaw, i*10.+1, f"e{i}")
+    row = dict(pulses=1, handoffsRecorded=False, turnTravelDegrees=abs(audit.wp.heading_error(yaw, bearing)),
+               maxHeightBound=.01, maxLateral=.1, arrivalErrorXZ=.01, minimumObstacleXZ=.7,
+               floorLower=.3, traces=[] if x == goal else [dict(
+                   pathXZ=abs(goal-x), heldIntermediate=2, sampleCount=8, maxSlopeDegrees=3.,
+                   captureAttempts=[1, 1, 2, 3, 1, 1, 1, 1],
+                   maxCrossTrack=.01, maxHeightBound=.02, maxLateral=.2)])
+    return row, (owner,), [start, end], i*10, i*10+2
+
+
+class CourseJoinTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(audit.wp, "read_waypoints_basis", return_value=({}, audit.BASIS)))
+
+    def test_reversal_and_return_independent_of_leg_count(self):
+        rows = [stage(1, 0, 2, 90, 90), stage(2, 2, 2, 90, 180),
+                stage(3, 2, 2, -180, -90), stage(4, 2, 0, -90, -90)]
+        with patch.object(audit, "_stage", side_effect=rows):
+            r = audit.replay(NAV, ["stage-leg01", "stage-turn01", "stage-turn02", "stage-leg02a"])
+        self.assertEqual((r["sampledPathXZ"], r["displacementXZ"], r["turnTravelDegrees"]), (4, 0, 180))
+        self.assertEqual((r["legs"], r["heldIntermediate"], r["sampledPoints"]), (2, 4, 16))
+        self.assertEqual((r["maxLateral"], r["maxHeightBound"]), (.2, .02))
+        self.assertEqual(r["captureAttempts"], dict(pointsReporting=16, maximum=3, reacquiredPoints=4, extraReads=6))
+        self.assertTrue(r["STOP"])
+        self.assertFalse(r["executionEligible"] or r["automaticResume"] or r["gameResponseVerified"])
+
+    def test_discontinuity_owner_heading_order_or_position_rejected(self):
+        first = stage(1, 0, 2, 90, 90)
+        for second in (stage(2, 2, 4, 90, 90, owner="other"), stage(2, 2, 4, -90, -90),
+                       stage(1, 2, 4, 90, 90), stage(2, 2.06, 4, 90, 90)):
+            with patch.object(audit, "_stage", side_effect=[first, second]), self.assertRaises(ValueError):
+                audit.replay(NAV, ["stage-leg01", "stage-leg02"])
+
+    def test_no_empty_or_path_directed_stages(self):
+        for names in ([], ["../stage-leg01"], ["stage-leg01/../other"], ["stage-dry01"]):
+            with self.assertRaises(ValueError):
+                audit.replay(NAV, names)
+
+    def test_attempt_counts_legacy_partial_and_type_checks(self):
+        self.assertIsNone(audit._attempts([{}, {}]))
+        self.assertEqual(audit._attempts([{"captureAttempts": i} for i in range(1, 4)]), [1, 2, 3])
+        for bad in ({}, *({"captureAttempts": v} for v in (None, False, True, 0, 4, 1.0))):
+            with self.assertRaises(ValueError):
+                audit._attempts([{"captureAttempts": 1}, bad])
+
+
+@unittest.skipUnless((NAV/"stage-leg01/receipts.json").is_file()
+                     and (audit.wp.ROOT/".local/waypoints-calibration/legion").is_dir(),
+                     "Ignored guarded stages and calibration unavailable")
+class RetainedCourseTests(unittest.TestCase):
+    def test_turns_and_first_leg_with_native_pose_and_disk_replay(self):
+        stages = ["stage-turn01", "stage-turn02", "stage-turn03", "stage-leg01"]
+        with patch.object(audit.wp.physical_rift, "read_native", side_effect=AssertionError):
+            result = audit.replay(NAV, stages)
+        self.assertEqual((result["pulses"], result["sampledPoints"], result["heldIntermediate"]), (10, 58, 12))
+        self.assertAlmostEqual(result["maxHeightBound"], .009658357)
+        self.assertAlmostEqual(result["sampledPathXZ"], 2.434765484)
+        self.assertAlmostEqual(result["maxArrivalXZ"], .111204296)
+        self.assertAlmostEqual(result["turnTravelDegrees"], 171.78426731)
+        self.assertEqual(result["captureAttempts"]["pointsReporting"], 0)
+
+    def test_reobserved_leg_and_next_leg(self):
+        if not (NAV/"stage-leg03/receipts.json").is_file():
+            self.skipTest("Next guarded leg unavailable")
+        result = audit.replay(NAV, ["stage-leg02a", "stage-leg03"])
+        self.assertEqual(result["legs"], 2)
+        self.assertEqual(result["recordedHandoffs"], 4)
+        self.assertEqual(result["captureAttempts"]["pointsReporting"], 98)
+        self.assertAlmostEqual(result["sampledPathXZ"], 3.876464791)
+
+    def test_broken_trace_and_resurvey_cannot_be_stitched(self):
+        if not (NAV/"stage-leg02a/receipts.json").is_file():
+            self.skipTest("Second survey unavailable")
+        with self.assertRaises(ValueError):
+            audit.replay(NAV, ["stage-leg02"])
+        with self.assertRaisesRegex(ValueError, "discontinuous poses"):
+            audit.replay(NAV, ["stage-leg01", "stage-leg02a"])
+
+    def test_copied_stage_rejects_rewritten_measurements_and_summaries(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))/"stage-leg01"
+        shutil.copytree(NAV/folder.name, folder)
+        basis, _ = audit.wp.read_waypoints_basis(audit.wp.ROOT/".local/waypoints-calibration/legion")
+        floor = NAV.parent/"livecheck-position-01/terrain-6912-3072.obj"
+        refs = [(NAV.parent/"livecheck-archive-02"/name, pin) for name, pin in audit.REFS]
+        model = audit.load(folder/"start.json")[0]["terrain"]
+        guard = audit.TerrainFeedback(floor, refs, audit.Position(*model["origin"]), model["bearing"],
+                                      model["distanceXZ"], lateral=1., padding=1.75)
+        for name, field in (("poses.jsonl", "sha256"), ("poses.jsonl", "bearing"),
+                            ("start.json", "terrain.bearing"), ("settled.json", "xyzDrift"),
+                            ("terrain-1.json", "trace.maxHeightBound"), ("measured-1.json", "xyzTrace.status")):
+            path = folder/name
+            original = path.read_bytes()
+            rows = (list(map(json.loads, original.splitlines())) if name.endswith("jsonl")
+                    else [json.loads(original)])
+            keys = field.split(".")
+            value = rows[0]
+            for k in keys[:-1]:
+                value = value[k]
+            value[keys[-1]] = "changed"
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            with self.subTest(name=name, field=field), self.assertRaises(ValueError):
+                audit._stage(folder, basis, floor, lambda *args: guard)
+            path.write_bytes(original)

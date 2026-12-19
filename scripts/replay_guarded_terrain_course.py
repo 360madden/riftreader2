@@ -1,0 +1,285 @@
+"""Offline audit of explicitly ordered, completed guarded stages.
+
+python -m scripts.replay_guarded_terrain_course NAVIGATION_DIR stage-turn01 ...
+"""
+import argparse
+from dataclasses import asdict
+from functools import lru_cache
+import json
+import math
+from pathlib import Path, PureWindowsPath
+import re
+
+from scripts import physical_motion_terrain as motion, physical_waypoints as wp
+from scripts import replay_physical_defense as defense, replay_physical_telemetry_zone as zone
+from scripts.compare_physical_player_context_pair import load
+from scripts.movement_controller import MovementAction, Position, planar_distance
+from scripts.replay_physical_defense import check, ticks
+from scripts.waypoint_terrain_feedback import TerrainFeedback
+
+REFS = [
+    ("local-square.json", "D4A6BB1F04B22ED54202C1501C03DDC736B297F4D90348F0CA9C2B84FC26F54F"),
+    ("local-out.json", "9E3E1E320AD69467296D78248C7B2FA0464720FE4C038B6AAD821B3585530068"),
+]
+BASIS = "B14DD2963008E584F6160A766F3DCD05BEA8344665ACD25ADF9EDBCFAB470F7F"
+
+
+def _same(actual, expected, label):
+    def canonical(row):
+        return json.dumps(row, allow_nan=False, sort_keys=True)
+    check(canonical(actual) == canonical(expected), label)
+
+
+def _normalized(data):
+    # Compare names and pinned bytes without reopening paths supplied by a stage.
+    return dict(data, references=[dict(r, path=PureWindowsPath(r["path"]).name)
+                                  for r in data["references"]])
+
+
+def _stationary(a, b):
+    drift, yaw = wp.pose_drift(a, b)
+    check(a.acquired < b.acquired and drift <= .05 and yaw <= .5, "discontinuous poses")
+    return drift, yaw
+
+
+def _poses(folder, identity, key, guard, previous):
+    path = folder/"poses.jsonl"
+    check(not path.is_symlink() and 0 < path.stat().st_size < 2**20, "pose log")
+    raw = path.read_bytes()
+    poses, windows = [], []
+    for line in raw.splitlines():
+        row = zone.exact_json(line)
+        name = PureWindowsPath(row["source"]).name
+        check(re.fullmatch(r"physical-native-facing-[0-9a-f]{32}\.json", name), "pose source")
+        src, digest = load(wp.ROOT/"artifacts"/name, row["sha256"])
+        observation = src["observation"]
+        values = wp.physical_rift._native_values("facing", src)
+        check(digest == row["sha256"] and src["status"] == "complete"
+              and src["identity"] == observation["identity"] == identity
+              and values["sampleCount"] == 1 and values["playerKey"] == key
+              and values["positionSource"] == "entity-owned-position-component+0x48"
+              and values["selectedTargetProjectionCandidate"] is None, "facing source identity")
+        pose = wp.Snapshot(Position(**values["positionXYZCandidate"]), values["bodyBearingDegreesCandidate"],
+                           defense.number(row["acquired"]), row["source"])
+        _same(row, dict(**asdict(pose), terrain=guard.check(pose.position), sha256=digest), "pose projection")
+        begin, end = ticks(observation["startedAtUtc"]), ticks(values["sampledAtUtc"])
+        check(previous < begin < end and (not poses or poses[-1].acquired < pose.acquired), "pose order")
+        if poses:
+            check(abs((end-windows[0][1])/defense.T-(pose.acquired-poses[0].acquired)) < .010,
+                  "inconsistent pose clock")
+        poses.append(pose)
+        windows.append((begin, end))
+        previous = end
+    return poses, windows, defense.digest(raw)
+
+
+def _attempts(rows):
+    if all("captureAttempts" not in r for r in rows):
+        return None
+    counts = [r.get("captureAttempts") for r in rows]
+    check(all(defense.integer(c, 1, 3) for c in counts), "partial or invalid capture attempts")
+    return counts
+
+
+def _forward(folder, i, action, before, after, goal, anchor, basis, guard, floor):
+    measured = folder/f"measured-{i}.json"
+    report = motion.compare(floor, guard.model["meshSha256"], pulse=measured, trace_xyz=True)
+    saved, digest = load(measured, report["sources"][0]["sha256"])
+    _same(saved, action, "measured delivery")
+    check(report["comparisonPassed"] and report["unitKey"] == basis["identity"]["unitKey"],
+          "trace lacks distinct held progress or terrain support")
+    p, ms = before.position, action["holdMilliseconds"]
+    calibration = wp.candidate_calibrations(basis, -before.bearing)[0]["w"]
+    seed = wp.verify_translation(before, after, calibration, action)
+    predicted = math.hypot(goal.x-p.x-calibration.dx_per_ms*ms, goal.z-p.z-calibration.dz_per_ms*ms)
+    pulse = MovementAction("w", ms, planar_distance(p, goal), predicted)
+    model = guard.predict(p, goal, pulse, calibration)
+    fb = action["xyzFeedback"]
+    rows = [fb["beforeXYZ"], *action["xyzTrace"]["samples"], fb["afterXYZ"]]
+    points = [Position(*(r[k] for k in "xyz")) for r in rows]
+    check(wp.spatial_distance(points[-1], after.position) < .020, "trace endpoint vs pose")
+    trace = guard.trace(p, goal, points, leg_start=anchor, max_travel=model["maxTravel"])
+    terrain, pin = load(folder/f"terrain-{i}.json")
+    _same(terrain, dict(model=model, trace=trace), "terrain projection")
+    return seed, dict(**trace, captureAttempts=_attempts(rows),
+                      heldIntermediate=report["xyzTrace"]["heldIntermediateCount"],
+                      maxSlopeDegrees=report["chordSupport"]["maxSlopeDegrees"],
+                      measuredSha256=digest, terrainSha256=pin)
+
+
+def _stage(folder, basis, floor, lane):
+    doc, receipt_sha = load(folder/"receipts.json")
+    check(doc["stopped"] is False and doc["defenseEnabled"] is True, "incomplete stage")
+    review = defense.replay(folder)
+    movement = review["movement"]
+    check(review["status"] == "consistent" and review["receiptsSha256"] == receipt_sha
+          and not review["anyRecordedHazard"] and movement and movement["stageResultRecorded"]
+          and all(r["released"] and r["followingNativeTickObserved"] for r in movement["deliveries"]),
+          "unresolved guarded window")
+    start, start_sha = load(folder/"start.json")
+    result, result_sha = load(folder/"result.json")
+    settle, settle_sha = load(folder/"settled.json")
+    target, binding = doc["target"], start["binding"]
+    key = str(int(doc["playerId"][1:], 16))
+    info, identity, zone_sha = zone._native(folder/"native-zone.json", start["zone"], target)
+    check(start["zone"]["sha256"].upper() == zone_sha and info["selfKey"] == key == basis["identity"]["unitKey"]
+          and target["hostName"] == "LEGION"
+          and info["zoneIdCandidate"] == "z0000000CB7B53FD7" and binding["basisSha256"] == BASIS
+          and binding["calibrationIdentity"] == basis["identity"]
+          and target["executableSha256"].upper() == basis["identity"]["gameBuildSha256"], "stage binding")
+    _same(binding["runtimeIdentity"], dict(machine="LEGION", processId=target["processId"], unitKey=key,
+          processStartUtcTicks=target["processStartUtcTicks"], gameBuildSha256=target["executableSha256"]),
+          "runtime identity")
+    model = start["terrain"]
+    check(0 < model["distanceXZ"] <= 4, "invalid lane length")
+    guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"])
+    _same(_normalized(model), _normalized(guard.model), "terrain model")
+    poses, windows, poses_sha = _poses(folder, identity, key, guard, ticks(info["sampledAtUtc"]))
+    turn = start["goal"] is None
+    actions = result["actions"]
+    check(len(poses) == len(actions)+(4 if turn else 6) and 1 <= len(actions) <= 5
+          and turn == folder.name.startswith("stage-turn"), "unexpected stage or pose count")
+    idle = [ticks(x["receipt"]["sampledAtUtc"]) for x in doc["inputs"]]
+    check(len(idle) == len(actions)+3 and idle[0] < ticks(info["startedAtUtc"])
+          and windows[1][1] < idle[1] and windows[-1][1] < idle[-1], "stage time bracket")
+    _stationary(*poses[:2])
+    _same(start["start"], asdict(poses[1]), "starting pose")
+    anchor, heading = poses[1].position, start["heading"]
+    check(planar_distance(guard.origin, anchor) <= .30 and -180 <= heading <= 180
+          and abs(wp.heading_error(heading, poses[1].bearing)) <= (100 if turn else 35), "initial envelope")
+    if not turn:
+        goal = Position(**start["goal"])
+        _stationary(poses[1], poses[2])
+        distance = min(guard.length, planar_distance(guard.origin, goal))
+        check(wp.spatial_distance(goal, guard.goal(distance)) < 1e-7
+              and .30 < planar_distance(anchor, goal) <= 3.25
+              and heading == math.degrees(math.atan2(goal.x-anchor.x, goal.z-anchor.z))
+              and result["goal"] == start["goal"] and result["start"] == asdict(poses[2].position)
+              and result["calibrationBinding"] == binding, "wrong goal")
+    traces, yaw, files = [], [], set()
+    for i, entry in enumerate(actions, 1):
+        action = dict(entry)
+        feedback = action.pop("seedFeedback")
+        delivery, _ = load(folder/f"delivery-{i}.json", movement["deliveries"][i-1]["sha256"])
+        _same(action, delivery, "delivery projection")
+        index = i if turn else i+1
+        before, after = poses[index:index+2]
+        key_name, = action["keys"]
+        times = action["inputCallTiming"]
+        fb = action.get("xyzFeedback")
+        left, right = (fb["beforeXYZ"], fb["afterXYZ"]) if fb else (times, times)
+        check(windows[index][1] < idle[i+1] < ticks(left["startedAtUtc"]) < ticks(right["completedAtUtc"])
+              < windows[index+1][0], "pulse outside poses")
+        angle = abs(wp.heading_error(heading, before.bearing))
+        if key_name == "w":
+            check(not turn and angle <= 4, "forward heading")
+            seed, trace = _forward(folder, i, action, before, after, goal, anchor, basis, guard, floor)
+            traces.append(trace)
+            files.update((f"measured-{i}.json", f"terrain-{i}.json"))
+        else:
+            check(not traces and angle <= (100 if turn else 35) and (turn or i <= 2)
+                  and wp.spatial_distance(after.position, anchor) < .020, "invalid turn")
+            rate = basis["turnCalibrationCandidate"]["rates"][key_name]["degreesPerMillisecondCandidate"]
+            seed = wp.verify_turn(before, after, key_name, rate, action)
+            yaw.append(seed["observedDegrees"])
+        _same(feedback, dict(seed, beforeSource=before.source, afterSource=after.source), "seed feedback")
+    if traces:
+        recorded = [t["captureAttempts"] is not None for t in traces]
+        check(all(recorded) or (not any(recorded) and not movement["handoffsRecorded"]),
+              "missing capture attempts")
+    check(files == {p.name for pattern in ("measured-*", "terrain-*") for p in folder.glob(pattern)},
+          "trace inventory")
+    final = poses[-3]
+    check(result["position"] == asdict(final.position) and result["bearing"] == final.bearing
+          and abs(wp.heading_error(heading, final.bearing)) <= 4, "result pose")
+    _stationary(final, poses[-2])
+    drift, angle = _stationary(*poses[-2:])
+    samples = [{k: v for k, v in asdict(p).items() if k != "selected_target"} for p in poses[-2:]]
+    check(settle["status"] == "pass" and settle["samples"] == samples and settle["xyzDrift"] == drift
+          and settle["yawDriftDegrees"] == angle and poses[-2].acquired-final.acquired >= .35
+          and poses[-1].acquired-poses[-2].acquired >= .25, "settle mismatch")
+    if turn:
+        check(result["headingError"] == wp.heading_error(heading, final.bearing)
+              and all(wp.spatial_distance(p.position, anchor) < .020 for p in poses), "turn drift")
+        error = 0.
+    else:
+        _stationary(*poses[-4:-2])
+        error = max(planar_distance(goal, p.position) for p in poses[-4:])
+        check(traces and result["movementPulses"] == len(traces) and result["turnPulses"] == len(yaw)
+              and result["totalHoldMs"] == sum(a["holdMilliseconds"] for a in actions)
+              and result["distance"] == planar_distance(final.position, goal)
+              and result["acquired"] == final.acquired and error <= .29
+              and all(abs(p.position.y-goal.y) <= .5-.020327 for p in poses[-4:]), "arrival")
+    rows = [guard.check(p.position) for p in poses]
+    metrics = dict(name=folder.name, pulses=len(actions), poses=len(poses), traces=traces,
+                   handoffsRecorded=movement["handoffsRecorded"], turnTravelDegrees=math.fsum(map(abs, yaw)),
+                   signedTurnDegrees=math.fsum(yaw), arrivalErrorXZ=error, settleDrift=drift,
+                   displacementXZ=planar_distance(anchor, poses[-1].position),
+                   maxHeightBound=max(r["heightBound"] for r in rows),
+                   maxLateral=max(abs(r["lateral"]) for r in rows),
+                   minimumObstacleXZ=model["minimumObstacleXZ"], floorLower=model["modeledFloorLowerBound"],
+                   receiptsSha256=receipt_sha, observationsSha256=review["observationsSha256"],
+                   posesSha256=poses_sha, startSha256=start_sha, resultSha256=result_sha, settledSha256=settle_sha)
+    owner = (target, identity, binding, review["sourceIdentitySha256"], review["epoch"])
+    return metrics, owner, poses, idle[0], idle[-1]
+
+
+def replay(directory, stages):
+    directory = Path(directory)
+    patch = directory.parent
+    floor = patch/"livecheck-position-01/terrain-6912-3072.obj"
+    basis, pin = wp.read_waypoints_basis(wp.ROOT/".local/waypoints-calibration/legion")
+    check(pin == BASIS and isinstance(stages, (tuple, list)) and stages, "missing stages or changed calibration")
+
+    @lru_cache(maxsize=4)
+    def lane(origin, bearing, distance):
+        refs = [(patch/"livecheck-archive-02"/name, sha) for name, sha in REFS]
+        return TerrainFeedback(floor, refs, Position(*origin), bearing, distance, lateral=1., padding=1.75)
+
+    rows, previous = [], None
+    for name in stages:
+        check(re.fullmatch(r"stage-(?:leg|turn)[0-9]{2,}[a-z0-9-]*", name)
+              and not (directory/name).is_symlink(), "invalid stage name")
+        row, owner, poses, begin, end = _stage(directory/name, basis, floor, lane)
+        if previous:
+            check(owner == identity and last < begin, "stage identity or time discontinuity")
+            drift, angle = _stationary(previous, poses[0])
+            row.update(joinDrift=drift, joinYawDegrees=angle, idleCheckGapSeconds=(begin-last)/defense.T)
+        else:
+            identity, initial = owner, poses[0]
+        previous, last = poses[-1], end
+        rows.append(row)
+    traces = [t for r in rows for t in r["traces"]]
+    counts = [c for t in traces for c in (t["captureAttempts"] or [])]
+    return dict(schema="rr2.guarded-terrain-course-replay/1", status="consistent", stages=rows,
+                target=identity[0], basisSha256=pin, start=asdict(initial), end=asdict(previous),
+                legs=sum(bool(r["traces"]) for r in rows), pulses=sum(r["pulses"] for r in rows),
+                recordedHandoffs=sum(r["pulses"] for r in rows if r["handoffsRecorded"]),
+                heldIntermediate=sum(t["heldIntermediate"] for t in traces),
+                sampledPathXZ=math.fsum(t["pathXZ"] for t in traces),
+                sampledPoints=sum(t["sampleCount"] for t in traces),
+                captureAttempts=dict(pointsReporting=len(counts), maximum=max(counts, default=None),
+                                     reacquiredPoints=sum(c > 1 for c in counts),
+                                     extraReads=sum(c-1 for c in counts)),
+                maxSlopeDegrees=max((t["maxSlopeDegrees"] for t in traces), default=None),
+                turnTravelDegrees=math.fsum(r["turnTravelDegrees"] for r in rows),
+                displacementXZ=planar_distance(initial.position, previous.position),
+                maxCrossTrack=max((t["maxCrossTrack"] for t in traces), default=0.),
+                maxArrivalXZ=max(r["arrivalErrorXZ"] for r in rows),
+                maxHeightBound=max(r["maxHeightBound"] for r in rows+traces),
+                maxLateral=max(r["maxLateral"] for r in rows+traces),
+                minimumObstacleXZ=min(r["minimumObstacleXZ"] for r in rows),
+                floorLower=min(r["floorLower"] for r in rows), **defense.LIMITS,
+                worldCollisionVerified=False, scope="Recorded stages only. Sampled W chords, "
+                "static terrain and observed endpoint continuity. No producer authentication, "
+                "continuous motion, clearance or coverage of gaps between stages.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory")
+    parser.add_argument("stages", nargs="+")
+    try:
+        print(json.dumps(replay(**vars(parser.parse_args())), indent=2, allow_nan=False))
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, ArithmeticError, RuntimeError) as exc:
+        parser.error(str(exc))
