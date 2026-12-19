@@ -103,6 +103,7 @@ class CorridorTests(unittest.TestCase):
         other = report["distinctOnlyDiagnostic"]
         self.assertEqual(other["weakestBound"]["face"], 1)
         self.assertEqual(other["firstUnresolved"]["face"], 1)
+        self.assertEqual(other["unresolvedFaceIndices"], [1])
         self.assertAlmostEqual(other["approximateLowerBound"], .205, places=6)
         self.assertFalse(other["suppliedSurfaceMarginProved"])
         self.assertIsNone(compare_surfaces(path, [deck], [deck])["distinctOnlyDiagnostic"])

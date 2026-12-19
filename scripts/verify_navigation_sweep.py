@@ -61,11 +61,15 @@ def _gap(a, b):
     return max(0, min(a) - max(b), min(b) - max(a))
 
 
-def _bound(spine, face, scale):
+def _box(vertices):
+    x, y, z = zip(*vertices)
+    return min(x), max(x), min(y), max(y), min(z), max(z)
+
+
+def _bound(spine, face, scale, gap):
     # Every positive projection gap divided by axis length is a lower
     # bound on Euclidean separation everywhere on the two convex hulls.
     # Retain the squared ratio as integers, even at exact guard contact.
-    gap = max(_gap(a, b) for a, b in zip(zip(*spine), zip(*face)))
     best, denom = gap*gap, 1
     if gap > 2*scale:  # Distant faces need no tighter bound.
         return best, denom
@@ -117,23 +121,33 @@ def sweep(points, triangles, *, height_error=0, tracking_error=0):
     mesh = [[integer_point(v) for v in face] for face in triangles]
     caps = [end_caps(v) for v in points]
     threshold = 8*scale//10 + scale//100_000_000 + drift
+    contact = scale//2 + scale//100_000_000 + drift
+    # Axis intervals are invariant across segments for a fixed mesh. Preserve
+    # the largest axis gap even for distant pairs so bounds are reproducible.
+    boxes = [_box(face) for face in mesh]
     weakest = first = None
     unresolved = 0
+    affected = set()
     for i, ((low, high), (next_low, next_high)) in enumerate(zip(caps, caps[1:])):
         # The entire moving spine fills this parallelogram. It may collapse
         # to a segment when standing still or moving straight up/down.
         spine = [low, high, next_high, next_low]
-        for j, face in enumerate(mesh):
-            n, d = _bound(spine, face, scale)
+        x0, x1, y0, y1, z0, z1 = _box(spine)
+        for j, (left, right, bottom, top, near, far) in enumerate(boxes):
+            gap = max(0, x0-right, left-x1, y0-top, bottom-y1, z0-far, near-z1)
+            n, d = _bound(spine, mesh[j], scale, gap)
             if weakest is None or n*weakest[1] < weakest[0]*d:
                 weakest = n, d, i, j
             if n <= threshold**2*d:
                 unresolved += 1
+                affected.add(j)
                 if first is None:
                     first = {"segment": i, "face": j}
     n, d, i, j = weakest
     return dict(segments=len(points)-1, triangles=len(mesh), unresolvedPairs=unresolved,
                 firstUnresolved=first, weakestBound={"segment": i, "face": j},
+                unresolvedFaceIndices=sorted(affected),
+                positiveSeparationProved=n > contact**2*d,
                 approximateLowerBound=math.sqrt(n / (d*scale**2)) - 0.5 - 1e-8 - tracking_error,
                 heightError=height_error, trackingError=tracking_error,
                 radius=0.5, totalHeight=1.8, strictMargin=0.30, roundingGuard=1e-8,

@@ -91,6 +91,7 @@ def compare_surfaces(points, floor, obstacles):
         for key in ("firstUnresolved", "weakestBound"):
             if distinct[key] is not None:
                 distinct[key]["face"] = other[distinct[key]["face"]]
+        distinct["unresolvedFaceIndices"] = [other[i] for i in distinct["unresolvedFaceIndices"]]
     return dict(raw=raw, repeatedFloorFaces=repeated, distinctOnlyDiagnostic=distinct)
 
 

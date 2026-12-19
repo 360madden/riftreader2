@@ -23,6 +23,17 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(report["unresolvedPairs"], 1)
         self.assertFalse(report["suppliedSurfaceMarginProved"])
 
+    def test_all_close_faces_and_positive_separation_are_independent(self):
+        path = [(0, 0, 0), (0, 0, 1), (0, 0, 0)]
+        result = sweep(path, [wall(4), wall(.71), wall(.9), wall(-.7)])
+        self.assertEqual(result["unresolvedFaceIndices"], [1, 3])
+        self.assertEqual(result["unresolvedPairs"], 4)
+        self.assertTrue(result["positiveSeparationProved"])
+        self.assertFalse(result["suppliedSurfaceMarginProved"])
+        self.assertFalse(sweep(path, [wall(.5)])["positiveSeparationProved"])
+        self.assertFalse(sweep(path, [wall(.7)], tracking_error=.2)["positiveSeparationProved"])
+        self.assertTrue(sweep(path, [wall(.7)], tracking_error=.19)["positiveSeparationProved"])
+
     def test_y_up_spine_and_strict_margin(self):
         path = [(0, 0, 0), (1, 0, 0)]
         def floor(y):
