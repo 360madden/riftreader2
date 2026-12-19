@@ -123,13 +123,21 @@ def _grid(faces, low, high):
 
 
 def review(floor, references, origin, bearing, distance, *, lateral=.60, padding=1.10,
-           west_root: Path | None = None):
+           west_root: Path | None = None, seam_root: Path | None = None):
     """Return a stopped model for a rectangular envelope around one straight leg."""
     _number(distance, .05, 30)
     _number(padding, 0, 10)
     along = [-padding, distance+padding]
     corners = _corners(origin, bearing, along, lateral)
-    if west_root is None:
+    if seam_root is not None:
+        from scripts import waypoint_seam_reference as seam
+        if (west_root is not None or not isinstance(seam_root, Path)
+                or lateral != seam.LATERAL or padding != seam.PADDING or not .30 < distance <= 2.95):
+            raise ValueError("invalid seam guide or archive mode")
+        if Path(floor).absolute() != (seam_root/"seam-01/terrain.obj").absolute():
+            raise ValueError("expected pinned seam terrain path")
+        host, mesh_pin, evidence, obstacles = seam.SeamReference(seam_root).obstacles(references, corners)
+    elif west_root is None:
         host, mesh_pin, evidence, obstacles = _obstacles(references, corners)
     else:
         # Verify the archive from its directory for every new review. Never
@@ -187,6 +195,10 @@ def review(floor, references, origin, bearing, distance, *, lateral=.60, padding
         result["directWestSha256"] = west.sha256
         result["scope"] += (" Direct West mesh and anchor bounds. Other classes use transferred bounds."
                             " No adjacent tile completeness or live clearance.")
+    if seam_root is not None:
+        result["directSeamSha256"] = seam.INDEX
+        result["scope"] += (" Four-tile seam uses direct West mesh and anchors, Watch mesh and East"
+                            " bodies and anchors. Other classes retain transferred bounds.")
     return result
 
 
@@ -201,6 +213,7 @@ def main(argv=None):
     parser.add_argument("--lateral", type=float, default=.60, help="half width")
     parser.add_argument("--padding", type=float, default=1.10, help="extra distance at each end")
     parser.add_argument("--west-root", type=Path, help="recheck pinned West meshes and anchors in this archive")
+    parser.add_argument("--seam-root", type=Path, help="recheck the pinned four-tile seam in this archive")
     try:
         result = review(**vars(parser.parse_args(argv)))
         print(json.dumps(result, allow_nan=False, indent=2))
