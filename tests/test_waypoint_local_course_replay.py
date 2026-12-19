@@ -83,6 +83,61 @@ class CourseReplayTests(unittest.TestCase):
         self.assertEqual(result["legs"][1]["turnPulses"], 1)
         self.assertEqual(damp.call_args.args[3], self.legs[1][2].model["bearing"])
 
+    def test_foot_height_applies_to_every_true_pose_and_keeps_original_goals(self):
+        for _, _, guard in self.legs:
+            guard.forward_limit = 150
+        args = self.legs, 178., replay.Stress("nominal")
+        expected, seen = [], []
+        original = replay.CourseModel.point
+
+        def record(model, x, z):
+            expected.append((model.guard, x, z))
+            return original(model, x, z)
+
+        def raised(guard, x, z):
+            seen.append((guard, x, z))
+            return guard.sample(x, z)+.003
+
+        with patch.object(replay.CourseModel, "point", record):
+            nominal = replay.approach_trial(*args)
+        self.assertEqual(nominal["completed"], 2)
+        self.assertEqual(replay.approach_trial(*args, foot_height=None), nominal)
+        self.assertEqual(replay.approach_trial(*args, foot_height=lambda g, x, z: g.sample(x, z)), nominal)
+        _, goal, first = self.legs[0]
+        with patch.object(first, "trace", wraps=first.trace) as trace:
+            result = replay.approach_trial(*args, foot_height=raised)
+        self.assertEqual(result["completed"], 2)
+        self.assertEqual(seen, expected)
+        self.assertEqual(result["keys"], nominal["keys"])
+        self.assertAlmostEqual(result["finalXYZ"][1], nominal["finalXYZ"][1]+.003)
+        self.assertGreater(trace.call_count, 0)
+        for call in trace.call_args_list:
+            self.assertIs(call.args[1], goal)
+            for p in call.args[2]:
+                self.assertAlmostEqual(p.y, first.sample(p.x, p.z)+.003)
+
+    def test_foot_height_never_overrides_trace_or_accepts_invalid_samples(self):
+        origin, _, first = self.legs[0]
+        first.forward_limit = 150
+        args = self.legs[:1], 0., replay.Stress("nominal")
+        with self.assertRaisesRegex(ValueError, "foot height function"):
+            replay.approach_trial(*args, foot_height=False)
+        for bad in (None, True, "0", float("inf"), float("-inf"), float("nan")):
+            with self.subTest(bad=bad):
+                row = replay.approach_trial(*args, foot_height=lambda *_: bad)
+                self.assertEqual(row["stopReason"], "invalid simulated foot height")
+                self.assertEqual(row["keys"], "")
+
+        def bump(guard, x, z):
+            return guard.sample(x, z)+(.05 if .1 < z-origin.z < .65 else 0.)
+
+        row = replay.approach_trial(*args, foot_height=bump)
+        self.assertIn("terrain height unresolved", row["stopReason"])
+        self.assertEqual(row["keys"], "w")
+        self.assertEqual(row["completed"], 0)
+        self.assertIsNone(row["finalXYZ"])
+        self.assertTrue(all(row[k] is v for k, v in replay.LIMITS.items()))
+
     def test_standalone_turn_rechecks_the_stationary_pair_before_each_half_of_reversal(self):
         self.legs[0][2].forward_limit = 150
         read_pair = replay.wp.read_stationary_pair

@@ -230,9 +230,18 @@ class CourseModel(sim.LaneModel):
 
 
 class _ApproachModel(CourseModel):
-    def __init__(self, origin, heading, stress):
+    def __init__(self, origin, heading, stress, *, foot_height=None):
         super().__init__(origin, heading, stress)
+        self.foot_height = foot_height
         self.maximum_pulses = 0
+
+    def point(self, x, z):
+        if self.foot_height is None:
+            return super().point(x, z)
+        y = self.foot_height(self.guard, x, z)
+        _require(type(y) in (int, float) and -sys.float_info.max <= y <= sys.float_info.max,
+                 "invalid simulated foot height")
+        return Position(x, y, z)
 
     def read(self):
         pose = super().read()
@@ -280,18 +289,21 @@ class _ApproachModel(CourseModel):
             turns.append(dict(leg=index, target=target, pulses=budget.pulses))
 
 
-def approach_trial(legs, heading, stress):
+def approach_trial(legs, heading, stress, *, foot_height=None):
     """Simulate supplied guarded legs once, with no return or automatic recovery.
 
     The caller supplies a checked guard and explicit grade-derived forward_limit
     for each leg. No course or physical timing qualification is inferred here.
+    Optional foot_height(guard, x, z) supplies simulated Y before read errors.
+    The original goal and guard still evaluate all observed positions and traces.
     """
     _require(bool(legs) and all(a[1] == b[0] for a, b in zip(legs, legs[1:])), "broken course")
     _require(type(heading) in (float, int) and -180 <= heading <= 180, "invalid heading")
+    _require(foot_height is None or callable(foot_height), "invalid foot height function")
     stops, turns = [], []
     reason = None
     with patch.object(wp, "time", sim.Clock()):
-        model = _ApproachModel(legs[0][0], heading, stress)
+        model = _ApproachModel(legs[0][0], heading, stress, foot_height=foot_height)
         for index, (origin, goal, guard) in enumerate(legs, 1):
             model.guard = guard
             try:
