@@ -5,6 +5,8 @@ positions. Exit 1 reports blockers and 2 rejects invalid or changed evidence.
 With --survival-session-file, missing combat or death flags are explicit
 blockers even if HP is full and the addon clock is advancing. The survival
 summary reports the last accepted sample. Blockers span the entire check.
+On failure, survival.failure identifies the stage and a public reason code.
+The attempted sample is one-based. A blocked sample is never retried here.
 This diagnostic does not grant movement authority or prove a login state.
 """
 import argparse
@@ -27,6 +29,33 @@ from scripts.physical_combat_watch import CombatWatch, recent_baseline_attack, s
 from scripts.physical_route_preview import _read_native
 from scripts.physical_survival_stream import _Source
 from scripts.physical_survival_wire import SurvivalWire, MAX_SECONDS
+
+
+# Never pass through exception text, even if it begins with a known prefix.
+_FAILURES = {
+    "survival-sequence-gap", "survival-read-window", "survival-clock-gap",
+    "survival-wire-frame-not-advanced", "survival-wire-sequence-gap-or-regression",
+    "survival-wire-source-clock-gap-or-regression", "survival-wire-relative-clock-drift",
+    "survival-wire-host-clock-regressed", "survival-wire-host-gap",
+    "survival-wire-scan-timeout", "survival-wire-acquisition-window",
+    "survival-wire-matching-frame-unavailable", "survival-wire-player-or-frame-unavailable",
+    "survival-wire-missing-or-ambiguous-scope", "survival-wire-scope-budget-exceeded",
+    "survival-wire-marker-budget-exceeded", "survival-wire-short-read",
+    "survival-wire-marker-changed", "survival-wire-wire-changed",
+    "survival-wire-previous-generation-changed", "survival-wire-conflicting-generation",
+    "survival-wire-mixed-epoch", "survival-wire-epoch-changed", "survival-wire-target-changed",
+    "combat-watch-target-changed", "combat-watch-stale-poll", "combat-watch-wire-mismatch",
+    "combat-watch-receipt-mismatch", "combat-watch-generation-discontinuity",
+    "combat-watch-regressed-counter", "combat-watch-event-clock-changed",
+    "combat-watch-unlatched-player-death", "combat-watch-stale-event",
+}
+
+
+def _failure(exc, stage, sample=None):
+    code = exc.args[0] if isinstance(exc, ValueError) and len(exc.args) == 1 else None
+    if type(code) is not str or code not in _FAILURES:
+        code = "source-io-failure" if isinstance(exc, OSError) else "unclassified-source-failure"
+    return dict(stage=stage, attemptedSample=sample, code=code)
 
 
 def _minimized(target):
@@ -110,13 +139,13 @@ def _sample_survival(source, watch, player, key, maximum, summary, blockers):
         if (tick(at["hostReadStartedUtc"]) < pose
                 or (tick(at["hostReadCompletedUtc"])[0]-pose[0]).total_seconds() > 2):
             blockers.add("survival-stale-native-pose")
-        if (report["skippedFrames"] or not 0 < at["elapsedMilliseconds"] <= MAX_SECONDS*1000
-                or previous is not None and report["frameTime"]-previous > MAX_SECONDS):
-            raise ValueError("survival-gap")
+        if report["skippedFrames"]:
+            raise ValueError("survival-sequence-gap")
+        if not 0 < at["elapsedMilliseconds"] <= MAX_SECONDS*1000:
+            raise ValueError("survival-read-window")
+        if previous is not None and report["frameTime"]-previous > MAX_SECONDS:
+            raise ValueError("survival-clock-gap")
         previous = report["frameTime"]
-        summary.update(samples=summary["samples"]+1, health=report["health"], healthMax=report["healthMax"],
-                       combat=report["combat"], dead=report["dead"], attackSequence=counts["attackSequence"],
-                       failureSequence=counts.get("failureSequence"), sparseSequence=counts.get("sparseSequence"))
         if not sparse_observation(frame, report):
             blockers.add("survival-unqualified")
         if counts.get("failureSequence"):
@@ -140,6 +169,9 @@ def _sample_survival(source, watch, player, key, maximum, summary, blockers):
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in point)
                 or math.dist(point, xyz) > .02):
             blockers.add("survival-player-or-position")
+        summary.update(samples=summary["samples"]+1, health=report["health"], healthMax=report["healthMax"],
+                       combat=report["combat"], dead=report["dead"], attackSequence=counts["attackSequence"],
+                       failureSequence=counts.get("failureSequence"), sparseSequence=counts.get("sparseSequence"))
     summary["state"] = "advancing"
 
 
@@ -161,8 +193,9 @@ def _combined(selection, output, reader, path, unit_key, maximum):
             target = selection["target"]
             watch = CombatWatch(target, session, key)
             source = _Source(stack.enter_context(SurvivalWire(target, session, key, compact=True, local_1182=True)))
-        except errors:
+        except errors as exc:
             # No paths, addresses, identifiers or wire data from exceptions.
+            summary["failure"] = _failure(exc, "open")
             blockers.add("survival-unavailable")
         player = _position(selection, output, reader)
         if player["state"] != "stationary-candidate" or player.get("unitKey") != str(unit_key):
@@ -170,12 +203,14 @@ def _combined(selection, output, reader, path, unit_key, maximum):
         elif not blockers:
             try:
                 _sample_survival(source, watch, player, key, maximum, summary, blockers)
-            except errors:
+            except errors as exc:
+                summary["failure"] = _failure(exc, "sample", summary["samples"]+1)
                 blockers.add("survival-unavailable-or-stale")
     finally:
         try:
             stack.close()
-        except errors:
+        except errors as exc:
+            summary.setdefault("failure", _failure(exc, "owner-recheck"))
             summary["state"] = "unavailable"
             blockers.add("survival-owner-recheck-failed")
     return player, summary, sorted(blockers)

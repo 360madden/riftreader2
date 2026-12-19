@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from scripts import physical_motion_readiness as readiness
 from scripts import physical_rift as physical
+from scripts import physical_survival_wire as scanner
 from tests.test_physical_route_preview import native
 from tests import test_physical_combat_watch as watch
 from scripts.summarize_native_vitals_burst import BUILD_1182
@@ -247,6 +248,73 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(r["survival"]["samples"], 1)
         self.assertEqual(r["survival"]["state"], "unavailable")
         self.assertEqual(r["blockers"], ["survival-unavailable-or-stale"])
+        self.assertEqual(r["survival"]["failure"],
+                         dict(stage="sample", attemptedSample=2, code="survival-sequence-gap"))
+
+    def scanner_check(self, generations, expected):
+        """Exercise snapshot's real advancement loop over invented scan results."""
+        self.combined()
+        memory = self.enterContext(patch.object(scanner.zone, "ReadOnlyWindowsProcess"))
+        self.enterContext(patch.object(physical, "select_for_review", return_value=self.selection))
+        self.enterContext(patch.object(scanner, "_locations", return_value=[]))
+        reader = memory.return_value.__enter__.return_value
+        series = iter(generations)
+
+        def scan(*args, **kwargs):
+            seq = next(series)
+            frame = watch.sample(seq, 10.+seq*.05)
+            raw = watch.wire(frame).split(b"\0")[0]
+            reader.read.return_value = raw
+            return {seq: (raw, scanner.live.decode_frame(raw, watch.NONCE, watch.PLAYER), 123)}
+
+        self.enterContext(patch.object(scanner, "_scan", side_effect=scan))
+        self.wire.return_value.__enter__.return_value = self.enterContext(
+            scanner.SurvivalWire(self.target, watch.NONCE, watch.PLAYER, compact=True, local_1182=True))
+        return self.run_check(expected)
+
+    def test_duplicate_waits_for_next_source_frame_instead_of_accepting_replay(self):
+        result = self.scanner_check([1, 1, 2, 2, 3], 0)
+        self.assertEqual(result["survival"]["samples"], 3)
+        self.assertNotIn("failure", result["survival"])
+
+    def test_scanner_gap_after_duplicate_preserves_real_veto(self):
+        result = self.scanner_check([1, 1, 3], 1)
+        self.assertEqual(result["survival"]["samples"], 1)
+        self.assertEqual(result["survival"]["failure"], dict(
+            stage="sample", attemptedSample=2, code="survival-wire-sequence-gap-or-regression"))
+
+    def test_duplicate_timeout_retained_when_final_owner_check_also_fails(self):
+        self.combined()
+        def fail_second(row):
+            row.update(target=self.target)
+            if self.feed.seq == 2:
+                raise ValueError("survival-wire-frame-not-advanced")
+        self.feed.mutate = fail_second
+        self.wire.return_value.__exit__.side_effect = ValueError("survival-wire-target-changed")
+        result = self.run_check(1)
+        self.assertIn("survival-owner-recheck-failed", result["blockers"])
+        self.assertEqual(result["survival"]["failure"],
+                         dict(stage="sample", attemptedSample=2, code="survival-wire-frame-not-advanced"))
+
+    def test_known_prefix_cannot_leak_private_source_details(self):
+        self.combined()
+        self.feed.snapshot = Mock(side_effect=ValueError("survival-wire-wire-changed-" + watch.NONCE))
+        result = self.run_check(1)
+        self.assertEqual(result["survival"]["failure"],
+                         dict(stage="sample", attemptedSample=1, code="unclassified-source-failure"))
+        self.assertNotIn(watch.NONCE, json.dumps(result))
+
+    def test_unlatched_player_death_is_distinct_from_source_delay(self):
+        def death(frame):
+            if frame["sequence"] == 2:
+                frame.update(deathScope="exact-unit-death/1", lastDeath=dict(
+                    sequence=8, target=watch.PLAYER.lower(), clock=frame["frameTime"]-.01))
+        self.combined(death)
+        result = self.run_check(1)
+        self.assertEqual(result["survival"]["samples"], 1)
+        self.assertEqual(result["survival"]["failure"], dict(
+            stage="sample", attemptedSample=2, code="combat-watch-unlatched-player-death"))
+        self.assertNotIn(watch.PLAYER.lower(), json.dumps(result))
 
     def test_combined_rejects_unknown_owner(self):
         self.combined()
@@ -255,6 +323,7 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(r["player"]["state"], "stationary-candidate")
         self.assertEqual(r["survival"]["samples"], 0)
         self.assertIn("survival-unavailable-or-stale", r["blockers"])
+        self.assertEqual(r["survival"]["failure"]["code"], "combat-watch-target-changed")
 
     def test_combined_native_pose_cannot_go_stale_waiting_for_wire(self):
         self.combined(stale=True)
@@ -268,6 +337,7 @@ class ReadinessTests(unittest.TestCase):
         r = self.run_check(1)
         self.assertTrue({"player-unit-missing", "minimized", "survival-unavailable"} <= set(r["blockers"]))
         self.assertNotIn(watch.NONCE, json.dumps(r))
+        self.assertEqual(r["survival"]["failure"]["stage"], "open")
         self.assertEqual(r["player"]["possibleCauses"], ["logged-out", "loading"])
 
     def test_combined_requires_both_explicit_pins(self):
