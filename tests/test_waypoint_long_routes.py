@@ -58,7 +58,7 @@ class LongRouteTests(unittest.TestCase):
                           runner=app.run_route, checkpoint=self.path,
                           face_waypoints=kwargs.pop("face_waypoints", False), **kwargs)
 
-    def test_west_approaches_with_reloaded_build_speeds(self):
+    def western_approaches(self):
         # XZ projection of the two shortened Detour candidates 16f49c25 and
         # 6507c038. Preserve repeated XZ vertices (height changes in the mesh).
         # This exercises feedback only. Neither this plane nor its fixed rates
@@ -134,13 +134,17 @@ class LongRouteTests(unittest.TestCase):
                 return candidate_calibrations(basis, -self.bearing)[0]
 
         for index, path in enumerate(paths):
+            model = WestModel()
+            model.position = Position(7134.9560546875, 10, 3066.64501953125)
+            model.bearing = -73.7482936862696
+            points = [(str(i), x, z) for i, (x, z) in enumerate(path)]
+            yield index, model, points
+
+    def test_west_approaches_with_reloaded_build_speeds(self):
+        for index, model, points in self.western_approaches():
             with self.subTest(approach=index):
-                model = WestModel()
-                model.position = Position(7134.9560546875, 10, 3066.64501953125)
-                model.bearing = -73.7482936862696
-                points = [(str(i), x, z) for i, (x, z) in enumerate(path)]
                 legs = app.run_route(model, points, self.stop, face_waypoints=True)
-                self.assertEqual(len(legs), len(path))
+                self.assertEqual(len(legs), len(points))
                 self.assertTrue(all(leg["status"] == "arrived" for leg in legs))
                 self.assertLessEqual(legs[-1]["distance"], .30)
                 self.assertTrue(any(len(leg["segments"]) > 1 for leg in legs))
@@ -149,6 +153,37 @@ class LongRouteTests(unittest.TestCase):
                 self.assertTrue(all(a.hold_ms <= 150 for a, _ in model.calls if a.key == "w"))
                 self.assertTrue(all(not focus for _, focus in model.calls[1:]))
 
+    def test_west_rejects_replayed_pulse_feedback_and_arrival_confirmation(self):
+        for phase in ("turn", "walk", "settle"):
+            for index, model, points in self.western_approaches():
+                with self.subTest(phase=phase, approach=index):
+                    read = model.read
+                    last = None
+                    replay_at = None
+
+                    def observe(event):
+                        nonlocal replay_at
+                        if phase == "settle" and event["status"] == "confirming-arrival":
+                            replay_at = len(model.calls)
+
+                    def delayed_read():
+                        nonlocal last, replay_at
+                        if model.calls and replay_at is None:
+                            key = model.calls[-1][0].key
+                            if (phase == "turn" and key in ("a", "d")) or (phase == "walk" and key == "w"):
+                                replay_at = len(model.calls)
+                        if replay_at == len(model.calls):
+                            # Recomputing age against two clocks can shift a cached timestamp slightly.
+                            skew = .000001 if phase == "walk" else 0
+                            return app.Snapshot(last.position, last.bearing, last.acquired + skew, last.source)
+                        last = read()
+                        return last
+
+                    model.read = delayed_read
+                    with self.assertRaisesRegex(app.WaypointError, "expired|fresh"):
+                        app.run_route(model, points, self.stop, observe, face_waypoints=True)
+                    self.assertIsNotNone(replay_at)
+                    self.assertEqual(len(model.calls), replay_at)
 
     def test_long_face_then_walk_route_turns_corners_and_reverses(self):
         class BoundTurningRift(TurningRift):

@@ -643,6 +643,18 @@ class PhysicalAdapter:
         return receipt
 
 
+def _read_feedback(adapter, previous, not_before):
+    """Require a new observation acquired after release or the start of settling."""
+    pose = adapter.read()
+    # PhysicalAdapter estimates monotonic acquisition time from native UTC age.
+    # Re-reading a cached sample can advance that estimate by a few clock ticks.
+    now = time.monotonic()
+    if not (previous.acquired < pose.acquired and not_before <= pose.acquired <= now
+            and now - pose.acquired <= 2):
+        raise WaypointError("Pose expired or repeated; fresh feedback required")
+    return pose
+
+
 def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=True):
     """Use measured A/D speeds as seeds; each released turn needs actual feedback."""
     rates = adapter.turn_rates()
@@ -681,9 +693,10 @@ def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=
         if budget is not None:
             budget.pulses += 1
             budget.hold_ms += action.hold_ms
+        released = time.monotonic()
         if stop.wait(.5):
             raise Stopped("Stopped; turn key-up accepted")
-        after = adapter.read()
+        after = _read_feedback(adapter, current, released)
         if spatial_distance(anchor, after.position) > .10:
             raise WaypointError("Turning moved the player; stopped")
         if getattr(adapter, "basis_reused", False):
@@ -733,7 +746,7 @@ def run_facing(adapter, stop, emit=lambda event: None, *, bearing=None, point=No
 
 
 def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=True,
-            reservation=None, budget=None, face_waypoints=False):
+            reservation=None, budget=None, face_waypoints=False, goal_y=None, height_guide=None):
     """One existing bounded controller, with a fresh feedback read per pulse."""
     def check_stop():
         if stop.is_set():
@@ -745,9 +758,12 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
     check_stop()
     with (adapter.reserve() if reservation is None else nullcontext(reservation)) as lease:
         start = current = (read_stationary(adapter, stop) if reservation is None else adapter.read())
-        goal = Position(finite(goal_x), start.position.y, finite(goal_z))
+        goal = Position(finite(goal_x), start.position.y if goal_y is None else finite(goal_y), finite(goal_z))
         # Validate the original translation bounds before any optional turn.
         controller = WaypointController(adapter.calibrations(start), start.position, goal)
+        expected_y = goal.y if goal_y is not None else (None if height_guide is None else finite(height_guide))
+        if expected_y is not None and abs(start.position.y - expected_y) > controller.max_vertical_drift + 1e-9:
+            raise WaypointError("Waypoint height exceeds the segment vertical limit")
         leg_started = time.monotonic()
         turns = []
         target = None
@@ -755,7 +771,13 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
             target = math.degrees(math.atan2(goal.x-current.position.x, goal.z-current.position.z))
             current, turns = align_heading(adapter, target, current, stop, lease, budget, emit, focus=focus)
 
-        def check_forward_heading(pose):
+        def check_leg_pose(pose):
+            # Use the playback corridor for intermediate guides and the tighter
+            # continuous arrival tolerance for an actual waypoint height.
+            if expected_y is not None and planar_distance(pose.position, goal) <= controller.tolerance:
+                limit = .5 if goal_y is not None else 1.
+                if abs(pose.position.y - expected_y) > limit + 1e-9:
+                    raise WaypointError("Waypoint is on a different height; stopped")
             # Each segment owns its planned bearing, even when its pose is refreshed.
             if face_waypoints and target is None and planar_distance(pose.position, goal) > controller.tolerance:
                 raise WaypointError("Player left the arrival radius without an aligned heading; stopped")
@@ -774,22 +796,24 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
             lease.check()
             if time.monotonic() - current.acquired > 2:
                 current = adapter.read()
-                check_forward_heading(current)
+                check_leg_pose(current)
             controller.calibrations = adapter.calibrations(current)
             if face_waypoints:
                 controller.calibrations = {"w": controller.calibrations["w"]}
             action = controller.decide(current.position, time.monotonic() - started)
             if action is None:
+                check_leg_pose(current)
                 # Two independent, released stationary observations confirm arrival.
                 if controller.arrival_confirmations == 0:
                     controller.observe(current.position, time.monotonic() - started)
                 check_stop()
+                settling = time.monotonic()
                 time.sleep(.15)
-                settled = adapter.read()
+                settled = _read_feedback(adapter, current, settling)
                 controller.confirm_released_settle(settled.position, current.position)
                 if controller.status != "arrived":
                     raise WaypointError("Player left the arrival radius while settling")
-                check_forward_heading(settled)
+                check_leg_pose(settled)
                 result = {"status": "arrived", "start": asdict(start.position),
                           "goal": asdict(goal), "position": asdict(settled.position),
                           "acquired":settled.acquired,
@@ -814,16 +838,17 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
                 budget.pulses += 1
                 budget.hold_ms += action.hold_ms
             # Wait with all keys released for the observed motion to settle.
+            released = time.monotonic()
             if stop.wait(.15):
                 raise Stopped("Stopped; current pulse released")
             before = current
-            current = adapter.read()
+            current = _read_feedback(adapter, before, released)
             if getattr(adapter, "basis_reused", False):
                 receipt["seedFeedback"] = dict(
                     verify_translation(before, current, adapter.calibrations(before)[action.key], receipt),
                     beforeSource=before.source, afterSource=current.source)
             feedback = controller.record_feedback(current.position, time.monotonic() - started)
-            check_forward_heading(current)
+            check_leg_pose(current)
             emit({"status": feedback.status, "position": asdict(current.position),
                   "acquired":current.acquired,"distance": feedback.distance_after, "pulse": len(actions), "bearing": current.bearing,
                   "key": action.key, "holdMs": action.hold_ms})
@@ -837,8 +862,29 @@ def route_points(rows):
     return [(str(row[0])[:80], finite(row[1]), finite(row[2])) for row in rows]
 
 
+def route_heights(values, count):
+    if values is None:
+        return [None] * count
+    if not isinstance(values, (list, tuple)) or len(values) != count:
+        raise WaypointError("Route goal heights must match its waypoints")
+    if any(y is not None and type(y) not in (float, int) for y in values):
+        raise WaypointError("Route heights must be finite numbers or unknown")
+    return [None if y is None else finite(y) for y in values]
+
+
+def selected_route_heights(document, indices, selected):
+    """Bind each saved height to the exact source row selected for direct movement."""
+    rows = route_points(document["waypoints"])
+    heights = route_heights(document["heights"], len(rows))
+    if (not isinstance(indices, (list, tuple)) or len(indices) != len(selected)
+            or any(type(i) is not int or not 0 <= i < len(rows) for i in indices)
+            or route_points(selected) != [rows[i] for i in indices]):
+        raise WaypointError("Selected waypoint heights do not match the route")
+    return [heights[i] for i in indices]
+
+
 def run_route(adapter, points, stop, emit=lambda event: None, *, face_waypoints=False,
-              entry_check=None):
+              entry_check=None, goal_heights=None):
     """Follow a bounded route using <=4-unit intermediate targets.
 
     The original controller's six-action, 900-ms, 12-second and corridor limits
@@ -846,6 +892,7 @@ def run_route(adapter, points, stop, emit=lambda event: None, *, face_waypoints=
     budget span the entire route, including arrivals and intermediate targets.
     """
     points = route_points(points)
+    heights = route_heights(goal_heights, len(points))
     if stop.is_set():
         raise Stopped("Stopped; no further input")
     with adapter.reserve() as lease:
@@ -858,13 +905,13 @@ def run_route(adapter, points, stop, emit=lambda event: None, *, face_waypoints=
         budget = TripBudget(time.monotonic())
         results = []
         movement_started = False
-        for label, px, pz in points:
+        for (label, px, pz), height in zip(points, heights):
             if stop.is_set():
                 raise Stopped("Stopped; no further input")
             budget.check()
             current = adapter.read()
             start = current.position
-            goal = Position(px, start.y, pz)
+            goal = Position(px, start.y if height is None else height, pz)
             distance = planar_distance(start, goal)
             span = 3.5
             if not face_waypoints:
@@ -892,9 +939,12 @@ def run_route(adapter, points, stop, emit=lambda event: None, *, face_waypoints=
                         event["status"] = "segment-arrived"
                     emit(event)
 
+                # Intermediate Y is only a corridor check, never a measured destination.
+                guide = None if height is None or index == count else start.y + (height - start.y) * index / count
                 segment = run_leg(adapter, sx, sz, stop, progress,
                                   focus=not movement_started, reservation=lease, budget=budget,
-                                  face_waypoints=face_waypoints)
+                                  face_waypoints=face_waypoints, goal_y=height if index == count else None,
+                                  height_guide=guide)
                 segments.append(segment)
                 movement_started = movement_started or segment["pulses"] > 0
             result = dict(segments[-1], name=label, start=asdict(start), goal=asdict(goal),
@@ -1911,7 +1961,7 @@ def launch_window(args):
                 results, cursor = play_route(adapter, document, stop, emit, runner=runner,
                                              checkpoint=checkpoint, direction=direction,
                                              resume=operation == "resume", face_waypoints=face_walk, approach_start=True,
-                                             height_aware=(engine in ("continuous", "survival") and "heights" in document),
+                                             height_aware="heights" in document,
                                              pass_through=(engine in ("continuous", "survival")))
                 outcome = results
                 events.put({"status": "route-complete", "waypointCount": len(results),
@@ -1927,6 +1977,9 @@ def launch_window(args):
                                                             points["admissionDirection"], engine)
                         options.update(guards)
                     else:
+                        if "heights" in source:
+                            options["goal_heights"] = selected_route_heights(
+                                source, points.get("sourceIndices"), points["waypoints"])
                         if engine in ("continuous", "survival"):
                             options["point_kinds"] = points["pointKinds"]
                         points = points["waypoints"]
@@ -5314,8 +5367,7 @@ def main(argv=None):
                     legs, _ = play_route(adapter, document, stop, emit, runner=runner,
                                         checkpoint=checkpoint, direction="reverse" if args.reverse else "forward",
                                         resume=args.resume, face_waypoints=args.face_waypoints, approach_start=True,
-                                        height_aware=(args.movement_engine == "continuous"
-                                                      and "heights" in document),
+                                        height_aware="heights" in document,
                                         pass_through=(args.movement_engine == "continuous"))
                 elif args.record_to:
                     if "candidateAdoption" in document:
@@ -5331,9 +5383,10 @@ def main(argv=None):
                         points, guards = candidate_dispatch(adapter, document, list(range(len(points))),
                                                             "forward", args.movement_engine)
                         options.update(guards)
-                    elif args.movement_engine == "continuous":
-                        from scripts.waypoint_kinds import point_kinds
-                        options["point_kinds"] = point_kinds(document)
+                    else:
+                        if args.movement_engine == "continuous":
+                            from scripts.waypoint_kinds import point_kinds
+                            options["point_kinds"] = point_kinds(document)
                         if "heights" in document:
                             options["goal_heights"] = document["heights"]
                     legs = runner(adapter, points, stop, emit, **options)
