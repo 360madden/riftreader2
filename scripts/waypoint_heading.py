@@ -52,6 +52,8 @@ def damp_lane_turn(action, current, target, lane):
     # Measure both bearings from current so an antipodal lane cannot
     # masquerade as a crossing of the short arc at the wrap boundary.
     offset = heading_error(lane, current)
-    if 4 < abs(error) <= 8 and (0 < offset < error or error < offset < 0):
+    # Reconstructing the lane from world coordinates can shift the endpoint
+    # by a few trillionths of a degree. Only trim a strict interior crossing.
+    if 4 < abs(error) <= 8 and offset*error > 0 and 1e-9 < abs(offset) < abs(error)-1e-9:
         return TurnAction(action.key, max(20, action.hold_ms - 8), action.error_degrees)
     return action

@@ -9,6 +9,13 @@ RATES = {"a": .16334675838325802, "d": -.18207883704437264}
 
 
 class LaneTurnTests(unittest.TestCase):
+    def test_recomputed_heading_at_either_endpoint_is_not_a_crossing(self):
+        for current, target in ((177., -177.), (-177., 177.), (93., 87.), (87., 93.)):
+            action = choose_turn(current, target, RATES)
+            for endpoint in (current, target):
+                for delta in (-3e-12, 3e-12):
+                    self.assertIs(damp_lane_turn(action, current, target, endpoint+delta), action)
+
     def test_strict_crossing_on_the_short_arc_in_both_directions(self):
         for current, target in [(177, -177), (-177, 177)]:
             original = choose_turn(current, target, RATES)
