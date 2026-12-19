@@ -225,3 +225,30 @@ class MotionFeedbackTests(unittest.TestCase):
         rows[-2]["x"] += .1
         with self.assertRaisesRegex(ValueError, "pulse-endpoints"):
             motion.replay(self.fixture.summary, self.trace, pulse, after=self.split())
+
+    def test_ordered_trace_compares_chords_separately_from_raw_reads(self):
+        a, b = (0., 2., 0.), (1., 2.01, 0.)
+        native = [a, (.25, 2., 0.), (.75, 2.01, 0.), b]
+        lua = [a, (.5, 2.005, .002), b]
+        r = motion._path_comparison(native, lua)
+        self.assertTrue(r["consistent"])
+        self.assertGreater(r["nearestNativeSampleXZ"][0], .24)
+        self.assertLess(r["luaToNativeChordXZandY"][0], .003)
+        self.assertEqual(r["luaInteriorIndices"], [1])
+
+    def test_ordered_trace_refuses_backtracking_or_no_interior(self):
+        a, b, c, d = [(x, 1., 1.) for x in (0., .4, .6, 1.)]
+        for other in ([a, c, b, d], [a, a, d, d], [a, (.5, 1.1, 1.), d],
+                      [a, (.5, 1., 1.05), d]):
+            self.assertFalse(motion._path_comparison([a, b, c, d], other)["consistent"])
+        self.assertFalse(motion._path_comparison([a, c, b, d], [a, b, d])["consistent"])
+
+    def test_requested_trace_refuses_endpoint_only_inputs(self):
+        tail, pulse = self.split(), self.pulse()
+        with self.assertRaisesRegex(ValueError, "trace-requires"):
+            motion.replay(self.fixture.summary, self.trace, pulse, after=tail, trace_xyz=True)
+        floor = self.fixture.folder / "floor.obj"
+        floor.write_bytes(b"v 0 2.94 10\nv 20 2.94 10\nv 10 2.94 30\nf 1 2 3\n")
+        with self.assertRaisesRegex(ValueError, "trace"):
+            motion.replay(self.fixture.summary, self.trace, pulse, after=tail, trace_xyz=True,
+                          floor=floor, mesh_sha256=motion.zone.digest(floor.read_bytes()))
