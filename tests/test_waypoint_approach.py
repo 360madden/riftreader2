@@ -63,6 +63,27 @@ class ApproachTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "waypoint count"):
             join_approach(self.route, self.west, 92)
 
+    def test_one_controller_crosses_the_join_in_both_directions(self):
+        # The portable simulator interpolates guide Y. Only the separate
+        # local terrain replay tests actual modeled support and clearance.
+        from tests.test_waypoint_corridor import app, joint_replay
+
+        bounds = app.ArrivalBounds.independent_reads(horizontal_error=.010, height_error=.020327)
+        for toward_start in (False, True):
+            trip = join_approach(self.route, self.west, 92, toward_start=toward_start)
+            points = trip["pointsXYZ"]
+            for index in (0, 4):
+                with self.subTest(toward_start=toward_start, reverse=index == 4):
+                    legs, calls, trace = joint_replay(points, "combined", index, bounds)
+                    self.assertEqual(len(legs), len(points))
+                    self.assertEqual(len(trace), 1 + sum(a.key == "w" for a, _ in calls))
+                    self.assertFalse(any(focus for _, focus in calls[1:]))
+                    for leg in legs:
+                        self.assertEqual(leg["status"], "arrived")
+                        self.assertLessEqual(leg["distance"] + bounds.horizontal_error, .30)
+                        dy = abs(leg["position"]["y"] - leg["goal"]["y"])
+                        self.assertLessEqual(dy + bounds.height_error, .50)
+
     def test_cli_joins_after_substitution_and_requires_explicit_index(self):
         argv = [str(ROUTE), "--detour", str(EAST), "--approach", str(WEST)]
         with redirect_stderr(io.StringIO()):

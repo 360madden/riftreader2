@@ -1,5 +1,30 @@
 # Current status
 
+**2026-12-19 · LEGION · Western approach to Watch, bridge and Plaza**
+
+The build 1182 position pair at 22:15:37 and 22:15:41 PHT replayed at (7126.477, 870.6081, 3088.1912). The single-face check on face 10506 gives Y residual +0.008713 and a worst absolute residual of 0.0092772 over a 0.010 XZ disk. This is within the conservative historical 0.020327 comparison. It does not measure horizontal accuracy. Three actor samples through 22:28:38 matched the position and player on the same client. Zone candidate `z0000000CB7B53FD7` matches the archived Silverwood mapping. Stationary cached observations cannot establish freshness under movement. No game input or focus change.
+
+RiftWorld `8bd1e21` resolved the CDR tag issue below. Both western tiles yielded 342 source placements with 273 HKX associations across 61 distinct assets. 67 components were empty and two absent. Of 527 bodies, 415 meshes and 97 cylinder cores are represented. 14 spheres and one compound shape have provisional bounds only. The serialized margin and the engine's collision filters remain unqualified.
+
+The two earlier western guides fail at boulder 105 (tile 6912/2816, body offset 192). Across the same 5,983 regional obstacle triangles, 143 and 109 pairs were unresolved. Via (7158, 3052), the new 122-point guide has zero unresolved pairs. All 56 terrain-feedback runs reached all 6,832 goals under simultaneous 0.010 radial XZ and 0.020327 Y uncertainty. Minimum floor separation was 0.030680, distinct obstacle separation at least 0.889999 and core separation 2.41563. Worst final XZ error was 0.26940. These are bounds on represented surfaces in simulation only.
+
+The offline join uses the exact XYZ of waypoint 92 after applying the east detour. Index 93 repeats that position intentionally. The complete route has 280 points to Plaza and 214 toward Watch with `--toward-start`. Playback and resume refuse explicitly stopped or offline evidence. Keep STOP and the 0.30 margin.
+
+All 56 continuous simulated Plaza trips passed, 28 in each direction, with one controller per trip. All 15,680 goals completed in 26,851 simulated pulses. Worst junction XZ error was 0.101503 and worst final XZ error was 0.277797. Across the reconstructed traces, minimum support separation was 0.030887, distinct obstacle separation exceeded 0.88999 and core separation exceeded 2.41563. Coverage is limited to supplied geometry. There was no live traversal.
+
+From the RR2 root on LEGION, the first command uses local receipts. The second uses only tracked fixtures.
+
+```powershell
+$py = '.local/physical-python-link/core/Scripts/python.exe'
+$o = 'artifacts/patch-recovery/patch-20261219-01'
+& $py -B scripts/physical_position_terrain.py "$o/livecheck-position-02/manual-motion.json" "$o/livecheck-position-01/terrain-6912-3072.obj" --mesh-sha256 9A65B39F40C886AF3DEEF73C63AA68504D43F88FC8275777C0D2AE731E6D19DD
+& $py -B scripts/waypoint_corridor.py tests/fixtures/watch_bridge_plaza.json --detour tests/fixtures/watch_east_detour.json --approach tests/fixtures/watch_west_approach.json --join-at 92
+```
+
+Local evidence under `$o/livecheck-connect-02/` includes `western-distinct.json`, `west-bypass-watch-92.json` (SHA-256 `7BC73E3021D37EFBBBEBE24B066798C991CD0F1CE03EF7168AE14DC14F71F3CE`) and `west-plaza-model.json` (SHA-256 `B9519BB77FC2CE0F65F8A0728080D2ED09972469A2E66B1F4F97E7E8A2460ED1`). The linked `west-plaza-replay.json` and `west-plaza-clearance.json` have SHA-256 `828E8E6A161B1CABB632ED2C520660ABD45B84875C47AF3534B189CBCEE23F55` and `493CCDFDF6FF1A828A3D1424F39AB076F86FB595F4BF518479B7BEE4ED81EED2`. These local checks use terrain feedback. The portable controller tests interpolate guide heights and only test arrival behavior.
+
+**Next** — Check changed-state position freshness with a new manual movement pair and independent feedback, and verify the remaining shape and margin assumptions before considering supervised traversal. Reacquire and recheck the start if the player moves. Never transfer a prior client's identity or the modeled start to live playback.
+
 **2026-12-19 · LEGION · Live position handoff, 21:54–21:55 PHT**
 
 Continue from `codex/rr2-local-feedback-20261128`, code baseline `4664755`. One RIFT client was running on LEGION, build 1182, PID 28844, start UTC ticks 639332836167806083, HWND 1835894. These identify the capture only. Recheck the current client before another read. No focus change or game input occurred. No route was activated.
