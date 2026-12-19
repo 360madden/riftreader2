@@ -25,6 +25,7 @@ from scripts import physical_rift, physical_waypoints as wp
 from scripts.capture_physical_telemetry_zone import native_zone
 from scripts.physical_defense_window import DefenseWindow, DefenseError, _check, _load, last_input, verified_review
 from scripts.survival_live import _strict_object
+from scripts.waypoint_grade_pulse import grade_pulse_limit
 from scripts.waypoint_heading import approach_plan
 from scripts.waypoint_motion_interlock import validate_release
 from scripts.waypoint_terrain_feedback import TerrainFeedback
@@ -183,6 +184,7 @@ class MotionGate:
 
 class GuardedAdapter(wp.PhysicalAdapter):
     gate = latest = expected = None
+    forward_limit = 150
 
     def attach(self, gate, terrain):
         _check(self.gate is None and self.target == gate.window.target
@@ -220,11 +222,13 @@ class GuardedAdapter(wp.PhysicalAdapter):
         start = self.latest.position
         angle = abs(wp.heading_error(self.desired, self.latest.bearing))
         if action.key in ("a", "d"):
+            _check(self.goal is None or self.forward_limit > 100, "separate-turn-required-at-grade")
             _check(angle <= (100 if self.goal is None else 35)
                    and self.turns < (5 if self.goal is None else 2), "reviewed-turn-limit")
             self.turns += 1
             return super().pulse(action, focus=False)
         _check(action.key == "w" and self.goal is not None and angle <= 4, "forward-heading")
+        _check(type(action.hold_ms) is int and action.hold_ms <= self.forward_limit, "forward-grade-cap")
         model = self.terrain.predict(start, self.goal, action, self.calibrations(self.latest)["w"])
         index = self.gate.pulses+1
         path = self.gate.window.root / f"measured-{index}.json"
@@ -277,9 +281,11 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         _verify_player(start, window.last.frame, window.key)
         _check(wp.planar_distance(start.position, terrain.origin) <= .30, "unexpected-start")
         details = {}
+        adapter.forward_limit = grade_pulse_limit(terrain.model) if approach else 150
         if approach:
             station = terrain.goal(terrain.length)
-            plan = approach_plan(start.position, start.bearing, station, adapter.turn_rates())
+            plan = approach_plan(start.position, start.bearing, station, adapter.turn_rates(),
+                                 forward_limit=adapter.forward_limit)
             details["approach"] = plan
             if plan["action"] == "face":
                 angle, damp_lane = plan["heading"], False
@@ -303,6 +309,7 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         else:
             result = wp.run_leg(adapter, goal.x, goal.z, gate, log, focus=False, reservation=gate,
                                 budget=budget, face_waypoints=True, goal_y=goal.y,
+                                maximum_pulse_ms=adapter.forward_limit,
                                 lane_bearing=terrain.model["bearing"] if damp_lane else None,
                                 arrival_bounds=wp.ArrivalBounds.independent_reads(
                                     horizontal_error=.01, height_error=.020327))
@@ -350,7 +357,7 @@ def main(argv=None):
     action.add_argument("--turn-to", type=float)
     action.add_argument("--station", type=float)
     action.add_argument("--approach", action="store_true",
-                        help="Choose one turn-only or walking stage toward the lane end from the fresh pose")
+                        help="Choose one turn-only or grade-limited walking stage to the lane end from the fresh pose")
     parser.add_argument("--damp-lane-turn", action="store_true",
                         help="Shorten a small first correction across the surveyed lane by up to 8 ms")
     parser.add_argument("--execute", action="store_true", help="Execute this single reviewed movement stage")

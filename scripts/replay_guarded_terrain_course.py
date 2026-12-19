@@ -15,6 +15,7 @@ from scripts import replay_physical_defense as defense, replay_physical_telemetr
 from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import MovementAction, Position, planar_distance
 from scripts.replay_physical_defense import check, ticks
+from scripts.waypoint_grade_pulse import grade_pulse_limit
 from scripts.waypoint_heading import approach_plan, choose_turn, damp_lane_turn
 from scripts import waypoint_seam_reference as seam, waypoint_watch_reference as watch
 from scripts.waypoint_terrain_feedback import TerrainFeedback
@@ -156,7 +157,8 @@ def _lane_reader(patch):
 
 def _approach(start, pose, guard, rates):
     station = guard.goal(guard.length)
-    plan = approach_plan(pose.position, pose.bearing, station, rates)
+    plan = approach_plan(pose.position, pose.bearing, station, rates,
+                         forward_limit=grade_pulse_limit(guard.model))
     _same(start["approach"], plan, "changed approach")
     _same(start["goal"], asdict(station) if plan["action"] == "walk" else None, "approach station")
     check(start["heading"] == plan["heading"] and (plan["action"] == "walk"
@@ -179,9 +181,14 @@ def _steering(start, poses, actions, rates):
         before, after = poses[first+i:first+i+2]
         residual = abs(wp.heading_error(target, after.bearing))
         if action["keys"] == ["w"]:
+            if "approach" in start:
+                check(defense.integer(action["holdMilliseconds"], 20, start["approach"]["maximumForwardMs"]),
+                      "forward request over grade cap")
             check(not turn and abs(wp.heading_error(target, before.bearing)) <= 4
                   and residual <= 4, "fresh forward heading")
             continue
+        if "approach" in start and not turn:
+            check(start["approach"]["maximumForwardMs"] > 100, "unexpected inline turn at grade cap")
         nominal = choose_turn(before.bearing, target, rates)
         check(nominal is not None and len(decisions) == i, "unexpected steering request")
         expected = (damp_lane_turn(nominal, before.bearing, target, start["terrain"]["bearing"])

@@ -837,7 +837,7 @@ class ArrivalBounds:
 
 def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=True,
             reservation=None, budget=None, face_waypoints=False, goal_y=None, height_guide=None,
-            arrival_bounds=ArrivalBounds(), lane_bearing=None):
+            arrival_bounds=ArrivalBounds(), lane_bearing=None, maximum_pulse_ms=150):
     """One existing bounded controller, with a fresh feedback read per pulse."""
     def check_stop():
         if stop.is_set():
@@ -856,6 +856,7 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
         goal = Position(finite(goal_x), start.position.y if goal_y is None else finite(goal_y), finite(goal_z))
         # Validate the original translation bounds before any optional turn.
         controller = WaypointController(adapter.calibrations(start), start.position, goal,
+                                        maximum_pulse_ms=maximum_pulse_ms,
                                         tolerance=.30 - arrival_bounds.horizontal_error,
                                         approach_reserve=arrival_bounds.approach_reserve)
         expected_y = goal.y if goal_y is not None else (None if height_guide is None else finite(height_guide))

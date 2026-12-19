@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from scripts import guarded_terrain_waypoint as guard, replay_guarded_terrain_course as replay
 from scripts.movement_controller import Position
 from scripts.waypoint_heading import approach_plan, heading_error
+from tests.test_waypoint_grade_pulse import fixture
 
 RATES = dict(a=.16334675838325802, d=-.18207883704437264)
 ZERO = Position(0., 10., 0.)
@@ -21,6 +22,41 @@ def goal(angle):
 
 
 class ApproachTests(unittest.TestCase):
+    def test_shortest_grade_cap_reserves_turns_for_a_separate_stage(self):
+        for error, cap, expected in ((4., 100, "walk"), (4.01, 100, "face"),
+                                     (23., 100, "face"), (23., 120, "walk")):
+            plan = approach_plan(ZERO, -error, goal(0), RATES, forward_limit=cap)
+            self.assertEqual(plan["action"], expected)
+            self.assertEqual(plan["maximumForwardMs"], cap)
+        for value in (99, 101, 151, 100., True):
+            with self.assertRaises(ValueError):
+                approach_plan(ZERO, 0., goal(0), RATES, forward_limit=value)
+
+    def test_replay_recomputes_the_cap_and_checks_each_request(self):
+        terrain = Mock(length=2., model=fixture(10.06827))
+        terrain.goal.return_value = goal(0)
+        pose = guard.wp.Snapshot(ZERO, 0., 1., "mock")
+        start = dict(approach=approach_plan(ZERO, 0., goal(0), RATES, forward_limit=100),
+                     heading=0., goal=asdict(goal(0)), laneTurnDamping=False)
+        replay._approach(start, pose, terrain, RATES)
+        for hold in (101, 150):
+            with self.assertRaisesRegex(ValueError, "grade cap"):
+                replay._steering(start, [pose]*7, [dict(keys=["w"], holdMilliseconds=hold)], RATES)
+        start["approach"]["maximumForwardMs"] = 150
+        with self.assertRaisesRegex(ValueError, "changed approach"):
+            replay._approach(start, pose, terrain, RATES)
+
+    def test_dispatch_rejects_a_late_inline_turn_or_excess_hold_at_the_steepest_grade(self):
+        adapter = object.__new__(guard.GuardedAdapter)
+        adapter.forward_limit, adapter.goal, adapter.turns = 100, goal(0), 0
+        adapter.gate, adapter.anchor, adapter.desired = Mock(), ZERO, 0.
+        adapter.latest = guard.wp.Snapshot(ZERO, 0., 1., "mock")
+        with patch.object(guard.wp.PhysicalAdapter, "pulse", side_effect=AssertionError):
+            for key, duration in [("w", 101), ("a", 21), ("d", 25)]:
+                with self.subTest(key=key), self.assertRaisesRegex(guard.DefenseError, "grade"):
+                    adapter.pulse(SimpleNamespace(key=key, hold_ms=duration), focus=False)
+            self.assertEqual(adapter.turns, 0)
+
     def test_turn_only_for_bends_and_a_single_bounded_step_for_a_reversal(self):
         for current, target in ((96.18, 150.124), (150.124, 180), (180, 90), (-28., -170.), (0., 180.)):
             plan = approach_plan(ZERO, current, goal(target), RATES)
@@ -54,7 +90,7 @@ class ApproachTests(unittest.TestCase):
                 approach_plan(ZERO, 0., goal(45), rates)
 
     def test_replay_rejects_an_altered_turn_or_station_request(self):
-        terrain = Mock(length=2.)
+        terrain = Mock(length=2., model=fixture())
         terrain.goal.return_value = goal(90)
         pose = guard.wp.Snapshot(ZERO, 0., 1., "mock")
         plan = approach_plan(ZERO, 0., goal(90), RATES)
@@ -75,7 +111,7 @@ class ApproachTests(unittest.TestCase):
             adapter.turn_rates.return_value = RATES
             window = SimpleNamespace(root=root, defend=False, review={"imageSha256":"digest"},
                                      key=10, last=SimpleNamespace(frame={}))
-            terrain = Mock(origin=ZERO, length=2., model={"bearing":90.})
+            terrain = Mock(origin=ZERO, length=2., model=fixture(10.06827, bearing=90.))
             terrain.goal.return_value = goal(90)
             pose = guard.wp.Snapshot(ZERO, heading, 1., "mock")
             with patch.object(guard, "MotionGate") as gate, patch.object(guard, "_verify_player"), \
@@ -86,6 +122,7 @@ class ApproachTests(unittest.TestCase):
                 result = guard.run_stage(adapter, window, terrain, "sample", approach=True, damp_lane=True)
             self.assertFalse(result["inputSent"])
             self.assertEqual(result["approach"]["action"], action)
+            self.assertEqual(result["approach"]["maximumForwardMs"], 100)
             start = json.loads((root/"start.json").read_bytes())
             self.assertEqual(start["approach"], result["approach"])
             self.assertEqual(start["laneTurnDamping"], action == "walk")
