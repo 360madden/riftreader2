@@ -1,6 +1,7 @@
 """Offline geometry check of a pinned LEGION 1182 stationary sample.
 
-python -B -m scripts.waypoint_player_support_1182 PATCH_DIR [--sample-dir DIR --sample-sha256 HASH [--seam]]
+python -B -m scripts.waypoint_player_support_1182 PATCH_DIR
+    [--sample-dir DIR --sample-sha256 HASH [--seam | --west-bypass]]
 
 The optional pin covers DIR/report.json. The two mesh projections share a
 source. No fresh, simultaneous, source-joined or bridge contact is asserted.
@@ -238,15 +239,32 @@ def _support(mesh, point):
     return hits[0]
 
 
-def _seam_projection(patch, seam_mesh):
+def _seam_projection(patch, seam_mesh, *, west_bypass=False):
     """Restore the six-decimal export to source singles before exact face comparisons."""
     source, _ = read_mesh(patch/DIAGNOSTIC, DIAGNOSTIC_SHA)
     projected = [[struct.unpack("<3f", struct.pack("<3f", *p)) for p in face] for face in source]
     shared = [tuple(face) for face in seam_mesh if max(p[2] for p in face) <= 3072]
     counts = Counter(map(tuple, projected))
-    _require(len(shared) == len(set(shared)) == 280 and all(counts[f] == 1 for f in shared),
+    expected = 392 if west_bypass else 280
+    _require(len(shared) == len(set(shared)) == expected and all(counts[f] == 1 for f in shared),
              "seam-overlap")
     return projected, len(shared)
+
+
+def _bypass_anchor(patch, root):
+    """Identify a wide-only station. The shared West and Watch ends are excluded."""
+    from scripts import waypoint_watch_checkpoint as checkpoint
+    from scripts.movement_controller import Position, planar_distance
+
+    position = Position(*root)
+    rows = checkpoint.checkpoints(patch, west_bypass=True)
+    row = checkpoint.locate(rows, position)
+    # A station is the previous guide's goal. Keep the ordinary arrival
+    # window, letting the diagnostic report any disagreement with the lift.
+    _require(row["mode"] == "seam" and row["index"] > 1 and abs(position.y-row["origin"][1]) <= .50,
+             "west-bypass-anchor")
+    return dict(seamGoal=row["index"]-1, goalXYZ=row["origin"], geometrySha256=checkpoint.BYPASS_GEOMETRY,
+                distanceXZ=planar_distance(position, Position(*row["origin"])))
 
 
 def _measure(root, point, radius, reference_mesh, seam_mesh, *, diagnostic=False):
@@ -271,7 +289,9 @@ def _measure(root, point, radius, reference_mesh, seam_mesh, *, diagnostic=False
     tangent, active, feature = FloorContact(seam_mesh)(root[0], root[2], radius=radius, margin=.05)
     if diagnostic:
         _require(active == seam_id and feature == "face", "seam-tangent")
-        fields = dict(diagnosticFaceIndex=reference_id, gradeDegrees=math.degrees(math.acos(unit[1])))
+        measured = _foot_height(floor, .06, gradient2, False)+radius*(math.sqrt(1+gradient2)-1)
+        fields = dict(diagnosticFaceIndex=reference_id, gradeDegrees=math.degrees(math.acos(unit[1])),
+                      rootMinusMeasuredRadiusY=root[1]-measured)
     else:
         fields = dict(westFaceIndex=reference_id)
     return dict(rootXYZ=root, **fields, seamFaceIndex=seam_id, triangleXYZ=face,
@@ -287,20 +307,28 @@ def _measure(root, point, radius, reference_mesh, seam_mesh, *, diagnostic=False
                 float32MatchesStoredPoint=rounded == p)
 
 
-def review(patch, *, sample_dir=None, sample_sha256=None, seam=False):
+def review(patch, *, sample_dir=None, sample_sha256=None, seam=False, west_bypass=False):
     patch = Path(patch)
     _require((sample_dir is None) == (sample_sha256 is None), "sample-pair")
     joint = sample_dir is not None
     _require(type(seam) is bool and (not seam or joint), "seam-requires-joint")
+    _require(type(west_bypass) is bool and (not west_bypass or joint), "west-bypass-requires-joint")
+    _require(not (seam and west_bypass), "mixed-seam-variants")
     directory = Path(sample_dir) if joint else patch/OWNER
     report, digest = load(directory/"report.json", sample_sha256 if joint else REPORT)
     _require(not joint or isinstance(report.get("jointSupportCandidate"), dict), "missing-joint-support")
     root, point, capsule, times, extra = _capture(directory, report, joint=joint)
-    seam_mesh, _ = read_mesh(patch/"seam-01/terrain.obj", seam_reference.FLOOR)
-    if seam:
-        reference, shared = _seam_projection(patch, seam_mesh)
+    if west_bypass:
+        from scripts.waypoint_wide_seam import FLOOR
+        extra.update(westBypass=True, bypassCheckpoint=_bypass_anchor(patch, root))
+        floor, pin = FLOOR, seam_reference.WIDE_FLOOR
+    else:
+        floor, pin = "seam-01/terrain.obj", seam_reference.FLOOR
+    seam_mesh, _ = read_mesh(patch/floor, pin)
+    if seam or west_bypass:
+        reference, shared = _seam_projection(patch, seam_mesh, west_bypass=west_bypass)
         source = dict(diagnosticSha256=DIAGNOSTIC_SHA, sameSourceTerrain=True, sharedFaceCount=shared)
-        label = "The diagnostic export and Seam"
+        label = "The diagnostic export and wide Seam" if west_bypass else "The diagnostic export and Seam"
     else:
         reference, _ = read_mesh(patch/"livecheck-position-01/terrain-6912-3072.obj", west.FLOOR)
         source = dict(westSha256=west.FLOOR)
@@ -309,10 +337,11 @@ def review(patch, *, sample_dir=None, sample_sha256=None, seam=False):
                 executableSha256=BUILD_1182, readerSha256=report["reader"]["sha256"],
                 retainedFileCount=len(report["retainedAcquisitionFiles"]), sampleWindowUtc=times,
                 pointsSha256=report["storedManifoldRootCandidates"]["pointsSha256"],
-                **source, seamSha256=seam_reference.FLOOR,
+                **source, seamSha256=pin,
                 capsule={k: capsule[k] for k in ("shapeSha256", "radius", "height",
                          "lowerCenterLocalXYZ", "upperCenterLocalXYZ", "lowerCenterWorldXYZ")},
-                comparison=_measure(root, point, capsule["radius"], reference, seam_mesh, diagnostic=seam),
+                comparison=_measure(root, point, capsule["radius"], reference, seam_mesh,
+                                    diagnostic=seam or west_bypass),
                 scope="One stationary stored point. The scalar is tested as distance. "
                       f"{label} share terrain data. No freshness, bridge or travel inference.",
                 **extra, **FLAGS)
@@ -324,6 +353,8 @@ def main(argv=None):
     parser.add_argument("--sample-dir", type=Path, help="Directory containing the joint report and all retained reads")
     parser.add_argument("--sample-sha256", help="Exact SHA256 of that report.json")
     parser.add_argument("--seam", action="store_true", help="Joint only, use the pinned diagnostic and Seam overlap")
+    parser.add_argument("--west-bypass", action="store_true",
+                        help="Joint only, match a wide seam station in the diagnostic overlap. Omit --seam.")
     args = parser.parse_args(argv)
     try:
         print(json.dumps(review(**vars(args)), allow_nan=False))

@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from scripts import waypoint_player_support_1182 as support
+from scripts import waypoint_player_support_1182 as support, waypoint_watch_checkpoint as checkpoint
 
 ARCHIVE = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
 JOINT = ARCHIVE/"bridge-variant/player-1182-03"
@@ -21,6 +21,71 @@ FACE = [(7166., 871.7266845703125, 3074.), (7164., 871.7161865234375, 3076.),
 
 
 class PlayerSupportTests(unittest.TestCase):
+    def test_bypass_requires_an_exclusive_joint_sample(self):
+        for choice in (True, 1, 0, "yes", None):
+            with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, "west-bypass-requires-joint"):
+                support.review(ARCHIVE, west_bypass=choice)
+        with patch.object(support, "load", side_effect=AssertionError):
+            for extra in ([], ["--sample-dir", "missing", "--sample-sha256", "AA"*32, "--seam"]):
+                with redirect_stdout(StringIO()) as out:
+                    self.assertEqual(support.main(["unused", "--west-bypass", *extra]), 2)
+                self.assertTrue(json.loads(out.getvalue())["STOP"])
+
+    def test_bypass_anchor_requires_one_wide_station_within_the_arrival_window(self):
+        row = dict(mode="seam", index=4, origin=[0., 2., 0.])
+        with patch.object(checkpoint, "checkpoints", return_value=[row]) as stations:
+            anchor = support._bypass_anchor(ARCHIVE, [.30, 2., 0.])
+            stations.assert_called_once_with(ARCHIVE, west_bypass=True)
+            self.assertEqual((anchor["seamGoal"], anchor["distanceXZ"]), (3, .30))
+            for pos in ([.30001, 2., 0.], [.05, 2.51, 0.]):
+                with self.assertRaises(ValueError):
+                    support._bypass_anchor(ARCHIVE, pos)
+            for bad in ([row, row], [dict(row, index=1)], [dict(row, mode="watch", index=12)]):
+                stations.return_value = bad
+                with self.assertRaises(ValueError):
+                    support._bypass_anchor(ARCHIVE, row["origin"])
+
+    @unittest.skipUnless((ARCHIVE/"seam-wide-01/terrain.obj").exists() and (ARCHIVE/support.DIAGNOSTIC).exists(),
+                         "local wide diagnostic terrain absent")
+    def test_bypass_station_geometry_without_claiming_a_capture(self):
+        mesh, _ = support.read_mesh(ARCHIVE/"seam-wide-01/terrain.obj", support.seam_reference.WIDE_FLOOR)
+        reference, count = support._seam_projection(ARCHIVE, mesh, west_bypass=True)
+        self.assertEqual(count, 392)
+        self.assertEqual(reference[846], mesh[335])
+        for wrong, wide in ((mesh, False), (mesh+[mesh[335]], True)):
+            with self.assertRaisesRegex(ValueError, "seam-overlap"):
+                support._seam_projection(ARCHIVE, wrong, west_bypass=wide)
+        rows = checkpoint.checkpoints(ARCHIVE, west_bypass=True)
+        for index, face, angle in ((3, 335, 4.131943762), (6, 315, 2.666609210)):
+            # Offset the nominal checkpoint to exercise the .30 disk. A synthetic
+            # vertical normal deliberately disagrees with the actual slope.
+            x, y, z = rows[index]["goalXYZ"]
+            xyz = [x+.10, y, z]
+            point = dict(pointXYZ=xyz, normalXYZ=[0., 1., 0.], storedDistanceOrCastFraction=.01, shapeKeyB=0)
+            capsule = dict(radius=.25, height=2.2, shapeSha256="A"*64, lowerCenterLocalXYZ=[0., .25, 0.],
+                           upperCenterLocalXYZ=[0., 1.95, 0.], lowerCenterWorldXYZ=[xyz[0], y+.25, z])
+            report = dict(jointSupportCandidate={}, reader=dict(sha256="B"*64), retainedAcquisitionFiles=[],
+                          storedManifoldRootCandidates=dict(pointsSha256="C"*64))
+            with patch.object(support, "load", return_value=(report, "D"*64)), \
+                    patch.object(support, "_capture", return_value=(xyz, point, capsule, [], {})) as capture:
+                result = support.review(ARCHIVE, sample_dir=ARCHIVE, sample_sha256="D"*64, west_bypass=True)
+            capture.assert_called_once_with(ARCHIVE, report, joint=True)
+            self.assertTrue(result["westBypass"] and result["STOP"] and result["sameSourceTerrain"])
+            self.assertFalse(result["executionEligible"] or result["currentFrameContactQualified"])
+            self.assertEqual(result["seamSha256"], support.seam_reference.WIDE_FLOOR)
+            self.assertEqual(result["bypassCheckpoint"]["seamGoal"], index)
+            self.assertAlmostEqual(result["bypassCheckpoint"]["distanceXZ"], .1)
+            values = result["comparison"]
+            self.assertEqual((values["seamFaceIndex"], values["tangentSeamFaceIndex"]), (face, face))
+            self.assertAlmostEqual(values["gradeDegrees"], angle)
+            self.assertAlmostEqual(values["normalErrorDegrees"], angle)
+            self.assertGreater(values["rootMinusMeasuredRadiusY"], values["rootMinusPlannerY"])
+        with self.assertRaisesRegex(ValueError, "unsupported-or-ambiguous-face"):
+            support._measure(rows[2]["goalXYZ"], point, .25, reference, mesh, diagnostic=True)
+        if (JOINT/"report.json").exists():
+            with self.assertRaisesRegex(ValueError, "west-bypass-anchor"):
+                support.review(ARCHIVE, sample_dir=JOINT, sample_sha256=JOINT_PIN, west_bypass=True)
+
     def test_seam_explicit_joint_only_and_no_default_fallback(self):
         with self.assertRaisesRegex(ValueError, "seam-requires-joint"):
             support.review(ARCHIVE, seam=True)
