@@ -10,7 +10,8 @@ namespace RiftReader2.Live.Control;
 internal sealed class MoveKeyInterlock(
     MoveKeyInterlock.Pins pins, DesktopTarget target, string key, PlayerActionObservation sample,
     Func<bool> ownerAlive, Func<bool> stopRequested,
-    Func<int?, string[]> pressed, Func<uint> inputTick, Func<DateTimeOffset> utcNow)
+    Func<int?, string[]> pressed, Func<uint> inputTick, Func<DateTimeOffset> utcNow,
+    Func<bool>? traceFailed = null)
 {
     internal sealed record Pins(string StopFile, uint ExpectedInputTick, int OwnerPid,
         long OwnerStartTicks, ulong PlayerKey, long MaximumHealth);
@@ -115,6 +116,7 @@ internal sealed class MoveKeyInterlock(
                     if (tick != expected) Interference("last-input-changed");
                 }
             }
+            if (traceFailed?.Invoke() == true) Reject("xyz-trace-failed");
         }
         catch (Exception) { Reject("interlock-probe-failed"); }
         return reason is null;

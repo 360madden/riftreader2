@@ -613,8 +613,12 @@ internal static class MoveKeyCommand
             path, sha, token) : null;
         await using var session = sharedSession ? await WindowsNativeMemorySession.OpenAsync(
             options.Pid, startTicks, sha, pin, token) : null;
+        // Only a guarded W pulse depends on the trace. Keep native reads,
+        // settling and receipt handling on the original cancellation token.
+        using var abortHold = options.Interlock is not null && options.TraceXyz
+            ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
         await using var trace = !options.TraceXyz || session is null ? null : new MoveKeyXyzTrace(
-            () => ReadXyzAsync(session, token, tracing: true), token);
+            () => ReadXyzAsync(session, token, tracing: true), token, abortHold);
         var before = trace is not null ? await trace.Before : options.MeasureXyz
             ? await CaptureXyzAsync(options.Pid, startTicks, sha, token) : null;
         var beforePose = options.MeasureActorPose
@@ -639,14 +643,15 @@ internal static class MoveKeyCommand
             if (idle is null) return Withhold(changed);
             interlock = new(request, ready, options.Keys[0], idle, () => !supervisor!.HasExited,
                 () => MoveKeyInterlock.IsStopped(request.StopFile), WindowsControlDesktop.ReadPlayerActionInputs,
-                WindowsControlDesktop.LastInputTick, () => DateTimeOffset.UtcNow);
+                WindowsControlDesktop.LastInputTick, () => DateTimeOffset.UtcNow,
+                trace is null ? null : () => trace.Failed);
         }
         using var input = new KeyInput(WindowsControlDesktop.PinInputTarget(ready), keySendTimeline, interlock);
         var action = new ControlAction(options.Keys, options.HoldMilliseconds);
         trace?.Begin();
         var callStartedUtc = DateTimeOffset.UtcNow;
         var callClock = Stopwatch.StartNew();
-        var result = await new BoundedControlExecutor(input).ExecuteAsync(action, token);
+        var result = await new BoundedControlExecutor(input).ExecuteAsync(action, abortHold?.Token ?? token);
         callClock.Stop();
         var inputCallTiming = SummarizeInputCallTiming(
             callStartedUtc, DateTimeOffset.UtcNow, callClock.Elapsed, result.ObservedDuration);

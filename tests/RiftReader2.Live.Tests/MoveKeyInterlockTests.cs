@@ -113,13 +113,13 @@ public sealed class MoveKeyInterlockTests
         public int Down, Up;
         public DateTimeOffset Now = At.AddMilliseconds(40);
         public MoveKeyInterlock Check { get; }
-        public Action? AfterInsert;
+        public Action? AfterInsert, AfterRelease;
 
-        public Pulse(PlayerActionObservation? sample = null)
+        public Pulse(PlayerActionObservation? sample = null, Func<bool>? traceFailed = null)
         {
             Check = new(new(StopFile: MoveKeyInterlockTests.Stop, 0, 123, 456, 789, 18208), Target, "w", sample ?? Idle,
                 () => !Lost, () => Stop, ignored => { Ignored = ignored; return Held ? ["other"] : []; },
-                () => FailedTick ? throw new IOException() : Tick, () => Now);
+                () => FailedTick ? throw new IOException() : Tick, () => Now, traceFailed);
         }
         public bool IsTargetCurrent() => Check.Current(true);
         public void KeyDown(string key)
@@ -137,11 +137,101 @@ public sealed class MoveKeyInterlockTests
             Up++;
             Tick = 25;
             Check.AfterUp();
+            AfterRelease?.Invoke();
         }
         public void MoveRelative(int dx, int dy) => throw new NotSupportedException();
         public void ButtonDown(string button) => throw new NotSupportedException();
         public void ButtonUp(string button) => throw new NotSupportedException();
         public void Wheel(int notches) => throw new NotSupportedException();
+    }
+
+    private sealed class FrozenClock : TimeProvider
+    {
+        public override long GetTimestamp() => 0;
+    }
+
+    [Theory]
+    [InlineData("owner")]
+    [InlineData("order")]
+    [InlineData("failure")]
+    public async Task TraceFaultWakesReleaseEvenWhileExecutorIsStalled(string fault)
+    {
+        using var caller = new CancellationTokenSource();
+        using var abortHold = CancellationTokenSource.CreateLinkedTokenSource(caller.Token);
+        var capture = new TaskCompletionSource<XyzSample>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var before = new XyzSample(At, At.AddMilliseconds(1), "789", 1, 2, 3);
+        int reads = 0;
+        await using var trace = new MoveKeyXyzTrace(
+            () => ++reads == 1 ? Task.FromResult(before) : capture.Task, caller.Token, abortHold);
+        Assert.Equal(before, await trace.Before);
+        Assert.False(trace.Failed);
+        var input = new Pulse(traceFailed: () => trace.Failed) { AfterRelease = () => released.TrySetResult() };
+        // No deadline can expire on this clock. Neither normal completion nor
+        // another target check can release W before the test resumes the hold.
+        async Task Delay(TimeSpan interval, CancellationToken token)
+        {
+            if (fault == "failure") capture.SetException(new IOException("lost XYZ"));
+            else capture.SetResult(fault == "order" ? before :
+                new XyzSample(At.AddMilliseconds(2), At.AddMilliseconds(3), "other", 1, 2, 3));
+            await resume.Task;
+            token.ThrowIfCancellationRequested();
+        }
+        trace.Begin();
+        var execution = new BoundedControlExecutor(input, new FrozenClock(), Delay)
+            .ExecuteAsync(new(["w"], 150), abortHold.Token);
+        try
+        {
+            await released.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(execution.IsCompleted);
+            Assert.True(trace.Failed && abortHold.IsCancellationRequested);
+            Assert.False(caller.IsCancellationRequested);
+        }
+        finally
+        {
+            capture.TrySetCanceled();
+            resume.TrySetResult();
+        }
+        var result = await execution;
+        await trace.StopAsync();
+        Assert.True(result.Cancelled && result.ReleaseSucceeded);
+        Assert.False(result.DeliverySucceeded);
+        Assert.Equal((1, 1), (input.Down, input.Up));
+        Assert.Equal(2, reads);
+        Assert.Equal("xyz-trace-failed", input.Check.Finish(false, true).Reason);
+        Assert.Equal("unavailable", trace.Summarize(false, [], null).Status);
+    }
+
+    [Fact]
+    public void TraceFailureVetoesBeforeDownAndCannotBecomeAStopOnlyHandoff()
+    {
+        bool failed = true;
+        var admission = new Pulse(traceFailed: () => failed);
+        Assert.Throws<InvalidOperationException>(() => admission.KeyDown("w"));
+        failed = false;
+        Assert.False(admission.IsTargetCurrent());
+        Assert.Equal(0, admission.Down);
+        foreach (var issue in new[] { "clean", "trace", "both" })
+        {
+            failed = false;
+            var input = new Pulse(traceFailed: () => failed);
+            input.KeyDown("w");
+            input.Stop = true;
+            Assert.False(input.IsTargetCurrent());
+            input.KeyUp("w");
+            failed = issue != "clean";
+            input.Held = issue == "both";
+            var receipt = input.Check.Finish(false, true);
+            Assert.True(receipt.StopRequested);
+            Assert.Equal(issue == "both", receipt.ExternalInput);
+            Assert.Equal(issue switch
+            {
+                "clean" => "stop-requested",
+                "trace" => "xyz-trace-failed",
+                _ => "external-input-held"
+            }, receipt.Reason);
+        }
     }
 
     [Fact]

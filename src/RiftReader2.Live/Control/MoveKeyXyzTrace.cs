@@ -22,9 +22,10 @@ internal sealed class MoveKeyXyzTrace : IAsyncDisposable
     private readonly TaskCompletionSource stop = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<(XyzSample Point, long Begin, long End)> readings = [];
     private readonly Task worker;
-    private string? error;
+    private volatile string? error;
 
-    internal MoveKeyXyzTrace(Func<Task<XyzSample>> capture, CancellationToken token)
+    internal MoveKeyXyzTrace(Func<Task<XyzSample>> capture, CancellationToken token,
+        CancellationTokenSource? abortHold = null)
     {
         // Do not pass token to Task.Run. Even on early cancellation, complete ready.
         worker = Task.Run(async () =>
@@ -57,11 +58,15 @@ internal sealed class MoveKeyXyzTrace : IAsyncDisposable
             {
                 error = ex.Message;
                 ready.TrySetException(ex);
+                // Signal the existing release watchdog without waiting on
+                // the executor or touching the input from this worker.
+                abortHold?.Cancel();
             }
         });
     }
 
     internal Task<XyzSample> Before => ready.Task;
+    internal bool Failed => error is not null;
     internal void Begin() => start.SetResult(true);
 
     internal async Task StopAsync()
