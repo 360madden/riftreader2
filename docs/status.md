@@ -1,6 +1,31 @@
 # Current status
 
-**2026-12-19 — LEGION Watch → bridge → plaza. Strict offline selection now takes the eastern detour.**
+**2026-12-19 — LEGION Watch → bridge → plaza. Combined-error replay passed with modeled terrain heights. Keep execution disabled.**
+
+Use `ArrivalBounds.independent_reads(horizontal_error=.010, height_error=.020326)` with `run_route` and known waypoint heights for this offline test. The 0.010 bound is the radius of a disk in XZ. Height error is independent. Neither value is a measured worst-case bound for the current client.
+
+Two stationary observations can differ by twice the horizontal error. The first observation must be within 0.270, leaving 0.020 for that disagreement. Confirmation after release must be within 0.290. Both readings still fit the 0.300 true-radius requirement. Both height checks reserve 0.020326 from the 0.5 goal or 1.0 intermediate limit. A 0.002 approach reserve stopped 33 of 56 full-error runs on the earlier route. Default callers keep the existing behavior.
+
+The eastern route now covers 218.32181 units. Only modeled points 43–46 changed in this revision. The planned detour clears 0.320386 from distinct obstacles under the combined bounds. The shorter route stays rejected at 0.184174 against buried face 218. Use the same pinned meshes as below.
+
+| Final controller replay | Complete trips | Minimum slope-adjusted obstacle clearance | Minimum support separation |
+|---|---:|---:|---:|
+| Ordinary feedback across seven response profiles | 56/56 | 0.303389 | 0.013680 |
+| Full 0.010 radial XZ and signed 0.020326 Y error at each read | 56/56 | 0.302740 | 0.014493 |
+
+Four headings in both directions produced 28,112 waypoint arrivals and 2,016 intermediate arrivals across 135,865 observations. Independent checks used 105,683 archived triangles and 98 cylinder cores. A separate 128/128 arrival-only check on eight held-out seeds for noisy and combined response profiles passed. Those extra tracks have no archive clearance claim. The widened support check found no gaps or jumps on 34,827 replay segments. The swept capsule uses an independent error disk and height interval along each trace. The minimum cylinder bound was 0.412178. Steep terrain came within 0.103912. The 0.30 margin applies to distinct obstacles.
+
+**Height remains a blocker.** Interpolated guide heights produced 55 tracks with possible floor penetration (up to 0.01519) and one ordinary slow run with just 0.298072 obstacle clearance. The passing reconstruction uses `profile(..., offset=.060, slope_adjusted=True)`, adding `0.5 × (sec(slope) − 1)` and taking the higher requirement at each shared vertex. It preserves raw residuals and rejects floor steps. It does not repair failed supplied heights in the selector. The full archive checks use modeled heights. Recomputing floor height as XZ changes was checked separately at the tightest segments. A full proof across all floor transitions and current-build evidence for steep slopes and bridge contact are still needed.
+
+Run the portable 56-case regression from the repository root with `python -B -m unittest tests.test_waypoint_corridor.CorridorTests.test_full_radial_and_signed_height_error_on_every_observation`. For the planned paths on LEGION, run the selector command below with `--horizontal-error .010 --height-error .020326` appended. The separate sweep option `--tracking-error` adds an isotropic 3D radius. Do not apply it again for the same XZ error.
+
+Local evidence under `artifacts/patch-recovery/patch-20261219-01` includes the following.
+
+- `joint-arrival-01/tracked-xy-03` and `tracked-ordinary-03` pin the final controller traces. `tracked-holdout-03/manifest.json` records the extra arrival tests. `portable-match.json` confirms all 56 full-error tracks match the repository replay.
+- `joint-archive-01/selected-112.json` pins both archive checks and raw witnesses (SHA-256 `4DF812ED65DCC092CFAD53076EF30A35294AF59419B24B35CA2812737DA0F800`).
+- `joint-support-01/three-xy-01-proof.json` and `three-ordinary-01-proof.json` check support continuity. `joint-bend-01/revision-joint3.json` pins the 73-point replacement section.
+
+**Earlier LEGION baseline before combined errors and the revised bend (2026-12-19).**
 
 The 209-point route still fails the 0.30 obstacle margin at buried Watch face 218 (about 0.2045). Placement 223, body 192, face 218 maps to composite triangle 101, Watch obstacle 58 and union obstacle 80 by exact XYZ. Its minimum depth below terrain is 0.14944.
 
