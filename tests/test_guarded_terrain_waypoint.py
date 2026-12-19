@@ -126,6 +126,9 @@ class GuardedTerrainTests(unittest.TestCase):
         window.defend = True
         window.native.tick = 1
         window.native.owner = (1, 20)
+        window.key = 10
+        window.last.frame = dict(sequence=7, player=dict(id="u000000000000000A", player=True,
+                                                         coordX=0., coordY=80., coordZ=0.))
         window.stream.hazardous = False
         window.root = Path(".")
         pool.submit.return_value.result.return_value = NS(stdout='{"status":"synthetic"}', returncode=0)
@@ -137,6 +140,7 @@ class GuardedTerrainTests(unittest.TestCase):
             self.assertEqual(window.native.tick, 5)
             self.assertEqual(gate.pulses, 1)
             self.assertEqual(release.call_args.kwargs["input_tick"], 1)
+            self.assertEqual(release.call_args.kwargs["expected_position"], (0, 80, 0))
             self.assertFalse(release.call_args.kwargs["hazard"])
             args = pool.submit.call_args.args[1]
             self.assertIn("--interlock-stop-file", args)

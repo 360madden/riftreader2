@@ -135,14 +135,20 @@ class MotionGate:
                and "--no-focus" in command and "--execute" in command
                and (action.key != "w" or "--trace-xyz" in command), "unexpected-motion-request")
         self.idle()
+        frame = w.last.frame
+        point = _lua_position(frame, w.key)
+        _check(wp.spatial_distance(point, pose.position) < wp.TURN_DRIFT_LIMIT, "lua-pose-disagreement")
         if self.pulses == 0 and self.watch_entry is not None:
-            _verify_player(pose, w.last.frame, w.key)
-            self.watch_entry(_lua_position(w.last.frame, w.key))
+            self.watch_entry(point)
+        expected = pose.position.x, pose.position.y, pose.position.z
+        _check(all(type(value) in (float, int) and abs(value) <= 1e7 for value in expected)
+               and type(frame["sequence"]) is int and frame["sequence"] > 0, "invalid-motion-position")
         before = w.native.tick
         cmd = [*command, "--interlock-stop-file", str(w.stop.movement_file),
                "--expect-input-tick", str(before), "--owner-pid", str(w.native.owner[0]),
                "--owner-start-ticks", str(w.native.owner[1]), "--expect-player-key", str(w.key),
-               "--max-health", str(w.maximum)]
+               "--max-health", str(w.maximum), "--expect-xyz", ",".join(repr(float(v)) for v in expected)]
+        selected_at = time.monotonic()
         self.require_reviewed_row()
         _check(0 <= time.monotonic()-pose.acquired < 2 and w.remaining() >= 3.5,
                "pose-or-review-expired")
@@ -164,6 +170,8 @@ class MotionGate:
         from scripts.waypoint_defense import _json
         handoff = dict(schema="rr2.motion-handoff/1", index=self.pulses, key=action.key,
                        holdMs=action.hold_ms, exitCode=completed.returncode,
+                       expectedPosition=asdict(pose.position), luaSequence=frame["sequence"],
+                       luaSelectedAt=selected_at,
                        canonicalReceiptSha256=hashlib.sha256(_json(receipt).encode()).hexdigest().upper(),
                        validationUtc=None, recheckedInputTick=None, recheckedAtUtc=None)
         try:
@@ -171,19 +179,23 @@ class MotionGate:
                 raise fault
             expected_exit = 2 if receipt.get("status") in ("blocked", "input-uncertain") else 0
             _check(completed.returncode == expected_exit, "motion-exit-disagreement")
-            withheld = receipt.get("reason") == "interlock-idle-changed-before-admission"
+            drift = receipt.get("reason") == "interlock-position-changed-before-admission"
+            withheld = drift or receipt.get("reason") == "interlock-idle-changed-before-admission"
             if withheld:
-                from scripts.waypoint_motion_interlock import validate_withheld
                 w.stop.release_motion()
             now = datetime.now(timezone.utc)
             handoff["validationUtc"] = now.isoformat()
             pins = dict(target=w.target, unit_key=w.key, max_health=w.maximum,
                         owner=w.native.owner, stop_file=w.stop.movement_file, input_tick=before,
                         key=action.key, hold_ms=action.hold_ms, now=now)
-            if withheld:
+            if drift:
+                from scripts.waypoint_motion_interlock import validate_position_veto
+                tick = validate_position_veto(receipt, **pins, expected_position=expected)
+            elif withheld:
+                from scripts.waypoint_motion_interlock import validate_withheld
                 tick = validate_withheld(receipt, **pins)
             else:
-                tick = validate_release(receipt, **pins,
+                tick = validate_release(receipt, **pins, expected_position=expected,
                                         hazard=w.stream.hazardous and w.stop.movement_file.exists())
             observed = last_input()
             handoff.update(recheckedInputTick=observed, recheckedAtUtc=datetime.now(timezone.utc).isoformat())
@@ -196,6 +208,8 @@ class MotionGate:
         if withheld:
             self.interrupted = True
             w.monitor(6.)
+            if drift:
+                raise wp.Stopped("Player moved before key-down. Travel remains stopped.")
             raise wp.Stopped("Player left idle before movement. Travel remains stopped.")
         w.native.tick = tick
         self.check()
@@ -361,7 +375,7 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         _save(window.root / "start.json",
               dict(start=asdict(start), goal=asdict(goal) if goal is not None else None,
                    heading=adapter.desired, zone=zone_read, binding=adapter.binding, laneTurnDamping=damp_lane,
-                   review=window.review["imageSha256"], terrain=terrain.model, **details))
+                   review=window.review["imageSha256"], terrain=terrain.model, positionInterlock=True, **details))
         gate.idle()
         if not window.defend:
             return dict(status="observed-only", start=asdict(start.position), bearing=start.bearing,

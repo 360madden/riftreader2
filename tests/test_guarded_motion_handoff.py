@@ -25,12 +25,41 @@ def withheld(key="w", *, combat=True, hp=18208):
     return row, args
 
 
+def motion_pose(window):
+    window.last.frame = dict(sequence=27, player=dict(id="u0000000000000315", player=True,
+                                                       coordX=3., coordY=10., coordZ=5.))
+    return SimpleNamespace(acquired=time.monotonic(), position=guarded.wp.Position(3., 10., 5.))
+
+
+def position_check(x=3.):
+    return dict(unitKey="789", expected=dict(x=3., y=10., z=5.), observed=dict(x=x, y=10., z=5.),
+                startedAtUtc=at(-10), completedAtUtc=at(-5), captureAttempts=1)
+
+
 class HandoffTests(unittest.TestCase):
+    def test_later_pulses_also_recheck_lua_against_the_planned_pose(self):
+        for key in "adw":
+            window, pool = Mock(), Mock()
+            window.reader, window.key, window.defend = Path("native"), 789, True
+            window.remaining.return_value = 10.
+            pose = motion_pose(window)
+            window.last.frame["player"]["coordZ"] += .021
+            gate = guarded.MotionGate(window, pool)
+            gate.check, gate.idle = Mock(), Mock()
+            gate.pulses = 1
+            cmd = ["native", "move-key", "--no-focus", "--execute"]
+            if key == "w":
+                cmd.append("--trace-xyz")
+            with self.subTest(key=key), self.assertRaisesRegex(guarded.DefenseError, "lua-pose"):
+                gate.move(Mock(), cmd, SimpleNamespace(key=key, hold_ms=100), pose)
+            pool.submit.assert_not_called()
+            self.assertEqual(gate.pulses, 1)
+
     def test_interior_start_rechecks_current_lua_position_before_dispatch(self):
         window, pool = Mock(), Mock()
         window.reader, window.key, window.defend = Path("native"), 10, True
         window.remaining.return_value = 10.
-        window.last.frame = dict(player=dict(id="u000000000000000A", player=True, coordX=0.,
+        window.last.frame = dict(sequence=10, player=dict(id="u000000000000000A", player=True, coordX=0.,
                                              coordY=10., coordZ=1.))
         gate = guarded.MotionGate(window, pool)
         gate.check, gate.idle = Mock(), Mock()
@@ -52,6 +81,9 @@ class HandoffTests(unittest.TestCase):
                      "failed-exit", "unexpected-success"):
             interrupted = kind not in ("normal", "failed-exit")
             row, args = fixture("w", stopped=interrupted, completed=kind != "stop-during-hold")
+            check = row["interlock"]["positionCheck"] = position_check()
+            row["xyzFeedback"]["beforeXYZ"] = dict(check["observed"], unitKey=check["unitKey"],
+                startedAtUtc=check["startedAtUtc"], completedAtUtc=check["completedAtUtc"], captureAttempts=1)
             if kind == "lost":
                 row["releaseSucceeded"] = False
             window, pool = Mock(), Mock()
@@ -84,7 +116,7 @@ class HandoffTests(unittest.TestCase):
             gate = guarded.MotionGate(window, pool)
             command = ["native", "move-key", "--no-focus", "--execute", "--trace-xyz"]
             action = SimpleNamespace(key="w", hold_ms=100)
-            pose = SimpleNamespace(acquired=time.monotonic())
+            pose = motion_pose(window)
             with self.subTest(kind=kind), patch.object(guarded, "_save") as save, \
                     patch.object(guarded, "datetime") as dt, patch.object(guarded, "last_input") as tick:
                 dt.now.return_value = args["now"]
@@ -105,6 +137,11 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(delivery.args, (Path("delivery-1.json"), row))
                 self.assertEqual(handoff.args[0], Path("handoff-1.json"))
                 report = handoff.args[1]
+                cmd = pool.submit.call_args.args[1]
+                self.assertEqual(cmd[cmd.index("--expect-xyz")+1], "3.0,10.0,5.0")
+                self.assertEqual(report["expectedPosition"], check["expected"])
+                self.assertEqual(report["luaSequence"], 27)
+                self.assertGreaterEqual(report["luaSelectedAt"], pose.acquired)
                 self.assertEqual(report["exitCode"], status)
                 self.assertEqual(report["validationUtc"], None if kind in ("gap", "failed-exit", "unexpected-success")
                                  else args["now"].isoformat())
@@ -120,8 +157,14 @@ class HandoffTests(unittest.TestCase):
                     window.monitor.assert_not_called()
 
     def test_gate_only_monitors_authenticated_withheld_receipt_after_rechecking_input(self):
-        for kind in ("stable", "changed-tick", "mixed", "abnormal-exit"):
+        for kind in ("stable", "position", "false-position", "changed-tick", "mixed", "abnormal-exit"):
             row, args = withheld()
+            if kind in ("position", "false-position"):
+                row["reason"] = "interlock-position-changed-before-admission"
+                g = row["interlock"]
+                g.update(reason="position-changed", idle=dict(g.pop("idleChange"), combat=False),
+                         positionCheck=position_check(3.125 if kind == "position" else 3.))
+            verified = kind in ("stable", "position")
             if kind == "mixed":
                 row["keyDownAttempts"] = 1
             window, pool = Mock(), Mock()
@@ -135,7 +178,7 @@ class HandoffTests(unittest.TestCase):
                 stdout=json.dumps(row), returncode=3 if kind == "abnormal-exit" else 2)
             gate = guarded.MotionGate(window, pool)
             command = ["native", "move-key", "--no-focus", "--execute", "--trace-xyz"]
-            exception = (guarded.wp.Stopped if kind == "stable" else
+            exception = (guarded.wp.Stopped if verified else
                          guarded.DefenseError if kind == "changed-tick" else ValueError)
             with self.subTest(kind=kind), patch.object(gate, "check"), patch.object(guarded, "_save") as save, \
                     patch.object(guarded, "datetime") as dt, patch.object(guarded, "last_input") as tick, \
@@ -144,16 +187,16 @@ class HandoffTests(unittest.TestCase):
                 tick.return_value = args["input_tick"]+int(kind == "changed-tick")
                 with self.assertRaises(exception):
                     gate.move(Mock(), command, SimpleNamespace(key="w", hold_ms=100),
-                              SimpleNamespace(acquired=time.monotonic()))
+                              motion_pose(window))
                 normal.assert_not_called()
                 pool.submit.assert_called_once()
                 self.assertEqual(save.call_args.args[1]["recheckedInputTick"],
-                                 tick.return_value if kind in ("stable", "changed-tick") else None)
+                                 tick.return_value if verified or kind == "changed-tick" else None)
                 if kind != "abnormal-exit":
                     window.stop.release_motion.assert_called_once()
-                self.assertEqual(window.monitor.call_count, int(kind == "stable"))
+                self.assertEqual(window.monitor.call_count, int(verified))
                 self.assertEqual(window.native.tick, args["input_tick"])
-                self.assertEqual(gate.interrupted, kind == "stable")
+                self.assertEqual(gate.interrupted, verified)
 
     def test_verified_change_preserves_tick_but_is_not_a_normal_release(self):
         for key in "adw":
