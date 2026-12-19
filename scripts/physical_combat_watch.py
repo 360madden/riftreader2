@@ -164,6 +164,7 @@ def sparse_observation(frame, report):
     for field, flag in (("combat", "playerCombatObserved"), ("dead", "playerDeadObserved")):
         if report[field] is None:
             if (not counters["sparseSequence"] or field in unit
+                    or (not report["baseline"] and not report["changes"]["sparseSequence"])
                     or frame["combatLatch"].get(flag) is not False):
                 return False
     return True

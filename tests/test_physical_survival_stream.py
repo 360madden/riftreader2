@@ -51,6 +51,12 @@ class Feed:
                         frame["sequence"] += 1
                         frame["frameTime"] += .01
                         latch = frame["combatLatch"]
+                        if "sparseSequence" in latch and not (
+                                latch["playerCombatObserved"] and latch["playerDeadObserved"]):
+                            # The addon counts omitted flags once per publication.
+                            latch["sparseSequence"] += 1
+                            latch["uncertainSequence"] += 1
+                        latch = frame["combatLatch"]
                         if (not latch["playerCombatObserved"] or not latch["playerDeadObserved"]):
                             latch["uncertainSequence"] += 1
                             if "sparseSequence" in latch:

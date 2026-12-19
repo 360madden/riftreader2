@@ -15,6 +15,8 @@ ABILITY = "A1234567890ABCDE0"
 class DefenseTests(unittest.TestCase):
     def setUp(self):
         self.p = policy.WaypointDefense(TARGET, NONCE, PLAYER, 100)
+        self.sparse = False
+        self.ability = ABILITY
         self.w = policy.CombatWatch(TARGET, NONCE, PLAYER)
         self.clock = 9.75
         self.sequence = 0
@@ -61,15 +63,18 @@ class DefenseTests(unittest.TestCase):
         if self.events:
             seq = len(self.events)
             latch.update(outgoingSequence=seq, lastOutgoing=dict(caster=PLAYER, target=B, relation="hostile",
-                damage=1, abilityId=ABILITY, abilityName="Sweeping Strike", targets={B:True},
+                damage=1, abilityId=self.ability, abilityName="Sweeping Strike", targets={B:True},
                 distinctTargets=1, targetOverflow=False, firstSequence=seq, sequence=seq,
                 firstClock=self.events[-1], clock=self.events[-1]))
+        if self.sparse:
+            self.omit_flags(frame)
         if edit:
             edit(frame)
         report = self.w.observe(wire(frame), target=TARGET)
         sampled = self.clock+host_lag
         started = sampled-read_time if read_time is not None else None
-        evidence = self.w.hits(self.marker, ability_id=ABILITY) if self.marker else None
+        evidence = (self.w.hits(self.marker, ability_id=self.ability, allow_sparse=self.sparse)
+                    if self.marker else None)
         if self.released_at is not None and started is not None and started > self.released_at:
             self.marker = self.w.mark()
             self.released_at = None
@@ -97,10 +102,128 @@ class DefenseTests(unittest.TestCase):
         request = self.release()
         self.assertEqual(request["action"], "strike", request)
         self.assertEqual((request["key"], request["abilityId"], request["holdMilliseconds"]),
-                         ("4", ABILITY, 40))
+                         ("4", self.ability, 40))
         result = self.p.receipt(self.native(True), now=self.clock+.15, utc_now=self.utc(.15))
         self.assertEqual(result["action"], "wait-hit", result)
         self.released_at = self.clock+.15
+
+    def omit_flags(self, frame):
+        frame["addonVersion"] = "0.5.1"
+        player, latch = frame["player"], frame["combatLatch"]
+        player.pop("dead")
+        player.update(player=True, relation="friendly", level=45, calling="warrior")
+        if not player["combat"]:
+            player.pop("combat")
+            latch.pop("playerCombat")
+            latch["playerCombatObserved"] = False
+        latch.pop("playerDead")
+        latch.update(playerDeadObserved=False, uncertainSequence=self.sequence,
+                     sparseSequence=self.sequence, failureSequence=0)
+        if self.attacks:
+            latch["lastAttack"].update(casterStatus="observed", casterRelation="hostile",
+                casterLevel=15, casterType="U7EB7DDD94B39589F", damage=4)
+        frame["catalog"]["entries"] = {self.ability: "Sweeping Strike"}
+        frame["sweepingStrike"] = dict(status="learned", abilityId=self.ability,
+            abilityName="Sweeping Strike", sampledAt=self.clock, catalogAt=self.clock,
+            readiness="unknown", castStatus="idle", detailMalformed=False, power=40, costPower=22)
+
+    def sparse_setup(self):
+        self.setUp()
+        self.sparse, self.ability = True, policy.SWEEP_ID
+        self.p = policy.WaypointDefense(TARGET, NONCE, PLAYER, 100, allow_sparse=True)
+
+    def test_sparse_defense_is_explicit_passive_and_single_attempt(self):
+        self.sparse = True
+        self.assertEqual(self.read(combat=False), "halt")
+        self.sparse_setup()
+        self.onset()
+        self.strike()
+        self.assertEqual(self.read(), "wait-hit")
+        self.assertEqual(self.read(hit=True), "wait")
+        for _ in range(5):
+            self.assertEqual(self.read(), "wait")
+        self.assertEqual(self.read(incoming=True), "halt")
+        self.assertEqual(self.p.attempts, 1)
+
+    def test_sparse_flags_cannot_imply_recovery_or_combat(self):
+        self.sparse_setup()
+        self.onset(combat=False)
+        self.assertEqual(self.release()["action"], "wait")
+        for _ in range(7):
+            self.assertEqual(self.read(combat=False), "wait")
+        self.assertEqual(self.p.attempts, 0)
+        self.sparse_setup()
+        self.onset()
+        self.assertEqual(self.release(combat=False)["action"], "halt")
+        self.sparse_setup()
+        self.onset()
+        self.assertEqual(self.release(health=0)["action"], "halt")
+        self.sparse_setup()
+        def failed(f):
+            f["combatLatch"].update(sparseSequence=0, failureSequence=1)
+        self.assertEqual(self.read(combat=False, edit=failed), "halt")
+
+    def test_sparse_damage_requires_positive_hostile_lower_level_npc_evidence(self):
+        for change in (dict(casterRelation="friendly"), dict(casterPlayer=True), dict(damage=0),
+                       dict(casterStatus="unavailable"), dict(casterLevel=45), dict(casterLevel=55),
+                       dict(casterLevel=True), dict(casterType="U0000000000000000"),
+                       dict(casterType="bad", casterPlayer=False), dict(damage=None)):
+            self.sparse_setup()
+            self.onset(edit=lambda f: f["combatLatch"]["lastAttack"].update(change))
+            self.assertEqual(self.release()["action"], "wait", change)
+        for nonplayer in (True, False):
+            self.sparse_setup()
+            def no_template(f):
+                last = f["combatLatch"]["lastAttack"]
+                del last["casterType"]
+                if nonplayer:
+                    last["casterPlayer"] = False
+            self.onset(edit=no_template)
+            self.assertEqual(self.release()["action"], "strike" if nonplayer else "wait")
+
+    def test_sparse_requires_matching_native_and_caster_selection(self):
+        for target_id, native_id, expected in ((A, A, "strike"), (B, B, "halt"), (A, B, "halt")):
+            self.sparse_setup()
+            def selected(f):
+                f.update(targetId=target_id, target=dict(id=target_id, level=15, relation="hostile"))
+            self.onset(edit=selected)
+            result = self.release(selectedTargetKeyBefore=str(int(native_id[1:], 16)))
+            self.assertEqual(result["action"], expected)
+        self.sparse_setup()
+        self.onset()
+        self.assertEqual(self.release(selectedTargetKeyBefore="42")["action"], "halt")
+
+    def test_sparse_preflight_binds_the_original_even_with_new_damage(self):
+        self.sparse_setup()
+        self.onset()
+        self.assertEqual(self.read(pending=True, incoming=True), "release-motion")
+        result = self.release()
+        self.assertEqual((result["action"], result["attackSequence"]), ("strike", 1))
+        self.sparse_setup()
+        self.onset()
+        self.assertEqual(self.read(pending=True, incoming=True, edit=lambda f:
+                         f["combatLatch"]["lastAttack"].update(casterPlayer=True)), "release-motion")
+        self.assertEqual(self.release()["action"], "wait")
+
+    def test_sparse_nothing_overrides_blockers_or_uncertain_learning(self):
+        for change in (dict(abilityId=ABILITY), dict(costPower=0), dict(power=41),
+                       dict(costPower=41), dict(currentCooldownRemaining=1),
+                       dict(currentCooldownExpired=False), dict(currentCooldownPaused=True),
+                       dict(unusable=True), dict(outOfRange=True), dict(passive=True),
+                       dict(autoattack=True), dict(positioned=True), dict(detailMalformed=True),
+                       dict(castStatus="unavailable"), dict(readiness="candidate")):
+            self.sparse_setup()
+            self.onset(edit=lambda f: f["sweepingStrike"].update(change))
+            self.assertEqual(self.release()["action"], "halt", change)
+        self.sparse_setup()
+        self.onset(edit=lambda f: f["cast"].update(status="active"))
+        self.assertEqual(self.release()["action"], "halt")
+        self.sparse_setup()
+        self.onset(edit=lambda f: f["catalog"].update(entries={"A01": "Other"}))
+        self.assertEqual(self.release()["action"], "halt")
+        self.sparse_setup()
+        self.onset(edit=lambda f: f["sweepingStrike"].update(readiness="blocked"))
+        self.assertEqual(self.release()["action"], "wait")
 
     def test_historical_attack_or_only_hp_or_combat_never_initiates(self):
         self.assertEqual(self.read(incoming=True), "release-motion")

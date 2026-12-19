@@ -4,6 +4,10 @@ The caller owns STOP, the actual motion release, fresh observations and native
 receipts. A decision sends no input. There is no retreat or route resume path.
 Supply host monotonic seconds for started_at, sampled_at and now, and UTC for
 native receipt age. A replan is terminal and requires separate review.
+
+allow_sparse=True is a single-attempt policy for the observed level 45 warrior.
+Missing flags remain unknown. Healthy idle observations permit passive watching
+only. Any action still requires a new hostile NPC hit and both combat sources.
 """
 from __future__ import annotations
 
@@ -14,7 +18,9 @@ import math
 import ntpath
 import re
 
-from scripts.physical_combat_watch import CombatWatch, SWEEP_NAME, _identity, _unit, _ability, _number
+from scripts.physical_combat_watch import (
+    CombatWatch, SWEEP_ID, SWEEP_NAME, _identity, _unit, _ability, _number, sparse_observation,
+)
 from scripts.player_action_coordinator import PlayerActionCoordinator
 from scripts.summarize_native_vitals_burst import BUILD_1182
 from scripts.survival_live import MARKER, SUFFIX, physical_rift
@@ -37,7 +43,42 @@ def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
 
 
-def _ready(frame):
+def _npc_damage(frame, last):
+    """Require a lower-level hostile NPC positively identified by the damage event."""
+    unit = frame["player"]
+    template = last.get("casterType")
+    if "casterType" in last:
+        if not (isinstance(template, str) and re.fullmatch("U[0-9A-Fa-f]{16}", template)
+                and int(template[1:], 16)):
+            return False
+    elif last.get("casterPlayer") is not False:
+        return False
+    return (unit.get("calling") == "warrior" and unit.get("level") == 45
+            and ("player" not in unit or unit["player"] is True)
+            and ("relation" not in unit or unit["relation"] == "friendly")
+            and _unit(unit["id"]) == _unit(frame["playerId"]) != _unit(last["caster"])
+            and last.get("casterStatus") == "observed" and last.get("casterRelation") == "hostile"
+            and ("casterPlayer" not in last or last["casterPlayer"] is False)
+            and type(last.get("casterLevel")) is int and 0 < last["casterLevel"] < unit["level"]
+            and _number(last.get("damage"), 0, math.inf) and last["damage"] > 0)
+
+
+def _selection(frame, attack):
+    target = frame["target"]
+    if frame.get("targetId") is None:
+        _require(not target, "unresolved-target")
+        return "0"
+    ident = _unit(frame["targetId"])
+    _require(_unit(target["id"]) == ident == _unit(attack["caster"])
+             and target.get("relation") == "hostile" and target.get("level") == attack["casterLevel"]
+             and ("player" not in target or target["player"] is False)
+             and ("dead" not in target or target["dead"] is False)
+             and ("health" not in target or _number(target["health"], 1, math.inf)),
+             "unconfirmed-npc-selection")
+    return str(int(ident[1:], 16))
+
+
+def _ready(frame, sparse):
     learned = frame.get("sweepingStrike")
     _require(isinstance(learned, dict) and learned.get("status") == "learned"
              and learned.get("abilityName") == SWEEP_NAME
@@ -51,9 +92,28 @@ def _ready(frame):
              "unconfirmed-learned-ability")
     key = learned["abilityId"]
     for ident, name in frame["catalog"]["entries"].items():
-        _require((ident == key) == (name == SWEEP_NAME), "contradictory-catalog")
+        _require((ident.upper() == key.upper()) == (name == SWEEP_NAME), "contradictory-catalog")
     if learned.get("readiness") == "blocked":
         return None
+    if sparse:
+        page = frame["catalog"]
+        _require(page["count"] > 0 and page["pages"] == (page["count"]+7)//8
+                 and len(page["entries"]) == min(8, page["count"]-8*(page["page"]-1))
+                 and (page["pages"] > 1 or key in page["entries"]), "inconsistent-catalog-page")
+        _require(key == SWEEP_ID and learned.get("detailMalformed") is False
+                 and learned.get("castStatus") == "idle" and frame["cast"] == {"status": "idle"}
+                 and _number(learned.get("costPower"), 0, math.inf) and learned["costPower"] > 0
+                 and _number(learned.get("power"), learned["costPower"], math.inf)
+                 and _number(frame["player"].get("power"), learned["power"], learned["power"])
+                 and all(k not in learned or learned[k] is False for k in
+                         ("currentCooldownPaused", "unusable", "outOfRange", "passive",
+                          "autoattack", "positioned"))
+                 and ("currentCooldownRemaining" not in learned
+                      or _number(learned["currentCooldownRemaining"], 0, 0))
+                 and ("currentCooldownExpired" not in learned or learned["currentCooldownExpired"] is True),
+                 "unsafe-sparse-ability")
+        if learned.get("readiness") == "unknown":
+            return key
     _require(learned.get("readiness") == "candidate"
              and _number(learned["currentCooldownRemaining"], 0, 0)
              and learned["currentCooldownExpired"] is True
@@ -68,7 +128,9 @@ def _ready(frame):
 class WaypointDefense:
     """Use exactly one onset and one outcome per strike, with terminal failures."""
 
-    def __init__(self, target, session_id, player_id, expected_max_health):
+    def __init__(self, target, session_id, player_id, expected_max_health, *, allow_sparse=False):
+        _require(type(allow_sparse) is bool, "invalid-sparse-option")
+        self._sparse = allow_sparse
         self.identity = _identity(target)
         _require(self.identity[2] == BUILD_1182 and type(expected_max_health) is int
                  and 0 < expected_max_health < 2**31
@@ -146,10 +208,13 @@ class WaypointDefense:
             _require(report["skippedFrames"] == 0 and 0 < sampled-self._sample <= MAX_AGE
                      and 0 < clock-self._report["frameTime"] <= MAX_AGE
                      and abs(sampled-clock-self._offset) <= .35, "frame-gap")
-        _require(report["dead"] is False and report["health"] and not report["counters"]["deathSequence"]
-                 and not report["counters"]["deadSequence"], "dead-or-unavailable")
-        _require(not report["uncertain"] and report["outgoingAvailable"]
-                 and report["healthMax"] == self.maximum, "critical-unavailable")
+        if self._sparse:
+            _require(sparse_observation(frame, report), "unsafe-sparse-observation")
+        else:
+            _require(report["dead"] is False and report["health"] and not report["counters"]["deathSequence"]
+                     and not report["counters"]["deadSequence"], "dead-or-unavailable")
+            _require(not report["uncertain"] and report["outgoingAvailable"], "critical-unavailable")
+        _require(report["healthMax"] == self.maximum, "maximum-health-changed")
         self._sample, self._frame, self._report = sampled, deepcopy(frame), verified
         if self.action == "wait-hit":
             _require(native is None and self._now-self._strike <= HIT_WINDOW,
@@ -162,7 +227,7 @@ class WaypointDefense:
                 if started > self._released_at:
                     self._hit_marker = self._watch.mark()
                 return self._decision("wait-hit", "no-new-matching-hit")
-            observed = self._watch.hits(self._hit_marker, ability_id=self._ability)
+            observed = self._watch.hits(self._hit_marker, ability_id=self._ability, allow_sparse=self._sparse)
             if hit is not None:
                 _require(_json(observed) == _json(hit), "hit-source-mismatch")
             if hit is None or not observed["candidate"]:
@@ -174,10 +239,13 @@ class WaypointDefense:
             last = report["lastAttack"]
             directed = (last["kind"] == "damage" and last.get("caster")
                         and _unit(last["caster"]) in report["attackers"])
+            if directed and (self._sparse or "failureSequence" in report["counters"]):
+                directed = report["combat"] is True and _npc_damage(frame, last)
             if not directed:
                 self._attack = None
             elif not pending:
-                self._attack = (sampled, last["clock"], report["attackSequence"], clock-last["clock"])
+                self._attack = (sampled, last["clock"], report["attackSequence"], clock-last["clock"],
+                                deepcopy(last))
         if pending:
             # Never refresh the original trigger or make a second decision
             # while awaiting independent native evidence for that trigger.
@@ -186,12 +254,13 @@ class WaypointDefense:
             return self._decision(self.action, "awaiting-ready-receipt")
         if self._start is None:
             if not report["alert"] and not report["combat"] and report["health"] == self.maximum:
-                return self._decision("watch", "no-new-threat")
+                return self._decision("watch", "passive-observation" if self._sparse else "no-new-threat")
             self._start = sampled
             return self._decision("release-motion", "hazard-observed")
         if not report["combat"]:
             self._attack = None
-            if report["alert"] or report["health"] != self.maximum:
+            if (report["combat"] is not False or report["dead"] is not False
+                    or report["alert"] or report["health"] != self.maximum):
                 self._recovery = None
             elif self._recovery is None:
                 self._recovery = (sampled, clock)
@@ -218,7 +287,7 @@ class WaypointDefense:
         _require(self._released, "motion-release-required")
         if not self._report["combat"] or self._attack is None:
             return self._decision("wait", "no-directed-incoming-damage")
-        sampled, clock, sequence, initial_age = self._attack
+        sampled, clock, sequence, initial_age, trigger = self._attack
         # The event can be old when first polled. Include time waiting on the
         # host, and never reduce the age if the two clocks drift apart.
         age = max(initial_age + (self._now-sampled),
@@ -226,10 +295,15 @@ class WaypointDefense:
         if age > ATTACK_WINDOW:
             self._attack = None
             return self._decision("wait", "incoming-expired")
-        _require(self.attempts < MAX_ATTEMPTS, "attempt-limit")
+        _require(self.attempts < (1 if self._sparse else MAX_ATTEMPTS), "attempt-limit")
         if self._strike is not None and self._now-self._strike < MIN_INTERVAL:
             return self._decision("wait", "strike-interval")
-        ability = _ready(self._frame)
+        if self._sparse or "failureSequence" in self._report["counters"]:
+            _require(_npc_damage(self._frame, trigger), "changed-npc-attack")
+            selected = _selection(self._frame, trigger)
+            if preflight:
+                _require(selected == self._selected, "native-selection-mismatch")
+        ability = _ready(self._frame, self._sparse)
         if not ability:
             return self._decision("wait", "ability-blocked")
         _require(self._ability in (None, ability), "learned-ability-changed")
@@ -245,6 +319,8 @@ class WaypointDefense:
         self._attack_ticks = ticks-math.ceil(age*10_000_000)
         return self._decision("strike", "directed-incoming-damage", key="4",
                               holdMilliseconds=40, abilityId=ability, abilityName=SWEEP_NAME,
+                              abilityReadiness=self._frame["sweepingStrike"]["readiness"],
+                              sparseDefense=self._sparse,
                               attackSampledAt=sampled, attackClock=clock, attackSequence=sequence,
                               attackAgeSeconds=age, attackTicksCandidate=self._attack_ticks)
 

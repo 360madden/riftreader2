@@ -115,6 +115,11 @@ class WatchTests(unittest.TestCase):
         for key in c.UNCERTAINTY:
             del f["combatLatch"][key]
         self.assertFalse(c.sparse_observation(f, self.observe(f)))
+        self.setUp()
+        self.observe(self.sparse())
+        f = self.sparse(2)
+        f["combatLatch"].update(sparseSequence=1, uncertainSequence=1)
+        self.assertFalse(c.sparse_observation(f, self.observe(f)))
 
     def test_uncertainty_counts_are_pinned_and_monotone(self):
         for changes in (dict(sparseSequence=1), dict(failureSequence=True),
