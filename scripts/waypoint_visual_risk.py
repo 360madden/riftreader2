@@ -1,13 +1,14 @@
 """Offline candidate pause signals on retained LEGION build 1182 WGC frames.
 
 python -B -m scripts.waypoint_visual_risk VIEW_DIR
-Exit 1 flags a possible Loot panel or red nameplate cluster, 2 rejects the
+Exit 1 flags a connecting screen, Loot panel or red nameplate cluster, 2 rejects the
 capture and 3 is inconclusive. A result cannot clear travel or authorize input.
 The pixel geometry is specific to the observed UI scale. Occlusion, camera,
 UI changes and hidden nameplates can all hide the cues.
 """
 import argparse
 from collections import defaultdict
+import hashlib
 from itertools import groupby
 import json
 from pathlib import Path
@@ -17,6 +18,20 @@ from PIL import ImageChops
 
 from scripts.physical_turn_visual_pair import verified_frame, client_frame_mapping
 from scripts.summarize_native_vitals_burst import BUILD_1182
+
+
+# Exact RGB bytes for the server connection text and upper progress dial.
+# These two small regions match on both retained Silverwood loading backgrounds.
+CONNECTING = ("B4E753BDBB84D4A8BC7A622CD6C15AA05970FBAF701693F5EB187574AE5391B7",
+              "DE288D181340654AD9A41CBA89FE89D50A36479926284A8E77C337AC03B227E5")
+
+
+def _connecting(image, left, top):
+    def digest(x, y, width, height):
+        pixels = image.crop((left+x, top+y, left+x+width, top+y+height))
+        return hashlib.sha256(pixels.tobytes()).hexdigest().upper()
+
+    return digest(0, 0, 180, 20) == CONNECTING[0] and digest(180, 171, 170, 50) == CONNECTING[1]
 
 
 def _loot(image, right, top):
@@ -91,13 +106,17 @@ def _classify(image, mapping):
     cluster = max((sum(abs(x-u) <= 420 and abs(y-v) <= 180 for u, v, _, _ in boxes)
                    for x, y, _, _ in boxes), default=0)
     signals = []
-    # Only the large layout has a retained Loot reference.
+    # Only the large layout has retained connecting and Loot references.
+    connecting = _connecting(image, left, top) if width == 2560 else None
     loot = _loot(image, left+width, top) if width == 2560 else None
+    if connecting:
+        signals.append("connecting-screen")
     if loot:
         signals.append("loot-panel")
     if cluster >= 3:
         signals.append("red-nameplate-cluster")
     return dict(status="candidate-pause" if signals else "inconclusive", signals=signals,
+                connectingScreenCandidate=connecting,
                 lootPanelCandidate=loot, redBarCount=len(boxes), largestLocalCount=cluster,
                 redBarsFrameXYWH=boxes, STOP=True, executionEligible=False, inputSent=False,
                 navigationQualified=False, visualReviewRequired=True,

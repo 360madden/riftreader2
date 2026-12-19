@@ -1,5 +1,6 @@
 """Offline checks for additive pause indications on retained WGC images."""
 from contextlib import redirect_stdout
+import hashlib
 from io import StringIO
 import json
 from pathlib import Path
@@ -13,6 +14,8 @@ from scripts import waypoint_visual_risk as risk
 SMALL = dict(clientLeft=1, clientTop=38, clientWidth=1631, clientHeight=789)
 LARGE = dict(clientLeft=0, clientTop=29, clientWidth=2560, clientHeight=1511)
 ARCHIVE = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01/navigation-live-02"
+CONNECTING = [ARCHIVE.parent/f"navigation-live-{n:02}"/f"view-{prefix}{i:02}"
+              for n, prefix, count in ((3, "session", 2), (4, "reentry", 4)) for i in range(1, count+1)]
 
 
 def strip(image, x, y, *, width=120, label=True, badge=True):
@@ -42,6 +45,7 @@ class RiskTests(unittest.TestCase):
         result = risk._classify(image, SMALL)
         self.check_review(result, [])
         self.assertIsNone(result["lootPanelCandidate"])
+        self.assertIsNone(result["connectingScreenCandidate"])
         self.assertEqual((result["redBarCount"], result["largestLocalCount"]), (3, 2))
         strip(image, 290, 220)
         result = risk._classify(image, SMALL)
@@ -72,6 +76,25 @@ class RiskTests(unittest.TestCase):
         self.check_review(risk._classify(image, LARGE), ["loot-panel"])
         image.paste("white", (x-32, y+24, x+80, y+280))
         self.check_review(risk._classify(image, LARGE), [])
+
+    def test_connecting_requires_both_exact_client_relative_regions(self):
+        image = Image.new("RGB", (2569, 1544))
+        mapping = dict(LARGE, clientLeft=9, clientTop=33)
+        text = Image.new("RGB", (180, 20), (3, 24, 179))
+        dial = Image.new("RGB", (170, 50), (73, 91, 20))
+        pins = tuple(hashlib.sha256(part.tobytes()).hexdigest().upper() for part in (text, dial))
+        with patch.object(risk, "CONNECTING", pins):
+            image.paste(text, (9, 33))
+            self.check_review(risk._classify(image, mapping), [])
+            image.paste(dial, (189, 204))
+            matched = risk._classify(image, mapping)
+            self.check_review(matched, ["connecting-screen"])
+            self.assertTrue(matched["connectingScreenCandidate"])
+            image.putpixel((9, 33), (3, 24, 180))
+            self.check_review(risk._classify(image, mapping), [])
+            image.paste(text, (9, 33))
+            image.putpixel((358, 253), (73, 91, 21))
+            self.check_review(risk._classify(image, mapping), [])
 
     def test_refuse_unknown_layout_or_capture_identity(self):
         with self.assertRaisesRegex(ValueError, "unsupported-client-layout"):
@@ -111,6 +134,14 @@ class RiskTests(unittest.TestCase):
                                      "F2154803D604E52994C0D7E7515A982973AF994D0D3738192FBD08483A1464C4")
         with self.assertRaisesRegex(ValueError, "unqualified-visual-source"):
             risk.analyze(ARCHIVE/"view-13")
+
+    @unittest.skipUnless(all((p/"image.png.json").is_file() for p in CONNECTING), "connecting captures absent")
+    def test_connecting_veto_on_both_retained_loading_backgrounds(self):
+        for path in CONNECTING:
+            with self.subTest(path=path):
+                result = risk.analyze(path)
+                self.check_review(result, ["connecting-screen"])
+                self.assertIs(result["connectingScreenCandidate"], True)
 
 
 if __name__ == "__main__":
