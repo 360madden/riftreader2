@@ -30,6 +30,16 @@ def aim(start, goal, dx=0., dz=0.):
 @unittest.skipUnless((ROOT/"watch-01/index.json").is_file() and (ROOT/wide.FLOOR).is_file(),
                      "LEGION western bypass archive unavailable")
 class RetainedTests(unittest.TestCase):
+    def _guide(self, row):
+        origin, goal = Position(*row["origin"]), Position(*row["goalXYZ"])
+        guard, details = cp.select(ROOT, origin, west_bypass=True)
+        self.assertEqual(details, cp.confirm(row, guard, west_bypass=True))
+        guard.forward_limit = details["maximumForwardMs"]
+        guard.split_long_turns = True
+        guard.check = lru_cache(maxsize=4096)(guard.check)
+        guard.sample = lru_cache(maxsize=4096)(guard.sample)
+        return origin, goal, guard
+
     def _walk(self, start, goal, guard, height, bearing, case):
         # Turns leave XZ fixed. The alternating preflight and run_leg reads use
         # opposite offsets, so we can check both aims without the controller's choice.
@@ -68,13 +78,7 @@ class RetainedTests(unittest.TestCase):
         cases = [replace(case, phase=case.phase*.45) for case in course.replay.CASES]
         poses = anchors = stops = 0
         for i, row in enumerate(rows, 1):
-            origin, goal = Position(*row["origin"]), Position(*row["goalXYZ"])
-            guard, details = cp.select(ROOT, origin, west_bypass=True)
-            self.assertEqual(details, cp.confirm(row, guard, west_bypass=True))
-            guard.forward_limit = details["maximumForwardMs"]
-            guard.split_long_turns = True
-            guard.check = lru_cache(maxsize=4096)(guard.check)
-            guard.sample = lru_cache(maxsize=4096)(guard.sample)
+            origin, goal, guard = self._guide(row)
             for along in (.32, guard.length/2, guard.length-.32):
                 for side in (-.28, 0., .28):
                     x = origin.x+guard.s*along+guard.c*side
@@ -96,6 +100,31 @@ class RetainedTests(unittest.TestCase):
                                         cp.reacquire(rows, end)
                                     stops += 1
         self.assertEqual((poses, anchors, stops), (324, 15120, 432))
+
+    def test_bypass_bends_from_the_edge_of_the_previous_arrival(self):
+        rows = cp.checkpoints(ROOT, west_bypass=True)
+        height = course._tangent_feedback(0)
+        cases = [replace(case, phase=case.phase*.45) for case in course.replay.CASES]
+        completed = 0
+        for i, row in enumerate(rows[1:8], 1):
+            self.assertEqual((row["mode"], row["index"]), ("seam", i))
+            origin, goal, guard = self._guide(row)
+            for angle in range(0, 360, 15):
+                # .285 leaves room for both .0045 read offsets inside the .29 anchor.
+                x = origin.x+.285*math.sin(math.radians(angle))
+                z = origin.z+.285*math.cos(math.radians(angle))
+                start = Position(x, height(guard, x, z), z)
+                self.assertEqual(cp.reacquire(rows, start), (row, False))
+                for dx, dz in ((.0045, 0.), (-.0045, 0.), (0., .0045), (0., -.0045)):
+                    self.assertEqual(cp.reacquire(rows, Position(x+dx, start.y, z+dz)), (row, False))
+                for offset in (-3.5, 0., 3.5):
+                    bearing = heading_error(rows[i-1]["bearing"]+offset, 0.)
+                    for case in cases:
+                        with self.subTest(seam=i, angle=angle, offset=offset, case=case.name):
+                            end = self._walk(start, goal, guard, height, bearing, case)
+                            self.assertEqual(cp.reacquire(rows, end), (rows[i+1], False))
+                            completed += 1
+        self.assertEqual(completed, 6048)
 
     @unittest.skipUnless((ROOT/"navigation-live-02/stage-leg22/settled.json").is_file(), "West stop unavailable")
     def test_guarded_stages_follow_settled_feedback_until_the_bridge_stop(self):
