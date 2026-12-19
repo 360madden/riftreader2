@@ -1,6 +1,6 @@
 """Offline movement readiness tests. No RIFT, window or reader access."""
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 from io import StringIO
 import json
@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 from scripts import physical_motion_readiness as readiness
 from scripts import physical_rift as physical
 from tests.test_physical_route_preview import native
+from tests import test_physical_combat_watch as watch
+from scripts.summarize_native_vitals_burst import BUILD_1182
 
 
 class MinimizedWindowTests(unittest.TestCase):
@@ -152,3 +154,135 @@ class ReadinessTests(unittest.TestCase):
     def test_unrelated_position_source_is_rejected(self):
         self.report["identity"]["processStartUtcTicks"] += 1
         self.assertEqual(self.run_check(2)["reason"], "position-source-or-time-mismatch")
+
+    def combined(self, change=lambda frame: None, *, stale=False):
+        session = self.root / "binding.txt"
+        session.write_text(watch.NONCE)
+        key = str(int(watch.PLAYER[1:], 16))
+        self.args += ["--survival-session-file", str(session), "--unit-key", key, "--max-health", "100"]
+        self.target["executableSha256"] = self.report["sourceBuildSha256"] = BUILD_1182
+        self.report["identity"]["executableSha256"] = BUILD_1182
+        now = datetime.now(timezone.utc)
+        self.clock.now.side_effect = [now-timedelta(seconds=4), now]
+        for i, row in enumerate(self.report["observations"]):
+            end = now-timedelta(seconds=(2 if stale else 0)+.6-.2*i)
+            row.update(unitKey=key, startedAtUtc=(end-timedelta(seconds=.1)).isoformat(),
+                       completedAtUtc=end.isoformat())
+        original = watch.sample
+
+        def sample(seq, clock):
+            frame = original(seq, clock)
+            frame["player"].update(player=True, coordX=0., coordY=5., coordZ=0.)
+            frame["combatLatch"].update(failureSequence=0, sparseSequence=0)
+            change(frame)
+            return frame
+
+        self.enterContext(patch.object(watch, "sample", side_effect=sample))
+        self.wire = self.enterContext(patch.object(readiness, "SurvivalWire"))
+        self.feed = watch.Source()
+        self.feed.mutate = lambda row: row.update(target=self.target)
+        self.wire.return_value.__enter__.return_value = self.feed
+
+    def test_combined_reports_three_same_owner_frames_and_no_private_data(self):
+        self.combined()
+        r = self.run_check(0)
+        self.wire.assert_called_once_with(self.target, watch.NONCE, watch.PLAYER, compact=True, local_1182=True)
+        self.assertEqual(r["survival"], dict(state="advancing", samples=3, health=100, healthMax=100,
+                         combat=False, dead=False, attackSequence=0, failureSequence=0, sparseSequence=0))
+        self.assertNotIn(watch.NONCE, json.dumps(r))
+        self.assertNotIn(watch.PLAYER, json.dumps(r))
+        self.assertFalse(r["navigationQualified"])
+        self.assertEqual(self.inspect.call_count, 2)
+
+    def test_combined_sparse_and_recent_history_are_not_confirmed_death_or_new_damage(self):
+        def change(f):
+            latch = f["combatLatch"]
+            for field, name in (("combat", "playerCombat"), ("dead", "playerDead")):
+                del f["player"][field], latch[name]
+                latch[name+"Observed"] = False
+            latch.update(attackSequence=1, lastAttack=dict(kind="miss", clock=10.),
+                         sparseSequence=f["sequence"], uncertainSequence=f["sequence"])
+        self.combined(change)
+        r = self.run_check(1)
+        self.assertEqual(set(r["blockers"]), {"survival-unknown-combat", "survival-unknown-dead",
+                                             "survival-recent-baseline-attack"})
+        self.assertEqual(r["survival"]["attackSequence"], 1)
+        self.assertIsNone(r["survival"]["dead"])
+
+    def test_combined_keeps_transient_damage_target_failure_and_pose_disagreement(self):
+        def change(f):
+            if f["sequence"] >= 2:
+                f["combatLatch"].update(attackSequence=1, lastAttack=dict(kind="damage", clock=10.4),
+                                        failureSequence=1, uncertainSequence=1)
+            if f["sequence"] == 2:
+                f["player"].update(health=97, coordY=5.03)
+                f.update(targetId=watch.A, target=dict(id=watch.A))
+        self.combined(change)
+        r = self.run_check(1)
+        self.assertEqual((r["survival"]["health"], r["survival"]["failureSequence"]), (100, 1))
+        self.assertTrue({"survival-unqualified", "survival-health", "survival-health-loss",
+                         "survival-player-or-position", "survival-target", "survival-incoming",
+                         "survival-source-failure"}
+                        <= set(r["blockers"]))
+
+    def test_combined_confirmed_combat_death_and_health_have_separate_blockers(self):
+        def change(f):
+            f["player"].update(combat=True, dead=True, health=0)
+            f["combatLatch"].update(playerCombat=True, playerDead=True, deadSequence=1,
+                                    engagementSequence=1, lastEngagementClock=10., lastDeadClock=10.)
+        self.combined(change)
+        result = self.run_check(1)
+        self.assertEqual(result["survival"]["health"], 0)
+        self.assertEqual(set(result["blockers"]), {"survival-dead", "survival-combat", "survival-health",
+                                                   "survival-death-history", "survival-unqualified"})
+
+    def test_combined_gap_cannot_claim_advancement(self):
+        self.combined()
+        def skip(row):
+            row.update(target=self.target)
+            if self.feed.seq == 1:
+                self.feed.seq += 1
+        self.feed.mutate = skip
+        r = self.run_check(1)
+        self.assertEqual(r["survival"]["samples"], 1)
+        self.assertEqual(r["survival"]["state"], "unavailable")
+        self.assertEqual(r["blockers"], ["survival-unavailable-or-stale"])
+
+    def test_combined_rejects_unknown_owner(self):
+        self.combined()
+        self.feed.mutate = lambda row: row.update(target=dict(self.target, hwnd=33))
+        r = self.run_check(1)
+        self.assertEqual(r["player"]["state"], "stationary-candidate")
+        self.assertEqual(r["survival"]["samples"], 0)
+        self.assertIn("survival-unavailable-or-stale", r["blockers"])
+
+    def test_combined_native_pose_cannot_go_stale_waiting_for_wire(self):
+        self.combined(stale=True)
+        self.assertIn("survival-stale-native-pose", self.run_check(1)["blockers"])
+
+    def test_combined_missing_player_and_window_survive_source_failure(self):
+        self.combined()
+        self.missing_player()
+        self.inspect.side_effect = ValueError("movement-visible-client-required")
+        self.wire.return_value.__enter__.side_effect = ValueError(watch.NONCE)
+        r = self.run_check(1)
+        self.assertTrue({"player-unit-missing", "minimized", "survival-unavailable"} <= set(r["blockers"]))
+        self.assertNotIn(watch.NONCE, json.dumps(r))
+        self.assertEqual(r["player"]["possibleCauses"], ["logged-out", "loading"])
+
+    def test_combined_requires_both_explicit_pins(self):
+        self.args += ["--survival-session-file", str(self.root/"missing")]
+        self.assertEqual(self.run_check(2)["reason"], "survival-pins-required")
+        self.select.assert_not_called()
+
+    def test_combined_rejects_changed_player_without_polling(self):
+        self.combined()
+        self.args[-3] = "44"
+        r = self.run_check(1)
+        self.assertEqual(self.feed.seq, 0)
+        self.assertIn("survival-no-matching-stationary-player", r["blockers"])
+
+    def test_combined_rejects_owner_change_at_close(self):
+        self.combined()
+        self.wire.return_value.__exit__.side_effect = ValueError("changed")
+        self.assertIn("survival-owner-recheck-failed", self.run_check(1)["blockers"])
