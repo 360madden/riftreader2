@@ -22,6 +22,7 @@ LANES = {
         "tests.test_waypoint_heading",
         "tests.test_navigation_sweep",
         "tests.test_waypoint_pulse_heights",
+        "tests.test_waypoint_long_routes.LongRouteTests.test_west_zero_compact_ramp_with_interpolated_heights",
         "tests.test_waypoint_long_routes.LongRouteTests.test_west_approaches_with_reloaded_build_speeds",
         "tests.test_waypoint_long_routes.LongRouteTests.test_west_rejects_replayed_pulse_feedback_and_arrival_confirmation",
     ),

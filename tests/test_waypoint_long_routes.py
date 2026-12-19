@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import physical_waypoints as app
+from scripts.verify_navigation_sweep import sweep
 from scripts.movement_controller import MovementHalted, Position
 from scripts.waypoint_limits import (
     MAX_ROUTE_DISTANCE, MAX_WAYPOINTS, MAX_TRIP_SECONDS,
@@ -152,6 +153,76 @@ class LongRouteTests(unittest.TestCase):
                 self.assertTrue(all(a.key in ("a", "d", "w") for a, _ in model.calls))
                 self.assertTrue(all(a.hold_ms <= 150 for a, _ in model.calls if a.key == "w"))
                 self.assertTrue(all(not focus for _, focus in model.calls[1:]))
+
+    def test_west_zero_compact_ramp_with_interpolated_heights(self):
+        # Inlined 16f49c25 terrain Y and compact0-support vertices. Ideal response
+        # and projected floor heights exercise the controller, not collision or live traversal.
+        _, model, points = next(self.western_approaches())
+        heights = [
+            871.75, 871.75, 871.75, 871.75, 871.7500010107218,
+            871.8497248815435, 871.8497217666368, 871.8591363163619, 871.8591366167838,
+            871.875, 871.875, 871.8749999999999, 871.875, 871.9107878408785, 871.9408020757312,
+            871.8750000000001, 871.875, 871.875, 871.875, 871.875, 871.875,
+            871.8340889238557, 871.8749999999999, 871.7999868947987, 871.8075561523438,
+        ]
+        # The first vertex is the simulated approach endpoint, not another goal.
+        ramp = [
+            (7212.480506982691, 871.8075561523438, 3030.482418835181),
+            (7212.48046875, 871.87109375, 3028.42529296875),
+            (7213.094975744987, 871.886047863646, 3028.393938683485),
+            (7215.724609375, 872.6522216796875, 3028.259765625),
+            (7216.68896484375, 872.793518066406, 3028.57202148438),
+        ]
+        surface = [(x, y, z) for (_, x, z), y in zip(points, heights, strict=True)] + ramp
+        for i, (x, y, z) in enumerate(ramp[1:]):
+            points.append((f"ramp-{i}", x, z))
+            heights.append(y)
+
+        def projected_heights(x, z):
+            for i, ((ax, ay, az), (bx, by, bz)) in enumerate(zip(surface, surface[1:])):
+                dx, dz = bx - ax, bz - az
+                if dx == dz == 0:
+                    continue
+                t = max(0., min(1., ((x-ax)*dx + (z-az)*dz) / (dx*dx + dz*dz)))
+                yield (x-ax-t*dx)**2 + (z-az-t*dz)**2, i, ay + t*(by-ay)
+
+        trace = [surface[0]]
+        pulse = model.pulse
+
+        def follow_surface(action, *, focus):
+            receipt = pulse(action, focus=focus)
+            x, z = model.position.x, model.position.z
+            model.position = Position(x, min(projected_heights(x, z))[2], z)
+            if action.key == "w":
+                trace.append((x, model.position.y, z))
+            return receipt
+
+        model.position = Position(*surface[0])
+        model.pulse = follow_surface
+        legs = app.run_route(model, points, self.stop, face_waypoints=True, goal_heights=heights)
+        self.assertEqual(len(legs), 29)
+        self.assertTrue(all(leg["status"] == "arrived" for leg in legs))
+        self.assertEqual([leg["goal"]["y"] for leg in legs], heights)
+        self.assertEqual(sum(leg["pulses"] for leg in legs[:25]), 123)
+        self.assertEqual([f"{a.key}{a.hold_ms}" for a, _ in model.calls[123:]],
+                         "a150 a150 a121 w150 w150 d150 d150 d27 w113 d142 w150 w150 w147 d126 w150".split())
+        for leg, distance in zip(legs[-4:], (.28816005, .01206527, .04590076, .14675897)):
+            self.assertAlmostEqual(leg["distance"], distance, places=6)
+        self.assertAlmostEqual(model.position.y, 872.7733015800914, places=6)
+
+        # The limiting triangle (placement 223, body 192, face 200) is below
+        # the floor. Keep it in the check. The nominal margin evaporates with
+        # just 0.01 Y uncertainty. This one-face fixture cannot qualify a route.
+        lip = [(7212.783250934959, 870.4778665304184, 3022.906087668205),
+               (7212.947400898377, 871.5666865259409, 3031.454056637073),
+               (7212.458688339115, 871.5666855275631, 3022.775112409371)]
+        self.assertEqual(len(trace), 115)
+        nominal = sweep(trace, [lip])
+        self.assertAlmostEqual(nominal["approximateLowerBound"], .306149695, places=6)
+        self.assertTrue(nominal["suppliedSurfaceMarginProved"])
+        uncertain = sweep(trace, [lip], height_error=.01)
+        self.assertEqual(uncertain["firstUnresolved"]["segment"], 109)
+        self.assertFalse(uncertain["suppliedSurfaceMarginProved"])
 
     def test_west_rejects_replayed_pulse_feedback_and_arrival_confirmation(self):
         for phase in ("turn", "walk", "settle"):
