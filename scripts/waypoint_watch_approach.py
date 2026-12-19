@@ -20,6 +20,8 @@ from scripts.waypoint_local_course import ARRIVAL, LATERAL, LIMITS, PADDING
 START = (7165.3968332653385, 871.7861974815405, 3074.359316584133)
 HANDOFF = (7171.45, 871.7778136503032, 3050.)
 END = (7219.450000000005, 871.7761865234374, 3050.)
+SEAM_LEGS = ((7170.1, 3073.85, 2), (7171.45, 3071.5, 1), (7171.45, 3050., 8))
+WATCH_LEGS = ((7219.45, 3050., 18),)
 # Hash ordered lists of canonical full-model hashes, including every reference
 # loss, face ID, witness, endpoint and sweep bound. Fix the excluded probe too.
 SEAM_MODELS = "1251069C3C6CDB2F7208DB4FE8080883A2E71AC4F03B70AF4F536E18B6FF51D1"
@@ -77,9 +79,8 @@ def build(root, *, full=False):
         guides, turns = [], []
         origin = list(START)
         for mode, source, legs, endpoint, expected in (
-            ("seam", seam, [(7170.1, 3073.85, 2), (7171.45, 3071.5, 1), (7171.45, 3050., 8)],
-             HANDOFF, SEAM_MODELS),
-            ("watch", watch, [(7219.45, 3050., 18)], END, WATCH_MODELS),
+            ("seam", seam, SEAM_LEGS, HANDOFF, SEAM_MODELS),
+            ("watch", watch, WATCH_LEGS, END, WATCH_MODELS),
         ):
             segment = []
             for x, z, steps in legs:
