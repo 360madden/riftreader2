@@ -65,10 +65,19 @@ internal sealed class MoveKeyInterlock(
 
     internal static bool IsStopped(string stop)
     {
-        if (!Directory.Exists(Path.GetDirectoryName(stop)))
+        var directory = Path.GetDirectoryName(stop);
+        if (!Directory.Exists(directory))
             throw new IOException("Interlock STOP directory unavailable.");
-        try { _ = File.GetAttributes(stop); return true; }
-        catch (FileNotFoundException) { return false; }
+        // The guarded owner can revoke everything even before it publishes
+        // motion.stop. A motion-only hazard must still leave defense available.
+        return Present(stop) || (string.Equals(Path.GetFileName(stop), "motion.stop", StringComparison.OrdinalIgnoreCase)
+            && Present(Path.Combine(directory, "owner.stop")));
+
+        static bool Present(string path)
+        {
+            try { _ = File.GetAttributes(path); return true; }
+            catch (FileNotFoundException) { return false; }
+        }
     }
 
     private enum Phase { Before, Held, Releasing, Released }

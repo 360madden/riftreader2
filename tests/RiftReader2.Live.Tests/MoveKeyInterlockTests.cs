@@ -6,7 +6,7 @@ using static RiftReader2.Live.Control.MoveKeyCommand;
 
 namespace RiftReader2.Live.Tests;
 
-// Synthetic only. No window, process, desktop, reader, STOP writes or SendInput.
+// Synthetic only. STOP fixtures use private temporary directories.
 public sealed class MoveKeyInterlockTests
 {
     private const string Build = CurrentBuildPlayerLookup.Build1182Sha256;
@@ -85,6 +85,51 @@ public sealed class MoveKeyInterlockTests
         Assert.Throws<IOException>(() => MoveKeyInterlock.IsStopped(Path.Combine(file, "stop")));
     }
 
+    [Theory]
+    [InlineData("motion.stop")]
+    [InlineData("owner.stop")]
+    public async Task EitherStopVetoesAdmissionAndReleasesAHeldKey(string signal)
+    {
+        var folder = Directory.CreateTempSubdirectory("rr2-interlock-");
+        var motion = Path.Combine(folder.FullName, "motion.stop");
+        var owner = Path.Combine(folder.FullName, "owner.stop");
+        var stop = Path.Combine(folder.FullName, signal);
+        try
+        {
+            bool Stopped() => MoveKeyInterlock.IsStopped(motion);
+            Assert.False(Stopped());
+            var input = new Pulse(motionStop: motion) { AfterInsert = () => File.WriteAllText(stop, "stop") };
+            var result = await new BoundedControlExecutor(input).ExecuteAsync(new(["w"], 150));
+            Assert.True(result.ReleaseSucceeded && result.TargetLost);
+            Assert.False(result.DeliverySucceeded);
+            Assert.Equal((1, 1), (input.Down, input.Up));
+            Assert.True(input.Check.Finish(false, true).StopRequested);
+            Assert.True(Stopped());
+            Assert.Equal(signal == "owner.stop", MoveKeyInterlock.IsStopped(owner));
+            Assert.False(MoveKeyInterlock.IsStopped(Path.Combine(folder.FullName, "other.stop")));
+
+            var (idle, changed) = await CheckIdleBeforeMotionAsync(Stopped,
+                () => throw new InvalidOperationException("unexpected idle read"), default);
+            Assert.Null(idle);
+            Assert.Null(changed);
+            var options = Parse([.. Common, .. Pins, .. Walk]);
+            options = options with { Interlock = options.Interlock! with { StopFile = motion } };
+            var withheld = MoveKeyInterlock.Withheld(options, Target, 0, [], At, Stopped(), changed);
+            var row = JsonDocument.Parse(SerializeReceipt(true, withheld, null)).RootElement;
+            Assert.Equal("interlock-stop-before-admission", row.GetProperty("reason").GetString());
+            Assert.False(row.GetProperty("inputSent").GetBoolean());
+            Assert.Equal(0, row.GetProperty("keyDownAttempts").GetInt32());
+            var before = new Pulse(motionStop: motion);
+            Assert.Throws<InvalidOperationException>(() => before.KeyDown("w"));
+            Assert.Equal(0, before.Down);
+        }
+        finally
+        {
+            File.Delete(stop);
+            folder.Delete();
+        }
+    }
+
     private sealed class UnreadSession : IReadOnlyNativeMemorySession
     {
         public NativeProcessIdentity Identity { get; } = new(456, 789, "rift_x64.exe", Build, 100, 200);
@@ -115,10 +160,12 @@ public sealed class MoveKeyInterlockTests
         public MoveKeyInterlock Check { get; }
         public Action? AfterInsert, AfterRelease;
 
-        public Pulse(PlayerActionObservation? sample = null, Func<bool>? traceFailed = null)
+        public Pulse(PlayerActionObservation? sample = null, Func<bool>? traceFailed = null, string? motionStop = null)
         {
-            Check = new(new(StopFile: MoveKeyInterlockTests.Stop, 0, 123, 456, 789, 18208), Target, "w", sample ?? Idle,
-                () => !Lost, () => Stop, ignored => { Ignored = ignored; return Held ? ["other"] : []; },
+            var stopFile = motionStop ?? MoveKeyInterlockTests.Stop;
+            Check = new(new(StopFile: stopFile, 0, 123, 456, 789, 18208), Target, "w", sample ?? Idle,
+                () => !Lost, () => Stop || motionStop is not null && MoveKeyInterlock.IsStopped(stopFile),
+                ignored => { Ignored = ignored; return Held ? ["other"] : []; },
                 () => FailedTick ? throw new IOException() : Tick, () => Now, traceFailed);
         }
         public bool IsTargetCurrent() => Check.Current(true);
