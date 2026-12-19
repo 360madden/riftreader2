@@ -92,6 +92,16 @@ def supports_readonly_windows_process():
     return sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8
 
 
+def _read_window(address, length):
+    return (type(address) is int and type(length) is int and 0x10000 <= address < locator.MAX_ADDR
+            and 1 <= length <= CHUNK and address+length < locator.MAX_ADDR)
+
+
+def _readable_private(item):
+    return (item.state == 0x1000 and item.type == 0x20000 and not item.protect & 0x100
+            and item.protect & 0xFF in (0x02, 0x04, 0x08, 0x20, 0x40, 0x80))
+
+
 class ReadOnlyWindowsProcess:
     """Only PROCESS_VM_READ | PROCESS_QUERY_INFORMATION; no write privileges."""
 
@@ -107,6 +117,9 @@ class ReadOnlyWindowsProcess:
         k.ReadProcessMemory.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                         ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
         k.ReadProcessMemory.restype = ctypes.c_int
+        k.VirtualQueryEx.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                     ctypes.POINTER(_MemoryBasicInformation), ctypes.c_size_t]
+        k.VirtualQueryEx.restype = ctypes.c_size_t
         k.CloseHandle.argtypes = [ctypes.c_void_p]
         k.CloseHandle.restype = ctypes.c_int
         handle = k.OpenProcess(0x0410, 0, self.pid)
@@ -116,22 +129,31 @@ class ReadOnlyWindowsProcess:
         return self
 
     def read(self, address, length):
-        require(type(address) is int and type(length) is int
-                and 0x10000 <= address < 0x7FFF_FFFF_FFFF and
-                1 <= length <= CHUNK and address + length < 0x7FFF_FFFF_FFFF,
-                "invalid-read-window")
+        require(_read_window(address, length), "invalid-read-window")
         buffer = ctypes.create_string_buffer(length)
         done = ctypes.c_size_t()
         ok = self.kernel.ReadProcessMemory(self.handle, ctypes.c_void_p(address),
                                            buffer, length, ctypes.byref(done))
         return bytes(buffer.raw[:done.value]) if ok or done.value > 0 else b""
 
+    def readable_private_span(self, address: int, length: int) -> bool:
+        """Require one current private readable region covering the entire read."""
+        if not self.handle or self.kernel is None or not _read_window(address, length):
+            return False
+        item = _MemoryBasicInformation()
+        try:
+            size = self.kernel.VirtualQueryEx(self.handle, ctypes.c_void_p(address),
+                                              ctypes.byref(item), ctypes.sizeof(item))
+        except OSError:
+            return False
+        base = item.baseAddress or 0
+        return (size == ctypes.sizeof(item) and _readable_private(item)
+                and 0x10000 <= base <= address
+                and address+length <= base+item.regionSize <= locator.MAX_ADDR+1)
+
     def readable_private_regions(self):
         """Enumerate committed readable private regions; acquire no new rights."""
         query = self.kernel.VirtualQueryEx
-        query.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
-                          ctypes.POINTER(_MemoryBasicInformation), ctypes.c_size_t]
-        query.restype = ctypes.c_size_t
         address, limit, count, regions = 0x10000, 0x7FFF_FFFF_FFFF, 0, []
         while address < limit:
             item = _MemoryBasicInformation()
@@ -143,10 +165,7 @@ class ReadOnlyWindowsProcess:
             end = base + item.regionSize
             if item.regionSize <= 0 or base > address or end <= address:
                 raise ValueError("telemetry-zone-capture-invalid-memory-region")
-            if (item.state == 0x1000 and item.type == 0x20000
-                    and not item.protect & 0x100
-                    and item.protect & 0xFF in (0x02, 0x04, 0x08,
-                                                0x20, 0x40, 0x80)):
+            if _readable_private(item):
                 regions.append((base, min(end, limit - 1)))
             count += 1
             if count > 100000:

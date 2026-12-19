@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts import capture_physical_telemetry_zone as cap
 from scripts import replay_physical_telemetry_zone as verify
@@ -53,6 +53,67 @@ class FakeProcess:
     def read(self, addr, count):
         self.calls.append((addr, count))
         return b""
+
+
+class PrivateSpanTests(unittest.TestCase):
+    def setUp(self):
+        self.reader = cap.ReadOnlyWindowsProcess(PID)
+        self.reader.handle = 1234
+        self.reader.kernel = Mock(spec=["VirtualQueryEx"])
+        self.query = self.reader.kernel.VirtualQueryEx
+        self.record = dict(baseAddress=START, regionSize=cap.CHUNK, state=0x1000,
+                           type=0x20000, protect=0x04)
+        self.returned = cap.ctypes.sizeof(cap._MemoryBasicInformation)
+
+        def query(handle, address, output, size):
+            self.assertEqual(handle, self.reader.handle)
+            self.assertEqual(size, cap.ctypes.sizeof(cap._MemoryBasicInformation))
+            info = cap.ctypes.cast(output, cap.ctypes.POINTER(cap._MemoryBasicInformation)).contents
+            for key, value in self.record.items():
+                setattr(info, key, value)
+            return self.returned
+
+        self.query.side_effect = query
+
+    def test_exact_end_and_one_byte_overrun_use_only_one_query_each(self):
+        end = START+cap.CHUNK
+        for address, length, expected in ((START, cap.CHUNK, True), (end-8, 8, True),
+                                          (end-8, 9, False), (end, 1, False), (START-1, 2, False)):
+            with self.subTest(address=address, length=length):
+                self.query.reset_mock()
+                self.assertIs(self.reader.readable_private_span(address, length), expected)
+                self.query.assert_called_once()
+                self.assertEqual(self.query.call_args.args[1].value, address)
+
+    def test_committed_private_protection_is_rechecked_without_caching(self):
+        for protection in (0x02, 0x04, 0x08, 0x20, 0x40, 0x80):
+            self.record["protect"] = protection
+            self.assertTrue(self.reader.readable_private_span(START, 16))
+            self.record["protect"] |= 0x100
+            self.assertFalse(self.reader.readable_private_span(START, 16))
+        self.record["protect"] = 0x04
+        for failure in (dict(protect=1), dict(protect=0x10), dict(state=0x2000),
+                        dict(type=0x40000), dict(type=0x1000000), dict(regionSize=0),
+                        dict(baseAddress=0), dict(baseAddress=START+1),
+                        dict(regionSize=cap.locator.MAX_ADDR)):
+            with self.subTest(failure=failure), patch.dict(self.record, failure):
+                self.assertFalse(self.reader.readable_private_span(START, 16))
+
+    def test_incomplete_query_or_failed_handle_is_not_permission(self):
+        self.returned -= 1
+        self.assertFalse(self.reader.readable_private_span(START, 8))
+        self.returned = 0
+        self.assertFalse(self.reader.readable_private_span(START, 8))
+        self.query.side_effect = OSError("unavailable")
+        self.assertFalse(self.reader.readable_private_span(START, 8))
+
+    def test_invalid_read_or_closed_handle_never_queries(self):
+        for address, length in ((True, 8), (0xFFFF, 16), (float(START), 8), (START, False),
+                                (START, 0), (START, cap.CHUNK+1), (cap.locator.MAX_ADDR-8, 8)):
+            self.assertFalse(self.reader.readable_private_span(address, length))
+        self.reader.handle = None
+        self.assertFalse(self.reader.readable_private_span(START, 8))
+        self.query.assert_not_called()
 
 
 class CaptureTests(unittest.TestCase):
