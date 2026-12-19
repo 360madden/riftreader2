@@ -31,3 +31,27 @@ def choose_turn(current, target, rates, *, trim=False):
     if abs(error) <= 4 and abs(error - rate * hold) >= abs(error) - .5:
         return None  # The minimum pulse would not usefully improve this alignment.
     return TurnAction(key, hold, error)
+
+
+def damp_lane_turn(action, current, target, lane):
+    """Shorten only a small first turn crossing a reviewed lane bearing.
+
+    The caller still owns the original target and must verify the actual
+    response before walking. Never use this on a retry or standalone turn.
+    """
+    if not all(type(v) in (float, int) and math.isfinite(v) for v in (current, target, lane)):
+        raise ValueError("Invalid lane heading")
+    error = heading_error(target, current)
+    if action is None and abs(error) <= 4:
+        return None
+    if (type(action) is not TurnAction or type(action.hold_ms) is not int
+            or not 20 <= action.hold_ms <= 150 or type(action.error_degrees) not in (float, int)
+            or action.error_degrees != error or abs(error) <= 3.5
+            or type(action.key) is not str or action.key != ("a" if error > 0 else "d")):
+        raise ValueError("Turn does not match the current heading and target")
+    # Measure both bearings from current so an antipodal lane cannot
+    # masquerade as a crossing of the short arc at the wrap boundary.
+    offset = heading_error(lane, current)
+    if 4 < abs(error) <= 8 and (0 < offset < error or error < offset < 0):
+        return TurnAction(action.key, max(20, action.hold_ms - 8), action.error_degrees)
+    return action
