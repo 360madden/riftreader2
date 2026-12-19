@@ -1,5 +1,41 @@
 # Current status
 
+**2026-12-19 · LEGION · Live feedback during movement and three supervised Waypoints arrivals**
+
+At Sanctum Watch on build 1182, the local controller selected every pulse for each of the three goals below. After each release it read a fresh player pose and calculated the remaining distance. Each leg had its own visual review, exclusive reservation, F8 STOP and input budget. The test was confined to a surveyed straight strip at the original bearing of −38.49884°. The controller used a 0.30 arrival radius with a 0.010 horizontal error allowance and a further 0.020 approach reserve.
+
+| Saved leg | Initial XZ distance | First pulse and remaining distance | Final pulse | Settled XZ error |
+|---|---:|---|---|---:|
+| leg-03 | 1.51353 | W 150 ms, 0.58602 | W 99 ms | 0.04967 |
+| leg-04 | 0.90966 | S 150 ms, 0.44503 | S 146 ms | 0.01695 |
+| leg-05 | 0.43690 | W 74 ms, arrived | No further input | 0.04183 |
+
+Each leg confirmed arrival and two further pose samples had zero drift. The final measured XZ was (7126.45215, 3088.22485). A subsequent independent readiness check found the foreground client stationary with no held inputs. Reacquire the start before any new action. No route or checkpoint was activated.
+
+**What was measured.** Nine released pulses include the two earlier endpoint experiments below. Seven also recorded native XYZ during movement using the isolated 1599df2 helper, with a single native lease and an observer separate from key release. The trace checker verified 29 distinct intermediate observations during key holds and 83 settling observations. No XZ drift appeared between the first settling read and the settled endpoint. All 141 native observations including endpoints fit the local terrain with maximum disk bound 0.011702. These observations do not bound the distance traveled immediately after release.
+
+The first traced leg stopped after one released S pulse. A sample at Z 3087.9978 put the 0.010 disk on both sides of a seam. Commit 63f4a80 bounds both slope-adjusted planes across that disk after verifying the shared XYZ edge and excluding competing support. The original trace then passed. Subsequent movement started with a new review. The position error allowance did not change.
+
+In twin-01, seven held native readings and two intermediate Lua frames recorded the same backward move. The 26 Lua observations and 25 helper observations met the height bound. Maximum sample-to-chord discrepancies were 0.004993 XZ and 0.004109 Y across both directions. The nearest raw native reads to Lua sequences 9935 and 9936 were 0.023803 and 0.003805 XZ away. The comparison uses modeled segments between observations, with independent clocks and no assertion of simultaneous samples.
+
+From the LEGION RR2 root, replay the saved joint observation or a measured leg pulse.
+
+```powershell
+$py = '.local/physical-python-link/core/Scripts/python.exe'
+$r = 'artifacts/patch-recovery/patch-20261219-01'
+$d = "$r/feedback-live-01"
+$p = "$d/twin-01"
+$floor = "$r/livecheck-position-01/terrain-6912-3072.obj"
+$sha = '9A65B39F40C886AF3DEEF73C63AA68504D43F88FC8275777C0D2AE731E6D19DD'
+& $py -B scripts/replay_physical_motion_feedback.py "$p/zone/summary.json" "$p/before.json" --after "$p/after.json" --pulse "$p/pulse.json" --floor $floor --mesh-sha256 $sha --trace-xyz
+& $py -B scripts/physical_motion_terrain.py $floor --mesh-sha256 $sha --pulse "$d/leg-03/pulse-2.json" --trace-xyz
+& $py -B scripts/physical_pulse_response.py --pulse "$d/leg-03/pulse-1.json" -38.49884 --pulse "$d/leg-03/pulse-2.json" -38.49884
+```
+
+Local evidence under `$d` includes `all-responses.json` (SHA-256 4917405DC020B5A6043D154770AC69A273C65CC8A0F1A5A3FBD30DF3EB12509E) and `twin-01/combined-trace.json` (C92DA77F7ED5B8133529F8494D465FE77E8EC89FD6B56C2A4683138C5CC7A236). Each completed leg has the decision events, facing sources, helper receipts, result and settled poses. The isolated build is under `artifacts/tools/physical/20261219-1182-trace-01/native-reader`. The default installation and calibration remain unchanged. Host-specific experiment runners and local captures stay outside Git.
+
+**Next.** Qualify a short change of direction on reviewed nearby terrain with the same independent feedback and release checks. Keep the modeled route stopped. The straight strip does not validate general obstacle avoidance, bridge contact, combat handling or unattended travel.
+
 **2026-12-19 · LEGION · Supervised Silverwood movement feedback on build 1182**
 
 After a logout the same process and window remained present. The player key disappeared while the window was minimized. Use the read-only motion readiness command below to inspect both states together. A missing key can also mean loading. After login, reacquire the player, window, input state and advancing publisher even if the PID is unchanged.
