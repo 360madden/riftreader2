@@ -56,7 +56,7 @@ def _span(a, b, face, index):
             lo = max(lo, p/(p-q))
         elif q < 0:
             hi = min(hi, p/(p-q))
-    if lo >= hi:
+    if lo > hi:
         return None
     gy = ((v-y)*lz - (m-y)*uz)/det
     gz = ((m-y)*ux - (v-y)*lx)/det
@@ -68,14 +68,33 @@ def _upper(spans, leg):
     # Two overlapping supports may exchange height order inside a triangle,
     # e.g. where the stair ramp first emerges through terrain.
     breaks = {Fraction(0), Fraction(1)}
-    for lo, hi, *_ in spans:
-        breaks.update((lo, hi))
+    intervals, touches = [], {}
+    for span in spans:
+        lo, hi = span[:2]
+        if lo == hi:
+            touches.setdefault(lo, []).append(span)
+        else:
+            intervals.append(span)
+            breaks.update((lo, hi))
+
+    # A corner touched at one parameter can project above both adjacent
+    # supports. Keep that single height, never a dip to a lower tangent.
+    peaks = {}
+    for t, contacts in touches.items():
+        top = max(contacts, key=lambda s: (s[2]+s[3]*t, s[5]))
+        height = top[2]+top[3]*t
+        if all(height > s[2]+s[3]*t for s in intervals if s[0] <= t <= s[1]):
+            peaks[t] = top
+            breaks.add(t)
+
     for lo, hi in pairwise(sorted(breaks)):
-        active = [s for s in spans if s[0] <= lo and s[1] >= hi]
+        active = [s for s in intervals if s[0] <= lo and s[1] >= hi]
         if not active:
             raise ValueError(f"unsupported floor on segment {leg} at {float(lo):.12g}..{float(hi):.12g}")
         if len(active) > 32:
             raise ValueError("too many overlapping floor faces")
+        if lo in peaks:
+            yield lo, lo, peaks[lo]
         cuts = {lo, hi}
         for a, b in combinations(active, 2):
             if a[3] != b[3]:
@@ -86,6 +105,15 @@ def _upper(spans, leg):
             mid = (start+end)/2
             winner = max(active, key=lambda s: (s[2]+s[3]*mid, s[5]))
             yield start, end, winner
+    if 1 in peaks:
+        yield Fraction(1), Fraction(1), peaks[1]
+
+
+def _slope_degrees(gradient2):
+    # A thin projected face can have a squared slope too large for a float.
+    if gradient2 > 1:
+        return 90 - math.degrees(math.atan(math.sqrt(1 / gradient2)))
+    return math.degrees(math.atan(math.sqrt(gradient2)))
 
 
 def profile(points, triangles, *, offset):
@@ -140,7 +168,7 @@ def profile(points, triangles, *, offset):
     # A resolved step still appears explicitly. Never promote a step, steep
     # incline or even a perfectly continuous profile to a traversable route.
     return dict(schema="rr2.floor-profile/1", footOffset=offset, sections=sections,
-                maxJump=float(worst_jump), maxSlopeDegrees=math.degrees(math.atan(math.sqrt(worst_slope))),
+                maxJump=float(worst_jump), maxSlopeDegrees=_slope_degrees(worst_slope),
                 minFootDelta=float(residual_min), maxFootDelta=float(residual_max),
                 pointsXYZ=out, simulationOnly=True, inputSent=False, executionEligible=False,
                 navigationQualified=False, STOP=True)

@@ -52,6 +52,46 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(report["maxJump"], 0)
         self.assertEqual(len(report["pointsXYZ"]), 3)
 
+    def test_raised_endpoint_survives_reversal_turnaround_and_repetition(self):
+        mesh = strip(0, 1) + strip(1, 2, .5)
+        left, edge = [.5, 0, .5], [1, 0, .5]
+        high = [1, .5, .5]
+        for path, expected in (([left, edge], [left, edge, high]),
+                               ([edge, left], [high, edge, left]),
+                               ([left, edge, left], [left, edge, high, edge, left]),
+                               ([left, edge, edge], [left, edge, high])):
+            with self.subTest(path=path):
+                result = profile(path, mesh, offset=0)
+                self.assertEqual(result["pointsXYZ"], expected)
+                self.assertEqual(result["maxJump"], .5)
+                self.assertEqual(result["minFootDelta"], -.5)
+
+    def test_only_highest_exposed_tangent_adds_a_point(self):
+        path = [[0, 0, .5], [2, 0, .5]]
+        floor = [[(-1, 0, 0), (4, 0, 0), (-1, 0, 2)]]
+
+        def tip(y):
+            return [(1, y, .5), (.5, y, 1), (1.5, y, 1)]
+
+        plain = profile(path, floor, offset=0)
+        self.assertEqual(profile(path, floor + [tip(-1), tip(0)], offset=0), plain)
+        for extra in ([tip(-1), tip(.125), tip(.25)], [tip(.25), tip(.125)]):
+            result = profile(path, floor + extra, offset=0)
+            self.assertEqual(result["pointsXYZ"],
+                             [path[0], [1, 0, .5], [1, .25, .5], [1, 0, .5], path[1]])
+            self.assertEqual(result["maxJump"], .25)
+            self.assertEqual(result["minFootDelta"], -.25)
+            self.assertEqual(result["sections"][1]["start"], .5)
+            self.assertEqual(result["sections"][1]["end"], .5)
+        with self.assertRaisesRegex(ValueError, "unsupported floor"):
+            profile(path, [tip(.25)], offset=0)
+
+    def test_thin_floor_does_not_overflow_squared_slope(self):
+        mesh = [[(0, 0, 0), (1, 0, 0), (0, 1, 1e-156)]]
+        result = profile([[0, 0, 0], [1, 0, 0]], mesh, offset=0)
+        self.assertEqual(result["maxSlopeDegrees"], 90)
+        self.assertFalse(result["navigationQualified"])
+
     def test_reject_invalid_inputs(self):
         for bad in (True, float("inf"), float("nan"), "0", None):
             with self.assertRaises(ValueError):
