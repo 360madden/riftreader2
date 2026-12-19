@@ -195,6 +195,15 @@ class ReadinessTests(unittest.TestCase):
         self.assertFalse(r["navigationQualified"])
         self.assertEqual(self.inspect.call_count, 2)
 
+    def test_packed_coverage_needs_a_binding_and_keeps_all_three_samples(self):
+        self.args.append("--packed-coverage")
+        self.assertEqual(self.run_check(2)["reason"], "packed-coverage-requires-survival")
+        self.combined()
+        result = self.run_check(0)
+        self.wire.assert_called_once_with(self.target, watch.NONCE, watch.PLAYER, packed=True, local_1182=True)
+        self.assertEqual(result["survival"]["samples"], 3)
+        self.assertFalse(result["inputSent"] or result["executionEligible"])
+
     def test_combined_sparse_and_recent_history_are_not_confirmed_death_or_new_damage(self):
         def change(f):
             latch = f["combatLatch"]

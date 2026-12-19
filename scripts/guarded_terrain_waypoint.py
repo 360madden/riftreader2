@@ -355,6 +355,7 @@ def main(argv=None):
     coverage = parser.add_mutually_exclusive_group()
     coverage.add_argument("--coverage-sha256", help="Matched four-band survival scope hint")
     coverage.add_argument("--compact-coverage", action="store_true", help="Use up to eight fixed 8 MiB bands")
+    coverage.add_argument("--packed-coverage", action="store_true", help="Use up to 64 fixed 1 MiB bands")
     parser.add_argument("--local-identity-1182", action="store_true",
                         help="Require two fresh local Win32 identity checks per process selection on build 1182")
     parser.add_argument("--unit-key", type=int, required=True)
@@ -420,7 +421,7 @@ def main(argv=None):
         with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
                            physical_rift._native_reader_path().absolute(), review, defend=args.defend,
                            coverage_sha256=args.coverage_sha256, local_1182=args.local_identity_1182,
-                           compact=args.compact_coverage) as window:
+                           compact=args.compact_coverage, packed=args.packed_coverage) as window:
             result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to,
                                damp_lane=args.damp_lane_turn, approach=args.approach,
                                next_watch_root=args.next_watch_root)

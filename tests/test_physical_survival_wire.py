@@ -290,6 +290,61 @@ class WireTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scope-budget-exceeded"), self.consumer():
             self.fail("unbounded layout")
 
+    def test_packed_layout_preserves_all_frames_exceeding_the_eight_band_limit(self):
+        class Packed(Bands):
+            width = scanner.PACKED_BAND
+        region = self.open.return_value = Packed()
+        for i in range(8, 89, 8):
+            region.slots[START+i*region.width] = bytearray(len(region.data))
+            region.publish(i, sample())
+        with scanner.SurvivalWire(TARGET, NONCE, PLAYER, packed=True) as reader:
+            self.assertEqual(reader.scope["mode"], "packed")
+            self.assertEqual(reader.scope["discoveredBands"], 12)
+            self.assertEqual(reader.scope["bandBytes"], scanner.MIB)
+            self.assertLessEqual(reader.scope["bytesPerScan"], scanner.MAX_SCOPE)
+            self.assertEqual(reader.snapshot()["acquisition"]["matchingBands"], 12)
+            layout = reader.scope
+            for i in range(1, 12):
+                region.publish(i*8, sample(10+i, 40+i*.2))
+                self.advance(.2)
+                self.assertEqual(reader.snapshot()["sequence"], 10+i)
+                self.assertEqual(reader.scope, layout)
+            self.assertIsNone(reader.coverage_sha256)
+            region.publish(0, sample(23, 42.6))
+            with self.assertRaisesRegex(ValueError, "sequence-gap"):
+                reader.snapshot()
+
+    def test_packed_layout_never_discards_a_band_or_accepts_an_address_hint(self):
+        for options in (dict(packed=1), dict(packed=True, compact=True),
+                        dict(packed=True, coverage_sha256="A"*64), dict(packed=True, start_address="0x2000000")):
+            with self.assertRaisesRegex(ValueError, "packed-option"):
+                scanner.SurvivalWire(TARGET, NONCE, PLAYER, **options)
+
+        class Packed(Bands):
+            width = scanner.PACKED_BAND
+        region = self.open.return_value = Packed()
+        for i in range(65):
+            region.slots[START+i*region.width] = bytearray(len(region.data))
+            region.publish(i, sample())
+        with self.assertRaisesRegex(ValueError, "ambiguous-scope"), \
+                scanner.SurvivalWire(TARGET, NONCE, PLAYER, packed=True):
+            self.fail("the 65th populated band must block the read")
+        width = scanner.PACKED_BAND
+        with self.assertRaisesRegex(ValueError, "scope-budget-exceeded"):
+            scanner._compact_slots(set(range(64)), [(64*width-3, 10)], width)
+
+    def test_dropped_packed_discovery_witness_or_short_read_is_terminal(self):
+        original = scanner.locator.discover
+        for replace in (dict(validatedMarkerCandidates=2), dict(shortReads=1),
+                        dict(candidateStartAddresses=[])):
+            def survey(*args, **kwargs):
+                return dict(original(*args, **kwargs), **replace)
+            self.region.closed = False
+            with patch.object(scanner.locator, "discover", side_effect=survey), \
+                    self.assertRaisesRegex(ValueError, "incomplete-packed-survey"), \
+                    scanner.SurvivalWire(TARGET, NONCE, PLAYER, packed=True):
+                self.fail("discovery evidence was incomplete")
+
     def test_compact_slots_watch_all_five_allocations_and_never_slide(self):
         class Compact(Bands):
             width = 8*scanner.MIB

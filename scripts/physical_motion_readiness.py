@@ -40,6 +40,8 @@ _FAILURES = {
     "survival-wire-scan-timeout", "survival-wire-acquisition-window",
     "survival-wire-matching-frame-unavailable", "survival-wire-player-or-frame-unavailable",
     "survival-wire-missing-or-ambiguous-scope", "survival-wire-scope-budget-exceeded",
+    "survival-wire-incomplete-packed-survey", "survival-wire-incomplete-compact-survey",
+    "survival-wire-lost-discovery-frame", "survival-wire-invalid-discovered-scope",
     "survival-wire-marker-budget-exceeded", "survival-wire-short-read",
     "survival-wire-marker-changed", "survival-wire-wire-changed",
     "survival-wire-previous-generation-changed", "survival-wire-conflicting-generation",
@@ -175,7 +177,7 @@ def _sample_survival(source, watch, player, key, maximum, summary, blockers):
     summary["state"] = "advancing"
 
 
-def _combined(selection, output, reader, path, unit_key, maximum):
+def _combined(selection, output, reader, path, unit_key, maximum, *, packed=False):
     summary = dict(state="unavailable", samples=0)
     blockers = set()
     errors = (ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
@@ -192,7 +194,8 @@ def _combined(selection, output, reader, path, unit_key, maximum):
             session = raw.decode("ascii").strip()
             target = selection["target"]
             watch = CombatWatch(target, session, key)
-            source = _Source(stack.enter_context(SurvivalWire(target, session, key, compact=True, local_1182=True)))
+            coverage = {"packed": True} if packed else {"compact": True}
+            source = _Source(stack.enter_context(SurvivalWire(target, session, key, local_1182=True, **coverage)))
         except errors as exc:
             # No paths, addresses, identifiers or wire data from exceptions.
             summary["failure"] = _failure(exc, "open")
@@ -217,8 +220,10 @@ def _combined(selection, output, reader, path, unit_key, maximum):
 
 
 def inspect(expected_host, physical_pid, output=None, native_reader=None, *,
-            survival_session_file=None, unit_key=None, max_health=None):
+            survival_session_file=None, unit_key=None, max_health=None, packed_coverage=False):
     combined = survival_session_file is not None
+    if type(packed_coverage) is not bool or (packed_coverage and not combined):
+        raise ValueError("packed-coverage-requires-survival")
     if combined:
         if not (type(unit_key) is int and 0 < unit_key < 2**64
                 and type(max_health) is int and 0 < max_health < 2**31):
@@ -242,7 +247,8 @@ def inspect(expected_host, physical_pid, output=None, native_reader=None, *,
     reader = physical._native_reader_path(native_reader)
     before = _window(target, reader)
     if combined:
-        player, survival, issues = _combined(selection, output, reader, survival_session_file, unit_key, max_health)
+        player, survival, issues = _combined(selection, output, reader, survival_session_file, unit_key,
+                                              max_health, packed=packed_coverage)
     else:
         player = _position(selection, output, reader)
     current = physical.select_physical(expected_host, physical_pid)
@@ -272,6 +278,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, help="fresh raw position file, relative to the RR2 root")
     parser.add_argument("--native-reader", type=Path, help="published local reader executable")
     parser.add_argument("--survival-session-file", type=Path, help="Also check three advancing build 1182 frames")
+    parser.add_argument("--packed-coverage", action="store_true", help="Use fixed 1 MiB survival bands")
     parser.add_argument("--unit-key", type=int, help="Expected decimal player key for the survival check")
     parser.add_argument("--max-health", type=int, help="Expected maximum HP for the survival check")
     try:
