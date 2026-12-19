@@ -402,10 +402,90 @@ class SurvivalAddonTests(unittest.TestCase):
         frame = self.observe(23)
         self.assertEqual(frame["status"], "observed")
         self.assertLess(len(frame["positiveEvents"]), 8)
+        self.assertNotIn("sweepingStrike", frame)
         self.assertEqual(frame["lastIncoming"]["damage"], 3)
         latch = frame["combatLatch"]
         self.assertEqual((latch["attackSequence"], latch["outgoingSequence"]), (1, 12))
         self.assertTrue(latch["lastOutgoing"]["targetOverflow"])
+
+    def sweep_fixture(self):
+        self.st.targetId = None
+        self.st.units[self.st.playerId].power = 45
+        for i in range(2, 10):
+            key = f"A{i:02}"
+            self.st.abilityList[key] = True
+            self.st.abilities[key] = self.lua.table(id=key, name="Other")
+        key = "A1234567890ABCDE0"
+        detail = self.lua.table(idNew=key, name="Sweeping Strike", costPower=20,
+                                currentCooldownRemaining=0, currentCooldownExpired=True,
+                                currentCooldownPaused=False, passive=False, outOfRange=False,
+                                unusable=False)
+        self.st.abilityList[key] = True
+        self.st.abilities[key] = detail
+        self.command("bind " + NONCE)
+        return detail
+
+    def test_sweep_observed_beyond_catalog_page_without_selection_or_setup(self):
+        detail = self.sweep_fixture()
+        frame = self.observe(22)
+        sample = frame["sweepingStrike"]
+        self.assertNotIn(detail.idNew, frame["catalog"]["entries"])
+        self.assertNotIn("targetId", frame)
+        self.assertNotIn("lookupId", frame["ability"])
+        self.assertEqual((sample["status"], sample["abilityId"], sample["abilityName"]),
+                         ("learned", detail.idNew, "Sweeping Strike"))
+        self.assertEqual(sample["readiness"], "candidate")
+        self.assertEqual((sample["catalogAt"], sample["sampledAt"]), (22, 22))
+        detail.currentCooldownRemaining = 2.5
+        detail.currentCooldownExpired = False
+        sample = self.observe(22.25)["sweepingStrike"]
+        self.assertEqual((sample["catalogAt"], sample["sampledAt"]), (22, 22.25))
+        self.assertEqual((sample["readiness"], sample["currentCooldownRemaining"]), ("blocked", 2.5))
+        self.assertEqual(frame["combatLatch"]["outgoingSequence"], 0)
+
+    def test_sweep_no_missing_flag_or_invalid_value_implies_readiness(self):
+        detail = self.sweep_fixture()
+        for index, key in enumerate(("outOfRange", "passive", "unusable", "currentCooldownPaused",
+                                     "currentCooldownExpired", "currentCooldownRemaining", "costPower")):
+            old = detail[key]
+            detail[key] = None
+            sample = self.observe(22 + index)["sweepingStrike"]
+            self.assertNotIn(key, sample)
+            self.assertEqual(sample["readiness"], "unknown")
+            detail[key] = old
+        detail.currentCooldownRemaining = float("nan")
+        self.assertEqual(self.observe(29)["sweepingStrike"]["readiness"], "unknown")
+        detail.currentCooldownRemaining = 0
+        self.st.units[self.st.playerId].power = None
+        self.assertEqual(self.observe(30)["sweepingStrike"]["readiness"], "unknown")
+        self.st.units[self.st.playerId].power = 19
+        self.assertEqual(self.observe(31)["sweepingStrike"]["readiness"], "blocked")
+
+    def test_sweep_missing_ambiguous_incomplete_or_changed_catalog(self):
+        self.command("bind " + NONCE)
+        self.assertEqual(self.observe(22)["sweepingStrike"]["status"], "absent")
+        detail = self.sweep_fixture()
+        self.st.abilities.A01.name = "Sweeping Strike"
+        sample = self.observe(24)["sweepingStrike"]
+        self.assertEqual(sample["status"], "ambiguous")
+        self.assertNotIn("abilityId", sample)
+        self.st.abilities.A01.name = None
+        self.assertEqual(self.observe(26)["sweepingStrike"]["status"], "unavailable")
+        self.st.abilities.A01.name = "Other"
+        self.assertEqual(self.observe(28)["sweepingStrike"]["status"], "learned")
+        self.st.abilityList[detail.idNew] = None
+        self.assertEqual(self.observe(28.5)["sweepingStrike"]["status"], "unavailable")
+
+    def test_sweep_mismatched_identity_and_missing_detail(self):
+        detail = self.sweep_fixture()
+        key = detail.idNew
+        detail.idNew = "A777"
+        self.assertEqual(self.observe(22)["sweepingStrike"]["status"], "unavailable")
+        detail.idNew, detail.name = key, "Another Strike"
+        self.assertEqual(self.observe(22.25)["sweepingStrike"]["status"], "unavailable")
+        detail.name = "Sweeping Strike"
+        self.st.abilityError = True
+        self.assertEqual(self.observe(22.5)["sweepingStrike"]["status"], "unavailable")
 
     def test_no_implicit_bind_or_cast_and_shared_secure_mapping(self):
         self.assertIsNone(self.observe(22))

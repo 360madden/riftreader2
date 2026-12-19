@@ -172,3 +172,22 @@ Consumers must compare advancing source frames in the same generation,
 require a new group beginning after their baseline, and reject incomplete
 or ambiguous evidence, including increases in the unavailable or uncertainty
 counters. These observations confer no movement or combat authority.
+
+### Optional Sweeping Strike observation
+
+`frame.sweepingStrike` reports `status` as `learned`, `absent`, `ambiguous`,
+or `unavailable`. The producer searches the full learned catalog for the
+exact name and rechecks the current ID and name before publishing
+`abilityId` and `abilityName`. `catalogAt` is the catalog source time,
+less than two seconds before `sampledAt`, the current frame time. The
+observation is omitted first if the frame exceeds the 8,192-byte budget.
+No historical ID, selected target or ability setup is required.
+
+`readiness` defaults to `unknown`. A `candidate` requires explicit
+`currentCooldownRemaining=0`, `currentCooldownExpired=true`,
+`currentCooldownPaused=false`, `passive=false`, `unusable=false`,
+`outOfRange=false`, and observed player power at least `costPower`.
+A positive remaining cooldown, paused cooldown, restrictive flag, or
+insufficient power yields `blocked`. Missing fields stay absent, including
+range information without a target. This observation cannot establish
+key binding, area coverage, cast success, or permission to act.

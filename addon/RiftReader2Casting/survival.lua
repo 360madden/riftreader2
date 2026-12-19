@@ -229,6 +229,55 @@ local function catalog(clock, playerId)
     cache.status = "observed"
     return cache
 end
+-- Optional full-catalog lookup. Never depend on the selected ability, catalog
+-- page, a historical ID, or a key assignment to identify the current skill.
+local function sweepingStrike(c,clock,player)
+    local sample = {status="unavailable", catalogAt=c.sampledAt, sampledAt=clock, readiness="unknown"}
+    local source = api.Ability and api.Ability.New
+    if c.status~="observed" or #c.ids==0 or not source then return sample end
+    local id, count = nil, 0
+    for _,key in ipairs(c.ids) do
+        if c.names[key]=="" then return sample end
+        if c.names[key]=="Sweeping Strike" then id,count=key,count+1 end
+    end
+    if count==0 then sample.status="absent"; return sample end
+    if count>1 then sample.status="ambiguous"; return sample end
+    if #id>17 or not id:match("^A%x+$") then return sample end
+    -- A cached name match must still belong to the same learned set.
+    if c.sampledAt~=clock then
+        local current = invoke(source.List)
+        if type(current)~="table" then return sample end
+        local total=0
+        for key in pairs(current) do
+            if not c.names[key] then return sample end
+            total=total+1
+        end
+        if total~=#c.ids then return sample end
+    end
+    local detail = invoke(source.Detail,id)
+    if type(detail)~="table" or (detail.idNew or detail.id)~=id or detail.name~="Sweeping Strike" then
+        return sample
+    end
+    sample.status,sample.abilityId,sample.abilityName = "learned",id,detail.name
+    for _,key in ipairs({"currentCooldownPaused","currentCooldownExpired","unusable","outOfRange","passive"}) do
+        if type(detail[key])=="boolean" then sample[key]=detail[key] end
+    end
+    for _,key in ipairs({"currentCooldownRemaining","costPower"}) do
+        if finite(detail[key]) and detail[key]>=0 then sample[key]=detail[key] end
+    end
+    local power = type(player)=="table" and player.power
+    local affordable = finite(power) and sample.costPower and power>=sample.costPower
+    if sample.currentCooldownPaused or sample.unusable or sample.outOfRange or sample.passive
+            or (sample.currentCooldownRemaining and sample.currentCooldownRemaining>0)
+            or (finite(power) and sample.costPower and not affordable) then
+        sample.readiness="blocked"
+    elseif sample.currentCooldownRemaining==0 and sample.currentCooldownExpired==true
+            and sample.currentCooldownPaused==false and sample.unusable==false
+            and sample.outOfRange==false and sample.passive==false and affordable then
+        sample.readiness="candidate"
+    end
+    return sample
+end
 local function catalogPage(c)
     if c.status ~= "observed" then return {status=c.status, sampledAt=c.sampledAt, entries={}} end
     local count, entries = #c.ids, {}
@@ -328,6 +377,10 @@ local function currentEvent(e, clock, selectedId, maxAge)
 end
 local function writeFrame(frame)
     local wire = PREFIX .. private.AbilityReference.EncodeJson(frame) .. SUFFIX
+    if #wire > MAX_BYTES and frame.sweepingStrike then
+        frame.sweepingStrike=nil
+        wire = PREFIX .. private.AbilityReference.EncodeJson(frame) .. SUFFIX
+    end
     if #wire > MAX_BYTES and frame.catalog.entries and next(frame.catalog.entries) then
         frame.catalog = {status="unavailable",reason="frame-size-budget",entries={}}
         wire = PREFIX .. private.AbilityReference.EncodeJson(frame) .. SUFFIX
@@ -365,8 +418,10 @@ function S.Publish(r)
     if p and r.reason ~= "player-unavailable" and r.reason ~= "identity-changed"
             and sameUnits(p,t) then
         local c = catalog(r.clock,p)
+        local sweep = sweepingStrike(c,r.clock,r.player)
         local buttons = controls(p,t)
         if sameUnits(p,t) then
+            frame.sweepingStrike = sweep
             frame.status, frame.reason, frame.playerId, frame.targetId = "observed", nil, p, t
             local nums = "level health healthMax power mana energy charge spirit planar combo coordX coordY coordZ"
             frame.player = project(r.player,nums,"id name calling relation","combat dead player")
