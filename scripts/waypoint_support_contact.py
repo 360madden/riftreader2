@@ -88,7 +88,7 @@ def contact_bound(track, guide, mesh, *, shell, lift, obstacle_shell):
 
     # Repeated faces must be shallow and belong to the observed upper floor
     # or a neighbor reachable over opposite sides of an exact XYZ seam.
-    repeated, indices = support_roles(floors, mesh, surface)
+    repeated, indices = support_roles(floors, mesh, surface, points=samples)
     accepted = set(indices)
     if not accepted:
         raise ValueError("no connected supports in selected mesh")

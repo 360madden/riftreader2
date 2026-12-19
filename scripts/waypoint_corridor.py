@@ -118,7 +118,7 @@ def compare_surfaces(points, floor, obstacles, **errors):
     lower sheets and other non-support duplicates in the diagnostic.
     """
     support = profile(points, floor, offset=0)
-    repeated, supports = support_roles(floor, obstacles, support)
+    repeated, supports = support_roles(floor, obstacles, support, points=points)
     raw = sweep_track(points, obstacles, **errors)
     distinct = distinct_sweep(points, obstacles, supports, **errors)
     return dict(raw=raw, repeatedFloorFaces=repeated, supportFaces=supports,

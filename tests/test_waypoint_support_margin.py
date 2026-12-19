@@ -131,6 +131,20 @@ class SupportShellTests(unittest.TestCase):
         self.assertEqual(result["rejectedDuplicates"], 1)
         self.assertFalse(result["bounded"])
 
+    def test_stationary_repeat_cannot_promote_point_contact_to_support(self):
+        # The path travels on the second face only. A stationary sample
+        # at their shared tip ties on height and slope with the first face.
+        self.guide["supports"] = [[[0, 0, 0], [-2, 0, 2], [-2, 0, -2]],
+                                  [[0, 0, 0], [2, 0, 2], [2, 0, -2]]]
+        self.mesh.write_text("v 0 0 0\nv -2 0 2\nv -2 0 -2\nv 2 0 2\nv 2 0 -2\n"
+                             "f 1 2 3\nf 1 4 5\n")
+        original = self.contact()["results"]["forward"]["contact"]
+        self.assertEqual(original["connectedSupports"], 1)
+        self.assertFalse(original["bounded"])
+        first, last = self.track["continuousXYZ"]
+        self.track["trace"] = [first, first, last]
+        self.assertEqual(self.contact()["results"]["forward"]["contact"], original)
+
     def test_wrong_reconstruction_or_lowered_uncertainty_refused(self):
         with self.assertRaisesRegex(ValueError, "original errors"):
             self.contact(height_error=.001)

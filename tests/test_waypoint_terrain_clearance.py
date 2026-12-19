@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.waypoint_corridor import assemble, select_strict, substitute
+from scripts.waypoint_corridor import assemble, compare_surfaces, select_strict, substitute
 from scripts.waypoint_terrain_clearance import review, review_replay, sweep_track
 from scripts.waypoint_surface_profile import floor_sampler
 from tests.test_waypoint_corridor import replay, route
@@ -115,6 +115,17 @@ class TerrainClearanceTests(unittest.TestCase):
             r = self.check([face], floor=[deck, face], terrain=[deck])
             self.assertEqual(r["supportFaces"], [0] if ok else [])
             self.assertEqual(r["terrainModelClear"], ok)
+
+    def test_stationary_or_vertical_only_segments_cannot_seed_support(self):
+        floor = [pad(0)]
+        for y in (.06, .07):
+            path = [[0, .06, 0], [0, y, 0]]
+            result = compare_surfaces(path, floor, floor)
+            self.assertEqual(result["supportFaces"], [])
+            self.assertEqual(result["distinctOnlyDiagnostic"]["unresolvedFaceIndices"], [0])
+            for x, z in ((0, .1), (.1, 0)):
+                moved = compare_surfaces(path + [[x, y, z]], floor, floor)
+                self.assertEqual(moved["supportFaces"], [0])
 
     def test_remote_duplicate_is_not_an_obstacle_hit(self):
         away = [(x+20, y, z) for x, y, z in pad(0)]

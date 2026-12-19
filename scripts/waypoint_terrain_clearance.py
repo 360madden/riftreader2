@@ -8,6 +8,7 @@ terrain-only mesh. It does not infer the engine's collision filtering policy.
 from __future__ import annotations
 
 import argparse
+from itertools import pairwise
 import json
 from pathlib import Path
 import sys
@@ -63,7 +64,7 @@ def sweep_track(points, triangles, *, horizontal_error=0, height_error=0, tracki
                 suppliedSurfaceMarginProved=all(r["suppliedSurfaceMarginProved"] for r in rows))
 
 
-def support_roles(floors, bodies, support):
+def support_roles(floors, bodies, support, *, points):
     """Separate repeated geometry from support under and beside the path.
 
     A repeated triangle alone proves no floor role. Start on positive-length
@@ -73,7 +74,13 @@ def support_roles(floors, bodies, support):
     """
     floor_keys = {_key(f) for f in floors}
     repeated = {i: _key(f) for i, f in enumerate(bodies) if _key(f) in floor_keys}
-    seeds = {_key(floors[s["face"]]) for s in support["sections"] if s["end"] > s["start"]}
+    # Sections use normalized parameters along the original input segments.
+    # Even a stationary read can span [0, 1] and select a face touched
+    # only at a vertex. The reconstructed profile can coalesce such reads.
+    moving = {i for i, (a, b) in enumerate(pairwise(points))
+              if a[0] != b[0] or a[2] != b[2]}
+    seeds = {_key(floors[s["face"]]) for s in support["sections"]
+             if s["segment"] in moving and s["end"] > s["start"]}
     vertices = {p for f in seeds for p in f}
     adjacent = {f for f in repeated.values() if vertices.intersection(f)}
     seams = {}
@@ -169,7 +176,7 @@ def review(points, *, floor, floor_sha256, obstacles, obstacle_sha256, terrain, 
     support = profile(points, floors, offset=0)
     floor_check = sweep_track(points, floors, **errors)
     raw = sweep_track(points, bodies, **errors)
-    duplicates, supports = support_roles(floors, bodies, support)
+    duplicates, supports = support_roles(floors, bodies, support, points=points)
     distinct = distinct_sweep(points, bodies, supports, **errors) if supports else raw
     near = distinct["unresolvedFaceIndices"] if distinct else []
     covered, proof = [], None
