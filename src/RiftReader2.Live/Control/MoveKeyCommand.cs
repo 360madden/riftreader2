@@ -23,7 +23,7 @@ internal static class MoveKeyCommand
         bool Json, long? ExpectedStartTicks, string? ExpectedSha256, bool MeasureXyz,
         int XyzSettleMilliseconds, bool MeasureActorPose, int ActorPoseSettleMilliseconds = 0,
         bool ReleaseOnly = false, bool InspectOnly = false, long? ExpectedHwnd = null,
-        bool FocusOnly = false);
+        bool FocusOnly = false, bool TraceXyz = false);
 
     // A timed envelope around the bounded input executor, NOT exact down/up
     // timestamps or proof that the RIFT game consumed the injected key.
@@ -215,7 +215,7 @@ internal static class MoveKeyCommand
     }
 
     private const string Usage =
-        "move-key --pid PID --key w[,e] [--hold-ms 1000] [--no-focus] [--execute] [--json] [--measure-xyz] [--xyz-settle-ms 250] [--measure-actor-pose] [--actor-pose-settle-ms 500]"
+        "move-key --pid PID --key w[,e] [--hold-ms 1000] [--no-focus] [--execute] [--json] [--measure-xyz] [--trace-xyz] [--xyz-settle-ms 250] [--measure-actor-pose] [--actor-pose-settle-ms 500]"
         + " [--expect-start-ticks TICKS] [--expect-sha256 HASH] [--expect-hwnd HWND] [--release-only] [--inspect]"
         + " | move-key --focus-only --pid PID --expect-start-ticks TICKS --expect-sha256 HASH --expect-hwnd HWND [--json]";
 
@@ -258,7 +258,7 @@ internal static class MoveKeyCommand
             if (!seen.Add(option))
                 throw new InvalidDataException($"Repeated option: {option}");
             if (option is "--focus" or "--no-focus" or "--execute" or "--json" or "--measure-xyz"
-                or "--measure-actor-pose" or "--release-only" or "--inspect" or "--focus-only")
+                or "--trace-xyz" or "--measure-actor-pose" or "--release-only" or "--inspect" or "--focus-only")
             {
                 if (option == "--focus") focus = true;
                 if (option == "--no-focus") focus = false;
@@ -352,9 +352,12 @@ internal static class MoveKeyCommand
             throw new InvalidDataException("--actor-pose-settle-ms requires --measure-actor-pose.");
         if (releaseOnly && (keys.Length != 1 || measureXyz || measureActorPose || seen.Contains("--hold-ms")))
             throw new InvalidDataException("--release-only requires one key, no hold and no movement measurements.");
-        return new Options(pid.Value, keys, hold, focus, execute, json,
+        var result = new Options(pid.Value, keys, hold, focus, execute, json,
             expectedTicks, expectedSha, measureXyz, xyzSettleMilliseconds, measureActorPose, actorPoseSettleMilliseconds,
-            releaseOnly, inspectOnly, expectedHwnd, focusOnly);
+            releaseOnly, inspectOnly, expectedHwnd, focusOnly, seen.Contains("--trace-xyz"));
+        if (result.TraceXyz)
+            ValidateMeasurementBuild(result, expectedSha ?? "");
+        return result;
     }
 
     internal static async Task<int> RunAsync(string[] args, CancellationToken cancellationToken)
@@ -417,6 +420,10 @@ internal static class MoveKeyCommand
     // opt the build into actor feedback, route execution or automatic focus.
     internal static void ValidateMeasurementBuild(Options options, string sha)
     {
+        if (options.TraceXyz && (!CurrentBuildPlayerLookup.Is1182(sha) || !options.MeasureXyz
+            || !options.Json || options.XyzSettleMilliseconds is < 1 or > 2000
+            || options.FocusOnly || options.ReleaseOnly || options.InspectOnly))
+            throw new InvalidDataException("--trace-xyz requires a pinned 1182 --measure-xyz pulse, --json and positive XYZ settling.");
         if (!options.MeasureXyz && !options.MeasureActorPose) return;
         if (CurrentBuildPlayerLookup.IsCoreBuild(sha)) return;
         if (CurrentBuildPlayerLookup.Is1182(sha)
@@ -547,7 +554,17 @@ internal static class MoveKeyCommand
         token.ThrowIfCancellationRequested();
         // An unavailable BEFORE capture blocks the pulse; an unavailable AFTER
         // capture never conceals a completed action or causes it to be repeated.
-        var before = options.MeasureXyz
+        // With tracing enabled, acquire once and let the worker take the required
+        // before-sample. Every sample rechecks process identity under the same pin.
+        await using var lease = options.TraceXyz ? await NativeReadFileLease.AcquireAsync(
+            options.Pid, startTicks, sha, TimeSpan.FromSeconds(1), token) : null;
+        await using var pin = options.TraceXyz ? await VerifiedNativeExecutablePin.OpenAsync(
+            path, sha, token) : null;
+        await using var session = options.TraceXyz ? await WindowsNativeMemorySession.OpenAsync(
+            options.Pid, startTicks, sha, pin, token) : null;
+        await using var trace = session is null ? null : new MoveKeyXyzTrace(
+            () => ReadXyzAsync(session, token), token);
+        var before = trace is not null ? await trace.Before : options.MeasureXyz
             ? await CaptureXyzAsync(options.Pid, startTicks, sha, token) : null;
         var beforePose = options.MeasureActorPose
             ? await CaptureActorPoseAsync(options.Pid, startTicks, sha, token) : null;
@@ -561,6 +578,7 @@ internal static class MoveKeyCommand
         var keySendTimeline = new KeySendTimeline();
         using var input = new KeyInput(WindowsControlDesktop.PinInputTarget(ready), keySendTimeline);
         var action = new ControlAction(options.Keys, options.HoldMilliseconds);
+        trace?.Begin();
         var callStartedUtc = DateTimeOffset.UtcNow;
         var callClock = Stopwatch.StartNew();
         var result = await new BoundedControlExecutor(input).ExecuteAsync(action, token);
@@ -593,7 +611,9 @@ internal static class MoveKeyCommand
                         await Task.Delay(options.XyzSettleMilliseconds, token);
                         xyzSettleApplied = true;
                     }
-                    var after = await CaptureXyzAsync(options.Pid, startTicks, sha, token);
+                    if (trace is not null) await trace.StopAsync();
+                    var after = session is not null ? await ReadXyzAsync(session, token)
+                        : await CaptureXyzAsync(options.Pid, startTicks, sha, token);
                     xyzFeedback = CompareXyz(before, after);
                 }
                 catch (Exception exception)
@@ -603,6 +623,8 @@ internal static class MoveKeyCommand
                 }
             }
         }
+        if (trace is not null) await trace.StopAsync();
+        var traceReceipt = trace?.Summarize(success, keySendEvents, xyzFeedback);
         PoseFeedback? poseFeedback = null;
         var actorPoseSettleApplied = false;
         if (beforePose is not null)
@@ -673,7 +695,7 @@ internal static class MoveKeyCommand
             turnRateCandidate,
             result.Error,
             keyReleaseFallbacks = input.ReleaseFallbacks
-        });
+        }, traceReceipt);
         return success ? 0 : 2;
     }
 
@@ -709,6 +731,13 @@ internal static class MoveKeyCommand
             pid, startTicks, build, TimeSpan.FromSeconds(1), token);
         await using var session = await WindowsNativeMemorySession.OpenAsync(
             pid, startTicks, build, token);
+        return await ReadXyzAsync(session, token);
+    }
+
+    private static async Task<XyzSample> ReadXyzAsync(
+        IReadOnlyNativeMemorySession session, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
         var started = DateTimeOffset.UtcNow;
         var owned = CurrentBuildPositionCandidateReader.ReadOwned(session);
         var invalidated = await session.RevalidateAsync(token);
@@ -879,14 +908,21 @@ internal static class MoveKeyCommand
         public void Dispose() => pinned.Dispose();
     }
 
-    internal static void Report(bool json, object result)
+    internal static void Report(bool json, object result, MoveKeyXyzTrace.Receipt? trace = null) =>
+        Console.WriteLine(SerializeReceipt(json, result, trace));
+
+    internal static string SerializeReceipt(bool json, object result, MoveKeyXyzTrace.Receipt? trace)
     {
-        var serialized = JsonSerializer.Serialize(result, new JsonSerializerOptions
+        var format = new JsonSerializerOptions
         {
             WriteIndented = !json,
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-        });
-        Console.WriteLine(serialized);
+        };
+        if (trace is null)
+            return JsonSerializer.Serialize(result, format);
+        var receipt = JsonSerializer.SerializeToNode(result, format)!.AsObject();
+        receipt.Add("xyzTrace", JsonSerializer.SerializeToNode(trace, format));
+        return receipt.ToJsonString(format);
     }
 
     internal static async Task<bool> WaitForForegroundAsync(
