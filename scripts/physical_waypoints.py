@@ -747,8 +747,29 @@ def run_facing(adapter, stop, emit=lambda event: None, *, bearing=None, point=No
         return result
 
 
+@dataclass(frozen=True)
+class ArrivalBounds:
+    """Optional position error bounds for replay. Defaults preserve current callers.
+
+    XZ is a radial error relative to the target, Y an absolute error.
+    Both consume the existing acceptance budgets. A separate approach
+    reserve avoids parking on the boundary before the released observation.
+    """
+    horizontal_error: float = 0.
+    height_error: float = 0.
+    approach_reserve: float = 0.
+
+    def __post_init__(self):
+        for value in (self.horizontal_error, self.height_error, self.approach_reserve):
+            if type(value) not in (int, float) or not 0 <= value < .5:
+                raise WaypointError("Arrival errors must be finite, nonnegative and below 0.5")
+        if .30 - self.horizontal_error - self.approach_reserve < .25:
+            raise WaypointError("Arrival bounds leave too little approach radius")
+
+
 def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=True,
-            reservation=None, budget=None, face_waypoints=False, goal_y=None, height_guide=None):
+            reservation=None, budget=None, face_waypoints=False, goal_y=None, height_guide=None,
+            arrival_bounds=ArrivalBounds()):
     """One existing bounded controller, with a fresh feedback read per pulse."""
     def check_stop():
         if stop.is_set():
@@ -757,31 +778,38 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
             budget.check()
 
     actions = []
+    if not isinstance(arrival_bounds, ArrivalBounds):
+        raise WaypointError("Expected arrival bounds")
+    if arrival_bounds.height_error and goal_y is None and height_guide is None:
+        raise WaypointError("Height error requires a known goal or guide height")
     check_stop()
     with (adapter.reserve() if reservation is None else nullcontext(reservation)) as lease:
         start = current = (read_stationary(adapter, stop) if reservation is None else adapter.read())
         goal = Position(finite(goal_x), start.position.y if goal_y is None else finite(goal_y), finite(goal_z))
         # Validate the original translation bounds before any optional turn.
-        controller = WaypointController(adapter.calibrations(start), start.position, goal)
+        controller = WaypointController(adapter.calibrations(start), start.position, goal,
+                                        tolerance=.30 - arrival_bounds.horizontal_error,
+                                        approach_reserve=arrival_bounds.approach_reserve)
         expected_y = goal.y if goal_y is not None else (None if height_guide is None else finite(height_guide))
         if expected_y is not None and abs(start.position.y - expected_y) > controller.max_vertical_drift + 1e-9:
             raise WaypointError("Waypoint height exceeds the segment vertical limit")
         leg_started = time.monotonic()
         turns = []
         target = None
-        if face_waypoints and planar_distance(current.position, goal) > .30:
+        if face_waypoints and planar_distance(current.position, goal) > controller.approach_tolerance:
             target = math.degrees(math.atan2(goal.x-current.position.x, goal.z-current.position.z))
             current, turns = align_heading(adapter, target, current, stop, lease, budget, emit, focus=focus)
 
-        def check_leg_pose(pose):
+        def check_leg_pose(pose, *, released=False):
             # Use the playback corridor for intermediate guides and the tighter
             # continuous arrival tolerance for an actual waypoint height.
-            if expected_y is not None and planar_distance(pose.position, goal) <= controller.tolerance:
-                limit = .5 if goal_y is not None else 1.
+            radius = controller.tolerance if released else controller.approach_tolerance
+            if expected_y is not None and planar_distance(pose.position, goal) <= radius:
+                limit = (.5 if goal_y is not None else 1.) - arrival_bounds.height_error
                 if abs(pose.position.y - expected_y) > limit + 1e-9:
                     raise WaypointError("Waypoint is on a different height; stopped")
             # Each segment owns its planned bearing, even when its pose is refreshed.
-            if face_waypoints and target is None and planar_distance(pose.position, goal) > controller.tolerance:
+            if face_waypoints and target is None and planar_distance(pose.position, goal) > radius:
                 raise WaypointError("Player left the arrival radius without an aligned heading; stopped")
             if target is not None and abs(heading_error(target, pose.bearing)) > 4:
                 raise WaypointError("Facing drifted from the planned heading; stopped")
@@ -815,7 +843,7 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
                 controller.confirm_released_settle(settled.position, current.position)
                 if controller.status != "arrived":
                     raise WaypointError("Player left the arrival radius while settling")
-                check_leg_pose(settled)
+                check_leg_pose(settled, released=True)
                 result = {"status": "arrived", "start": asdict(start.position),
                           "goal": asdict(goal), "position": asdict(settled.position),
                           "acquired":settled.acquired,
@@ -889,7 +917,7 @@ def selected_route_heights(document, indices, selected):
 
 
 def run_route(adapter, points, stop, emit=lambda event: None, *, face_waypoints=False,
-              entry_check=None, goal_heights=None):
+              entry_check=None, goal_heights=None, arrival_bounds=ArrivalBounds()):
     """Follow a bounded route using <=4-unit intermediate targets.
 
     The original controller's six-action, 900-ms, 12-second and corridor limits
@@ -898,6 +926,10 @@ def run_route(adapter, points, stop, emit=lambda event: None, *, face_waypoints=
     """
     points = route_points(points)
     heights = route_heights(goal_heights, len(points))
+    if not isinstance(arrival_bounds, ArrivalBounds):
+        raise WaypointError("Expected arrival bounds")
+    if arrival_bounds.height_error and any(y is None for y in heights):
+        raise WaypointError("Height error requires a known height at every waypoint")
     if stop.is_set():
         raise Stopped("Stopped; no further input")
     with adapter.reserve() as lease:
@@ -949,7 +981,7 @@ def run_route(adapter, points, stop, emit=lambda event: None, *, face_waypoints=
                 segment = run_leg(adapter, sx, sz, stop, progress,
                                   focus=not movement_started, reservation=lease, budget=budget,
                                   face_waypoints=face_waypoints, goal_y=height if index == count else None,
-                                  height_guide=guide)
+                                  height_guide=guide, arrival_bounds=arrival_bounds)
                 segments.append(segment)
                 movement_started = movement_started or segment["pulses"] > 0
             result = dict(segments[-1], name=label, start=asdict(start), goal=asdict(goal),

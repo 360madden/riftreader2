@@ -8,7 +8,7 @@ import time
 import unittest
 
 from scripts.movement_controller import Calibration, MovementHalted, Position
-from scripts.physical_waypoints import Snapshot, Stopped, run_leg, run_route
+from scripts.physical_waypoints import ArrivalBounds, Snapshot, WaypointError, Stopped, run_leg, run_route
 from scripts.waypoint_limits import MAX_ROUTE_DISTANCE
 
 
@@ -111,6 +111,53 @@ print(json.dumps({
         result = run_leg(adapter, 0, 0, threading.Event())
         self.assertEqual(result["status"], "arrived")
         self.assertFalse(adapter.calls)
+
+    def test_approach_reserve_and_released_read_have_separate_limits(self):
+        bounds = ArrivalBounds(horizontal_error=.01, height_error=.020326, approach_reserve=.002)
+        for observed in (.289, .291):
+            adapter = SimulatedRift()
+
+            def move_reading(event):
+                if event["status"] == "moving":
+                    # The pre-release sample is .287 from the goal. Only
+                    # the second observation gets the remaining .002.
+                    adapter.position = Position(.287-observed, 10, 0)
+
+            def check():
+                return run_leg(adapter, .287, 0, threading.Event(), move_reading,
+                               goal_y=10, arrival_bounds=bounds)
+
+            if observed < .29:
+                self.assertAlmostEqual(check()["distance"], observed)
+            else:
+                with self.assertRaisesRegex(WaypointError, "settling"):
+                    check()
+            self.assertFalse(adapter.calls)
+
+        # A first observation just outside the approach disk must move.
+        adapter = SimulatedRift()
+        result = run_route(adapter, [("near", .289, 0)], threading.Event(),
+                           goal_heights=[10], arrival_bounds=bounds)
+        self.assertTrue(adapter.calls)
+        self.assertLessEqual(result[0]["distance"] + bounds.horizontal_error, .30)
+
+    def test_uncertain_height_and_missing_height_fail_before_translation(self):
+        bounds = ArrivalBounds(horizontal_error=.01, height_error=.020326)
+        for heights in ([10.48, 10], [10, None], None):
+            adapter = SimulatedRift()
+            with self.assertRaisesRegex(WaypointError, "height"):
+                run_route(adapter, [("here", 0, 0), ("next", 1, 0)], threading.Event(),
+                          goal_heights=heights, arrival_bounds=bounds)
+            self.assertFalse(adapter.calls)
+
+    def test_arrival_bounds_reject_invalid_or_excessive_budgets(self):
+        for bad in (True, -.001, float("inf"), float("nan"), "0", .5):
+            for key in ("horizontal_error", "height_error", "approach_reserve"):
+                with self.assertRaises(WaypointError):
+                    ArrivalBounds(**{key: bad})
+        with self.assertRaises(WaypointError):
+            ArrivalBounds(horizontal_error=.049, approach_reserve=.002)
+
 
     def test_route_can_focus_first_actual_pulse_after_an_already_reached_point(self):
         adapter = SimulatedRift()

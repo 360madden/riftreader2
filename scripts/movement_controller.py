@@ -155,6 +155,7 @@ class WaypointController:
         goal: Position,
         *,
         tolerance: float = 0.30,
+        approach_reserve: float = 0.0,
         minimum_pulse_ms: int = 20,
         maximum_pulse_ms: int = 150,
         max_goal_actions: int = 6,
@@ -188,6 +189,13 @@ class WaypointController:
         self.minimum_progress = _finite(minimum_progress, "minimum_progress")
         if not 0.25 <= self.tolerance <= 0.35:
             raise MovementError("tolerance must be from 0.25 through 0.35")
+        # Aim inside the acceptance disk before releasing the keys. Reserve
+        # applies only to approach. The second read still has to satisfy the
+        # configured tolerance and the independent stationarity check.
+        reserve = _finite(approach_reserve, "approach_reserve")
+        self.approach_tolerance = self.tolerance - reserve
+        if reserve < 0 or self.approach_tolerance < .25:
+            raise MovementError("approach reserve must preserve a radius of at least 0.25")
         if (type(minimum_pulse_ms) is not int or type(maximum_pulse_ms) is not int
                 or not 20 <= minimum_pulse_ms <= maximum_pulse_ms <= 150):
             raise MovementError("pulse bounds must be integers within 20 through 150 ms")
@@ -263,7 +271,7 @@ class WaypointController:
         if planar_distance(prior, settle) > .05:
             raise MovementError("released settle was not planar-stationary")
         self.current = settle
-        self._note_arrival(self.current)
+        self._note_arrival(self.current, released=True)
 
     def _cross_track(self, position: Position) -> float:
         goal_x, goal_z = self.goal.x - self.start.x, self.goal.z - self.start.z
@@ -273,8 +281,9 @@ class WaypointController:
         point_x, point_z = position.x - self.start.x, position.z - self.start.z
         return abs(goal_x * point_z - goal_z * point_x) / length
 
-    def _note_arrival(self, position: Position) -> None:
-        if planar_distance(position, self.goal) <= self.tolerance:
+    def _note_arrival(self, position: Position, *, released=False) -> None:
+        limit = self.tolerance if released else self.approach_tolerance
+        if planar_distance(position, self.goal) <= limit:
             self.arrival_confirmations += 1
             self.status = "arrived" if self.arrival_confirmations >= 2 else "confirming-arrival"
         else:
@@ -300,7 +309,7 @@ class WaypointController:
             return None
         self.current = self._check_observation(position, elapsed_seconds)
         distance = planar_distance(self.current, self.goal)
-        if distance <= self.tolerance:
+        if distance <= self.approach_tolerance:
             # A decision call is not evidence of a new observation.  Only
             # record_feedback/observe may advance arrival confirmations.
             self.status = "confirming-arrival"
