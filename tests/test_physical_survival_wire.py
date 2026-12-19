@@ -54,22 +54,23 @@ class Region:
 
 class Bands(Region):
     """Sparse map. All slots are readable, but only the middle starts populated."""
+    width = scanner.BAND
 
     def __init__(self):
         super().__init__()
-        self.slots = {START+i*scanner.BAND: bytearray(len(self.data)) for i in range(-1, 3)}
+        self.slots = {START+i*self.width: bytearray(len(self.data)) for i in range(-1, 3)}
         self.slots[START] = self.data
 
     def readable_private_regions(self):
         return [(key, key+len(data)) for key, data in self.slots.items()]
 
     def read(self, address, length):
-        base = address//scanner.BAND*scanner.BAND
+        base = address//self.width*self.width
         self.data = self.slots[base]
         return super().read(address-base+START, length)
 
     def publish(self, band, raw):
-        self.data = self.slots[START+band*scanner.BAND]
+        self.data = self.slots[START+band*self.width]
         self.place(raw)
 
 
@@ -288,6 +289,68 @@ class WireTests(unittest.TestCase):
             region.publish(i, sample())
         with self.assertRaisesRegex(ValueError, "scope-budget-exceeded"), self.consumer():
             self.fail("unbounded layout")
+
+    def test_compact_slots_watch_all_five_allocations_and_never_slide(self):
+        class Compact(Bands):
+            width = 8*scanner.MIB
+        region = self.open.return_value = Compact()
+        for i in range(3, 13):
+            region.slots[START+i*region.width] = bytearray(len(region.data))
+        # Eight half-bands spread over six full ones.
+        occupied = [0, 1, 4, 6, 7, 8, 9, 10]
+        for i in occupied:
+            region.publish(i, sample())
+        with scanner.SurvivalWire(TARGET, NONCE, PLAYER, compact=True) as reader:
+            self.assertEqual(reader.scope["bandBytes"], region.width)
+            self.assertEqual(reader.scope["mode"], "compact")
+            self.assertEqual(reader.scope["readableBands"], 8)
+            self.assertEqual(reader.scope["bytesPerScan"], 16*CHUNK)
+            self.assertEqual(reader.snapshot()["acquisition"]["matchingBands"], 8)
+            for n, i in enumerate(occupied, 1):
+                region.publish(i, sample(10+n, 40+n*.2))
+                self.advance(.2)
+                self.assertEqual(reader.snapshot()["sequence"], 10+n)
+                self.assertIsNone(reader.coverage_sha256)
+            region.publish(2, sample(19, 41.8))
+            region.publish(0, sample(20, 42.))
+            with self.assertRaisesRegex(ValueError, "sequence-gap"):
+                reader.snapshot()
+        region.closed = False
+        with self.assertRaisesRegex(ValueError, "ambiguous-scope"), \
+                scanner.SurvivalWire(TARGET, NONCE, PLAYER, compact=True):
+            self.fail("nine populated slots must never be pruned")
+
+    def test_compact_admission_keeps_byte_budget_and_has_no_hint_or_explicit_address(self):
+        for options in (dict(compact=1), dict(compact=True, start_address=f"0x{START:X}"),
+                        dict(compact=True, coverage_sha256="A"*64)):
+            with self.assertRaises(ValueError):
+                scanner.SurvivalWire(TARGET, NONCE, PLAYER, **options)
+        region = self.open.return_value = Bands()
+        for i in range(3, 6):
+            region.slots[START+i*scanner.BAND] = bytearray(len(region.data))
+        for i in range(1, 6):
+            region.publish(i, sample())
+        with patch.object(region, "readable_private_regions", side_effect=[
+                region.readable_private_regions(), [(0x10000, START+7*scanner.BAND)]]):
+            with scanner.SurvivalWire(TARGET, NONCE, PLAYER, compact=True) as reader:
+                self.assertEqual(reader.scope["discoveredBands"], 6)
+                self.assertEqual(reader.scope["readableBands"], 8)
+                self.assertEqual(reader.scope["bytesPerScan"], scanner.MAX_SCOPE)
+                self.assertTrue(all(any(a <= k < b for a, b in reader._spans)
+                                    for k in range(START, START+6*scanner.BAND, scanner.BAND)))
+
+    def test_compact_frame_straddling_a_boundary_needs_both_slots(self):
+        b = scanner.COMPACT_BAND
+        match = (10*b-20, 80)
+        self.assertIn(10, scanner._compact_slots({9}, [match]))
+        with self.assertRaisesRegex(ValueError, "scope-budget-exceeded"):
+            scanner._compact_slots(set(range(2, 10)), [match])
+        region = self.open.return_value = Bands()
+        with patch.object(region, "readable_private_regions", side_effect=[
+                region.readable_private_regions(), [(START, START+CHUNK)]]):
+            with self.assertRaisesRegex(ValueError, "lost-discovery-frame"), \
+                    scanner.SurvivalWire(TARGET, NONCE, PLAYER, compact=True):
+                self.fail("truncated validated frame")
 
     def test_identical_generation_copies_count_all_matching_bands(self):
         region = self.open.return_value = Bands()

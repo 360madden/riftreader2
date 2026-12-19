@@ -46,7 +46,8 @@ class ReplayTests(unittest.TestCase):
         self.doc["actions"].append(dict(sequence=self.source.sequence,
                                         now=self.source.clock+dt, **decision))
 
-    def push(self, *, attack=False, hit=False, tail=False, pending_loss=False, avoidance=None):
+    def push(self, *, attack=False, hit=False, tail=False, pending_loss=False, avoidance=None,
+             quiet_history=False):
         s = self.source
         s.clock += .25
         s.sequence += 1
@@ -55,8 +56,8 @@ class ReplayTests(unittest.TestCase):
             self.doc["hazardous"] = True
             s.attacks.append((data.A, t-.1))
         f = data.sample(s.sequence, t, attacks=s.attacks)
-        f["player"].update(combat=bool(s.attacks) and not pending_loss, power=40)
-        if s.attacks:
+        f["player"].update(combat=bool(s.attacks) and not pending_loss and not quiet_history, power=40)
+        if s.attacks and not quiet_history:
             f["combatLatch"].update(playerCombat=True, engagementSequence=1,
                                      lastEngagementClock=s.attacks[0][1])
         if hit:
@@ -91,7 +92,8 @@ class ReplayTests(unittest.TestCase):
         if hit:
             self.doc["hit"] = s.w.hits(s.marker, ability_id=s.ability, allow_sparse=True)
         self.log(s.p.update(report, f, now=t, started_at=t-.02, sampled_at=t, hit=self.doc["hit"],
-                            preflight_pending=pending_loss))
+                            preflight_pending=pending_loss,
+                            awaiting_release=not pending_loss and s.p.action == "release-motion"))
 
     def encounter(self, *, simultaneous=False):
         self.push(attack=True)
@@ -146,6 +148,17 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue(r["hazards"][-1]["precedingLowerLevelHostileNpcDamage"])
         self.assertFalse(r["hazards"][-1]["latestLowerLevelHostileNpcDamage"])
         self.assertFalse(r["strikeReleased"] or r["hitCandidate"])
+
+    def test_recent_history_blocks_movement_without_new_attack_authority(self):
+        self.rows.clear()
+        self.doc["actions"].clear()
+        self.source.sparse_setup()
+        self.push(attack=True, quiet_history=True)
+        self.push(quiet_history=True)
+        r = self.result()
+        self.assertTrue(r["anyRecordedHazard"])
+        self.assertEqual((len(r["hazards"]), r["incoming"], r["distinctLowerLevelNpcAttackers"]), (1, 0, 0))
+        self.assertFalse(r["strikeReleased"] or r["preflights"])
 
     def test_hazard_on_unconsumed_tail_cannot_be_erased(self):
         self.push(attack=True, tail=True)
@@ -372,6 +385,26 @@ class ReplayTests(unittest.TestCase):
         scope.update(changes)
         for row in self.rows:
             row["acquisition"]["scope"] = scope.copy()
+
+    def test_compact_coverage_checks_count_budget_and_excludes_prior_hints(self):
+        def compact(**changes):
+            scope = dict(mode="compact", discoveredBands=7, readableBands=8, adjacentBands=1,
+                         discoveryExhausted=True, spanCount=2, bandBytes=8*1024*1024,
+                         bytesPerScan=replay.source.MAX_SCOPE)
+            scope.update(changes)
+            for row in self.rows:
+                row["acquisition"]["scope"] = scope.copy()
+        compact()
+        self.assertIsNone(self.result()["coverageSha256"])
+        with self.assertRaises(ValueError):
+            replay.replay(self.root, expected_coverage_sha256="AF"*32)
+        for change in (dict(coverageSha256="AF"*32), dict(spanCount=0), dict(adjacentBands=2),
+                       dict(readableBands=9, adjacentBands=2), dict(discoveredBands=9),
+                       dict(bytesPerScan=3), dict(bytesPerScan=replay.source.MAX_SCOPE+1),
+                       dict(bandBytes=replay.source.BAND), dict(discoveryExhausted=1)):
+            compact(**change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.result()
 
     def test_rediscovered_stage_with_optional_independent_pin(self):
         self.stage()

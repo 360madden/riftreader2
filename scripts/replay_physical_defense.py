@@ -20,7 +20,7 @@ if __package__ in (None, ""):
 from scripts import physical_defense_window as window
 from scripts import physical_survival_wire as source
 from scripts import survival_live as live
-from scripts.physical_combat_watch import CombatWatch, WINDOW, _unit, sparse_observation
+from scripts.physical_combat_watch import CombatWatch, WINDOW, _unit, recent_baseline_attack, sparse_observation
 from scripts.waypoint_defense import WaypointDefense, incoming_damage, _json, _ready
 from scripts.waypoint_motion_interlock import validate_release, validate_withheld
 
@@ -76,6 +76,16 @@ def _coverage(scope, expected):
     mode = scope["mode"]
     seeds, bands = scope["discoveredBands"], scope["readableBands"]
     size = scope["bytesPerScan"]
+    if mode == "compact":
+        check(set(scope) == {"mode", "bandBytes", "discoveredBands", "discoveryExhausted",
+                             "readableBands", "adjacentBands", "spanCount", "bytesPerScan"}
+              and expected is None and type(scope["discoveryExhausted"]) is bool
+              and integer(scope["bandBytes"], source.COMPACT_BAND, source.COMPACT_BAND)
+              and integer(seeds, 1, 8) and integer(bands, seeds, 8)
+              and integer(size, 1, min(source.MAX_SCOPE, bands*source.COMPACT_BAND))
+              and integer(scope["adjacentBands"], 0, 7) and scope["adjacentBands"] == bands-seeds
+              and integer(scope["spanCount"], 1, min(1024, size)), "invalid-compact-scope")
+        return None
     check(mode in ("discovered", "rediscovered") and integer(scope["bandBytes"], source.BAND, source.BAND)
           and integer(seeds, 1, 4) and integer(bands, seeds, 4 if mode == "rediscovered" else 3*seeds)
           and integer(size, 1, min(source.MAX_SCOPE, bands*source.BAND)), "invalid-scan-scope")
@@ -128,7 +138,7 @@ def packets(rows, target, player, session, *, expected_coverage_sha256=None):
               and integer(info["scans"], 1, 32) and integer(info["matchingGenerations"], 1, source.MAX_MARKERS)
               and _json(scope) == _json(rows[0]["acquisition"]["scope"])
               and integer(info["matchingBands"], 1, scope["readableBands"])
-              and (scope["mode"] != "rediscovered" or scope["bytesPerScan"] >= len(wire)), "bad-acquisition")
+              and (scope["mode"] == "discovered" or scope["bytesPerScan"] >= len(wire)), "bad-acquisition")
         low, high = end-round(b*T), begin-round(a*T)
         lower, upper = (max(lower, low), min(upper, high)) if i else (low, high)
         check(lower-upper <= SLACK, "inconsistent-utc-clock")
@@ -140,7 +150,7 @@ def packets(rows, target, player, session, *, expected_coverage_sha256=None):
                   and abs((b-rows[0]["sampledAt"])-(f["frameTime"]-rows[0]["frameTime"])) <= source.MAX_SKEW,
                   "acquisition-gap")
         last = end
-        if r["alert"] or r["combat"] or r["health"] < r["healthMax"]:
+        if r["alert"] or recent_baseline_attack(r) or r["combat"] or r["health"] < r["healthMax"]:
             pair = incoming_damage(f, r)
             if pair is not None:
                 _, attack = pair

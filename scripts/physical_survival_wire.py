@@ -26,6 +26,7 @@ from scripts.summarize_native_vitals_burst import BUILD_1182
 MARKER = live.MARKER + b"{"
 MIB = 1024 * 1024
 BAND = 16*MIB
+COMPACT_BAND = 8*MIB
 MAX_SCOPE = 64*MIB
 MAX_LAYOUT_BANDS = locator.MAX_SCAN_BYTES//BAND
 MAX_SECONDS = .60
@@ -79,7 +80,32 @@ def _matching_envelopes(seeds, target, nonce, player, hint):
                 yield slots
 
 
-def _locations(reader, nonce, player, start_address, *, metrics=None, target=None, hint=None, discovered=None):
+def _compact_slots(seeds, matches):
+    """Fix the full set of observed 8 MiB bands before the first sample.
+
+    Preserve even a rare publisher and the end of a boundary-spanning
+    frame. Use spare slots only for the nearest adjacent boundaries.
+    """
+    slots = set(seeds)
+    distances = {}
+    for address, length in matches:
+        first, offset = divmod(address, COMPACT_BAND)
+        last, end = divmod(address+length-1, COMPACT_BAND)
+        slots.add(last)
+        for band, gap in ((first-1, offset), (last+1, COMPACT_BAND-end-1)):
+            if 0 <= band < locator.MAX_ADDR//COMPACT_BAND and band not in slots:
+                distances[band] = min(gap, distances.get(band, COMPACT_BAND))
+    limit = MAX_SCOPE//COMPACT_BAND
+    _require(len(slots) <= limit, "scope-budget-exceeded")
+    for band in sorted(distances, key=lambda k: (distances[k], k)):
+        if len(slots) == limit:
+            break
+        slots.add(band)
+    return sorted(slots)
+
+
+def _locations(reader, nonce, player, start_address, *, metrics=None, target=None, hint=None,
+               discovered=None, compact=False):
     if metrics is None:
         metrics = {}
     if start_address is not None:
@@ -87,26 +113,40 @@ def _locations(reader, nonce, player, start_address, *, metrics=None, target=Non
         return [(start_address, start_address + MAX_SCOPE)]
 
     # Discovery supplies address candidates only. Discard the survey data.
+    matches = []
+    band_bytes = COMPACT_BAND if compact else BAND
+    limit = MAX_SCOPE//band_bytes
+
     def validate_at(address):
         if address + live.MAX_FRAME_BYTES >= locator.MAX_ADDR:
             return False
         raw = reader.read(address, live.MAX_FRAME_BYTES)
-        return raw.startswith(MARKER) and _decode(raw, nonce, player) is not None
+        match = _decode(raw, nonce, player) if raw.startswith(MARKER) else None
+        if match is None:
+            return False
+        if compact:
+            matches.append((address, len(match[0])))
+        return True
 
-    survey = locator.discover(reader, marker=MARKER, scan_bytes=BAND, validate_at=validate_at)
+    survey = locator.discover(reader, marker=MARKER, scan_bytes=band_bytes,
+                              max_scopes=limit, validate_at=validate_at)
     count = survey["candidateScopeCount"]
-    metrics.update(mode="discovered", discoveredBands=count, bandBytes=BAND,
+    metrics.update(mode="compact" if compact else "discovered", discoveredBands=count, bandBytes=band_bytes,
                    discoveryExhausted=survey["searchExhausted"])
-    _require(0 < count <= 4, "missing-or-ambiguous-scope")
-    seeds = {zone.canonical_address(value)//BAND for value in survey["candidateStartAddresses"]}
+    _require(0 < count <= limit, "missing-or-ambiguous-scope")
+    seeds = {zone.canonical_address(value)//band_bytes for value in survey["candidateStartAddresses"]}
     _require(len(seeds) == count, "missing-or-ambiguous-scope")
-    _require(max(seeds)-min(seeds) < MAX_LAYOUT_BANDS, "scope-budget-exceeded")
+    _require(max(seeds)-min(seeds) < locator.MAX_SCAN_BYTES//band_bytes, "scope-budget-exceeded")
     if discovered is not None:
         discovered.update(seeds)
 
     # Lua may place the next generation across a band boundary even when
     # discovery found no retained frame there. Never grow the window again.
-    if hint is None and count == 4 and max(seeds)-min(seeds) > 3:
+    if compact:
+        _require(hint is None and seeds == {a//band_bytes for a, _ in matches}
+                 and not survey["shortReads"], "incomplete-compact-survey")
+        bands = _compact_slots(seeds, matches)
+    elif hint is None and count == 4 and max(seeds)-min(seeds) > 3:
         # All four slots were positively observed at discovery. Spare budget
         # is zero. A generation in the fifth slot must still stop this stream.
         bands = sorted(seeds)
@@ -129,7 +169,7 @@ def _locations(reader, nonce, player, start_address, *, metrics=None, target=Non
                  "invalid-region")
         last = right
         for band in bands:
-            begin, end = max(band*BAND, left), min((band+1)*BAND, right)
+            begin, end = max(band*band_bytes, left), min((band+1)*band_bytes, right)
             if begin < end:
                 covered.add(band)
                 if spans and spans[-1][1] == begin:
@@ -138,7 +178,7 @@ def _locations(reader, nonce, player, start_address, *, metrics=None, target=Non
                     spans.append((begin, end))
     total = sum(end-begin for begin, end in spans)
     width = (max(seeds)-min(seeds)+1)*BAND
-    if total > MAX_SCOPE and count >= 3 and width <= MAX_SCOPE:
+    if not compact and total > MAX_SCOPE and count >= 3 and width <= MAX_SCOPE:
         # Long-lived bindings can span four bands even with no retained
         # generation in one interior band. Keep the entire envelope, including
         # the interior, and divide any spare budget between adjoining edges.
@@ -154,11 +194,14 @@ def _locations(reader, nonce, player, start_address, *, metrics=None, target=Non
     metrics.update(readableBands=len(covered), adjacentBands=len(covered-seeds),
                    spanCount=len(spans), bytesPerScan=total)
     _require(seeds <= covered and 0 < len(spans) <= 1024, "invalid-discovered-scope")
+    if compact:
+        _require(all(any(a <= addr and addr+length <= b for a, b in spans) for addr, length in matches),
+                 "lost-discovery-frame")
     _require(total <= MAX_SCOPE, "scope-budget-exceeded")
     return spans
 
 
-def _scan(reader, spans, nonce, player, deadline, *, metrics=None):
+def _scan(reader, spans, nonce, player, deadline, *, metrics=None, band_bytes=BAND):
     generations = {}
     matching_bands = set()
     epoch = None
@@ -195,7 +238,7 @@ def _scan(reader, spans, nonce, player, deadline, *, metrics=None):
                 seq = frame["sequence"]
                 _require(seq not in generations or generations[seq][0] == wire,
                          "conflicting-generation")
-                matching_bands.add(location//BAND)
+                matching_bands.add(location//band_bytes)
                 generations[seq] = wire, decoded, location
             tail = block[-(len(MARKER)-1):]
     _require(generations, "matching-frame-unavailable")
@@ -208,7 +251,7 @@ class SurvivalWire:
     """Retain one read-only process handle. Failed reads invalidate the session."""
 
     def __init__(self, target, session_id, player_id, start_address=None, *, coverage_sha256=None,
-                 local_1182=False):
+                 local_1182=False, compact=False):
         _require(isinstance(target, dict)
                  and physical_rift.valid_host_name(target.get("hostName"))
                  and physical_rift.is_local_host(target["hostName"])
@@ -231,6 +274,9 @@ class SurvivalWire:
         _require(coverage_sha256 is None or start_address is None and type(coverage_sha256) is str
                  and len(coverage_sha256) == 64 and all(c in "0123456789ABCDEF" for c in coverage_sha256),
                  "invalid-coverage-hint")
+        _require(type(compact) is bool and (not compact or start_address is None and coverage_sha256 is None),
+                 "invalid-compact-option")
+        self._compact = compact
         self._hint, self._observed_bands, self._discovered_bands = coverage_sha256, set(), set()
         self._start_address = zone.canonical_address(start_address) if start_address is not None else None
         _require(self._start_address is None or self._start_address + MAX_SCOPE < locator.MAX_ADDR,
@@ -251,7 +297,7 @@ class SurvivalWire:
     def coverage_sha256(self):
         """Identify a four-band range visited by advancing generations in this binding."""
         seen = self._observed_bands
-        if not self._active or self._start_address is not None or self._count < 3 or not seen:
+        if self._compact or not self._active or self._start_address is not None or self._count < 3 or not seen:
             return None
         width = max(seen)-min(seen)
         if len(seen) == 4 and 3 < width < MAX_LAYOUT_BANDS and self._discovered_bands <= seen:
@@ -281,7 +327,7 @@ class SurvivalWire:
             self._pin()
             self._spans = _locations(self._reader, self._session, self._player, self._start_address,
                                      metrics=self._scope, target=self._target, hint=self._hint,
-                                     discovered=self._discovered_bands)
+                                     discovered=self._discovered_bands, compact=self._compact)
             self._stack = stack.pop_all()
         self._active = True
         return self
@@ -308,7 +354,7 @@ class SurvivalWire:
         metrics = {}
         for attempt in range(1, 33):
             candidates = _scan(self._reader, self._spans, self._session, self._player, deadline,
-                               metrics=metrics)
+                               metrics=metrics, band_bytes=COMPACT_BAND if self._compact else BAND)
             seq = max(candidates)
             wire, decoded, addr = candidates[seq]
             frame = decoded["frame"]
@@ -340,7 +386,7 @@ class SurvivalWire:
             skew = (finished - self._first_host) - (clock - self._first_clock)
             _require(abs(skew) <= MAX_SKEW, "relative-clock-drift")
         self._previous = epoch, seq, clock, wire
-        if previous is not None:
+        if previous is not None and not self._compact:
             self._observed_bands.add(addr//BAND)
         self._last_end = tick(completed)
         self._last_host = finished
@@ -369,6 +415,8 @@ def main(argv=None):
     parser.add_argument("--player-id", required=True)
     parser.add_argument("--start-address", help="Explicit 64 MiB window. Otherwise use bounded discovery.")
     parser.add_argument("--coverage-sha256", help="A four-band hint from advancing frames on this binding")
+    parser.add_argument("--compact-coverage", action="store_true",
+                        help="Discover up to eight fixed 8 MiB bands with no saved scope hint")
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--survey-coverage", action="store_true",
                         help="Read up to 256 consecutive frames to observe a stable four-band layout")
@@ -389,7 +437,7 @@ def main(argv=None):
             _require(len(raw) <= 128, "invalid-session-file")
             session = raw.decode("ascii").strip()
         consumer = SurvivalWire(target, session, args.player_id, args.start_address,
-                                coverage_sha256=args.coverage_sha256)
+                                coverage_sha256=args.coverage_sha256, compact=args.compact_coverage)
         with consumer:
             for _ in range(args.samples):
                 report = consumer.snapshot()

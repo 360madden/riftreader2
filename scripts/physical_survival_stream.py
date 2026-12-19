@@ -26,7 +26,7 @@ import threading
 import time
 
 from scripts.physical_combat_watch import (
-    CombatWatch, SWEEP_NAME, WINDOW, _ability, _identity, sparse_observation,
+    CombatWatch, SWEEP_NAME, WINDOW, _ability, _identity, recent_baseline_attack, sparse_observation,
 )
 from scripts.physical_survival_wire import SurvivalWire, MAX_SECONDS, MAX_SKEW
 
@@ -76,11 +76,12 @@ def _valid(value):
 
 class SurvivalStream:
     def __init__(self, target, session_id, player_id, start_address=None, *,
-                 on_hazard=None, on_failure=None, allow_sparse=False, coverage_sha256=None, local_1182=False):
+                 on_hazard=None, on_failure=None, allow_sparse=False, coverage_sha256=None,
+                 local_1182=False, compact=False):
         _require(type(allow_sparse) is bool, "invalid-sparse-option")
         self._allow_sparse = allow_sparse
         self._reader = SurvivalWire(target, session_id, player_id, start_address,
-                                    coverage_sha256=coverage_sha256, local_1182=local_1182)
+                                    coverage_sha256=coverage_sha256, local_1182=local_1182, compact=compact)
         self._watch = CombatWatch(target, session_id, player_id)
         # Replay delivered generations independently, so a receipt arriving
         # after later samples cannot move the caller's hit boundary forward.
@@ -170,7 +171,8 @@ class SurvivalStream:
                 with self._condition:
                     self._rows.append(row)
                     self._validate(row)
-                    alert = not self._alerted and (report["alert"] or report["combat"]
+                    alert = not self._alerted and (report["alert"] or recent_baseline_attack(report)
+                                                   or report["combat"]
                                                    or report["health"] < report["healthMax"])
                     if alert:
                         self._alerted = True
