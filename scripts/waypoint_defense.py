@@ -174,19 +174,26 @@ class WaypointDefense:
             return self._decision("halt", str(exc)[:160])
 
     def update(self, report, frame, *, sampled_at, now, started_at=None, stop=False,
-               native=None, hit=None, utc_now=None, preflight_pending=False):
+               native=None, hit=None, utc_now=None, preflight_pending=False, awaiting_release=False):
         """Feed all generations in order, including those read during native calls.
 
+        Use awaiting_release=True while waiting for movement to stop. New damage
+        can become the trigger until the native readiness request is actually sent.
         Drain pending ready-check rows with preflight_pending=True before released().
         Check stream.require_current(row) before dispatch. After a press, call
         receipt() and stream.mark_release() with the same verified completion
         time before consuming queued rows. Supply their original read boundaries.
         """
         return self._step(now, stop, self._update, report, frame, sampled_at, started_at,
-                          native, hit, utc_now, preflight_pending)
+                          native, hit, utc_now, preflight_pending, awaiting_release)
 
-    def _update(self, report, frame, sampled, started, native, hit, utc, pending):
-        if pending is True:
+    def _update(self, report, frame, sampled, started, native, hit, utc, pending, releasing):
+        _require(type(releasing) is bool and type(pending) is bool, "invalid-handoff")
+        if releasing:
+            _require(not pending and self.action == "release-motion" and not self._released
+                     and self._pending_at is None and native is None and hit is None,
+                     "unexpected-release-frame")
+        elif pending:
             _require(self.action in ("release-motion", "preflight") and native is None
                      and hit is None, "unexpected-preflight-frame")
             if self._pending_at is None:
@@ -195,7 +202,7 @@ class WaypointDefense:
             _require(pending is False and self._pending_at is None
                      and self.action not in ("strike", "release-motion"), "missing-receipt")
         _require(_number(sampled, 0, self._now) and self._now-sampled <= MAX_AGE, "expired-frame")
-        if started is not None or self.action == "wait-hit" or pending:
+        if started is not None or self.action == "wait-hit" or pending or releasing:
             _require(_number(started, self._sample or 0, sampled)
                      and sampled-started <= MAX_AGE, "invalid-read-window")
         # Recompute from the decoded source, never trust standalone alert/hit flags.
@@ -246,12 +253,12 @@ class WaypointDefense:
             elif not pending:
                 self._attack = (sampled, last["clock"], report["attackSequence"], clock-last["clock"],
                                 deepcopy(last))
-        if pending:
+        if pending or releasing:
             # Never refresh the original trigger or make a second decision
             # while awaiting independent native evidence for that trigger.
             if not report["combat"]:
                 self._attack = None
-            return self._decision(self.action, "awaiting-ready-receipt")
+            return self._decision(self.action, "awaiting-motion-release" if releasing else "awaiting-ready-receipt")
         if self._start is None:
             if not report["alert"] and not report["combat"] and report["health"] == self.maximum:
                 return self._decision("watch", "passive-observation" if self._sparse else "no-new-threat")
@@ -271,6 +278,11 @@ class WaypointDefense:
         if native is not None:
             return self._preflight(native, utc)
         return self._consider(preflight=False)
+
+    @property
+    def directed_attack(self):
+        """Presence of a trigger only. Its age, ability and native state still need checking."""
+        return self._attack is not None and self._report["combat"] is True
 
     def released(self, receipt, *, now, stop=False, utc_now=None):
         """Consume a ready defend-4 observation after the external motion release."""

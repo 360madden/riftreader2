@@ -1,0 +1,475 @@
+"""One supervised build 1182 defense window on a pinned local RIFT player.
+
+The native child checks a fresh player bracket for every request. The Python
+owner retains the physical reservation and consumes all addon updates in order.
+Monitoring is read-only by default. A live window never starts another window.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack
+import ctypes
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import queue
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts import physical_rift, physical_waypoints as wp
+from scripts.continuous_move import _create_stop, _owner_start_ticks
+from scripts.nav_physical_reservation import PhysicalClientReservation
+from scripts.observe_gpu import capture_gpu
+from scripts.observe_physical import _plain_path
+from scripts.physical_reservation_preflight import selected_identity
+from scripts.physical_survival_stream import SurvivalStream
+from scripts.physical_turn_visual_pair import read_frame
+from scripts.survival_live import _strict_object
+from scripts.waypoint_defense import WaypointDefense, _ready
+
+TICKS_PER_SECOND = 10_000_000
+DOTNET_EPOCH = 621355968000000000
+MAX_REVIEW = 30
+MAX_PULSE = .150
+
+
+class DefenseError(ValueError):
+    pass
+
+
+def _check(value, reason):
+    if not value:
+        raise DefenseError(reason)
+
+
+def utc_ticks():
+    return time.time_ns() // 100 + DOTNET_EPOCH
+
+
+def last_input():
+    state = (ctypes.c_uint32 * 2)(8, 0)
+    _check(ctypes.windll.user32.GetLastInputInfo(ctypes.byref(state)), "last-input-unavailable")
+    return state[1]
+
+
+def _load(file):
+    _plain_path(file)
+    _check(file.stat().st_size <= 1048576, "oversized-input")
+    return json.loads(file.read_bytes(), object_pairs_hook=_strict_object)
+
+
+def _review_metadata(proof, row, target, digest, now, tick):
+    expected = (target["processId"], int(target["processStartUtcTicks"]),
+                target["executableSha256"].upper(), target["hwnd"])
+    for name in ("targetBefore", "targetAfter"):
+        pin = proof[name]
+        _check((pin["pid"], pin["startTicks"], pin["sha256"].upper(), pin["hwnd"]) == expected
+               and pin["foreground"] is True and pin["isCloaked"] is False, "review-target")
+    _check(row["target"] == target and proof["requestedBackend"] == "wgc"
+           and proof["machine"] == target["hostName"]
+           and row["imageSha256"].upper() == digest.upper() == proof["imageSha256"].upper()
+           and row["status"] == "verified-awaiting-visual-review"
+           and row["inputTick"] == tick and type(tick) is int and 0 <= tick < 2**32,
+           "review-intervention-or-mismatch")
+    start, remainder = physical_rift._utc_tick_order_key(proof["capturedStartedAtUtc"])
+    delta = start - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    captured = DOTNET_EPOCH + (delta.days*86400 + delta.seconds)*TICKS_PER_SECOND + delta.microseconds*10 + remainder
+    _check(type(row["reviewTicks"]) is int and target["hwnd"] > 0
+           and expected[1] < row["reviewTicks"] <= captured <= now
+           and now-row["reviewTicks"] <= MAX_REVIEW*TICKS_PER_SECOND, "expired-review")
+
+
+def verified_review(directory, target, digest):
+    image = directory / "image.png"
+    _plain_path(image)
+    proof, _, actual = read_frame(image, directory / "image.png.json")
+    _check(actual.upper() == digest.upper(), "unreviewed-image")
+    row = _load(directory / "review.json")
+    _review_metadata(proof, row, target, digest, utc_ticks(), last_input())
+    return row
+
+
+def capture_review(directory, target):
+    """Read only. Do not restore the game, request focus or approve the result."""
+    before = last_input()
+    started = utc_ticks()
+    result = capture_gpu(target["hostName"], directory, physical_pid=target["processId"])
+    _check(result.get("status") == "verified-awaiting-visual-review", result.get("reason", "capture-failed"))
+    result.update(inputTick=before, reviewTicks=started)
+    proof = _load(directory / "image.png.json")
+    _review_metadata(proof, result, target, result["imageSha256"], utc_ticks(), last_input())
+    with (directory / "review.json").open("x", encoding="utf-8") as out:
+        json.dump(result, out, allow_nan=False)
+    return result
+
+
+class StopSignal(threading.Event):
+    """Owner STOP revokes both inputs. A hazard revokes movement separately."""
+    def __init__(self, root):
+        super().__init__()
+        self.stop_file = root / "owner.stop"
+        self.movement_file = root / "motion.stop"
+
+    def release_motion(self, *_):
+        _create_stop(self.movement_file)
+
+    def set(self, *_):
+        super().set()
+        try:
+            _create_stop(self.stop_file)
+        finally:
+            self.release_motion()
+
+
+def _same_receipt(r, target, key, maximum, review, tick, owner, stop_file, *, operation, sent, now):
+    t = r["target"]
+    identity = (t["machineName"], t["processId"], t["processStartUtcTicks"],
+                t["executableSha256"].upper(), int(t["windowHandle"], 16), t["executablePath"].casefold())
+    expected = (target["hostName"], target["processId"], int(target["processStartUtcTicks"]),
+                target["executableSha256"].upper(), target["hwnd"], target["executablePath"].casefold())
+    _check(identity == expected and t["isForeground"] is True and r["playerKey"] == str(key)
+           and r["owner"] == {"processId": owner[0], "processStartUtcTicks": owner[1]}
+           and r["stopFile"] == str(stop_file) and r["operation"] == operation
+           and r["reviewTicks"] == review["reviewTicks"] and r["reviewedInputTick"] == tick,
+           "foreign-defense-receipt")
+    _check(r["status"] == ("completed" if sent else "ready") and r["reason"] is None
+           and r["inputSent"] is sent and r["keyDownInserted"] is sent
+           and r["releaseSucceeded"] is True and r["desktopInputsDown"] == []
+           and r["responseVerified"] is False and r["holdMilliseconds"] == 40, "unconfirmed-release")
+    sampled = physical_rift._utc_tick_order_key(r["sampledAtUtc"])[0]
+    _check(0 <= (now-sampled).total_seconds() <= .6, "stale-native")
+    _check(r["maximumHealth"] == maximum and type(r["health"]) is int
+           and 0 < r["health"] <= maximum, "invalid-health")
+    if operation == "idle-check":
+        _check(not sent and r["selectedTargetKeyBefore"] == "0" and r["combat"] is False
+               and r["health"] == maximum, "not-idle")
+    else:
+        _check(operation == "defend-4" and r["combat"] is True, "not-in-combat")
+    if sent:
+        down, up = (physical_rift._utc_tick_order_key(r[k])[0] for k in ("insertedAtUtc", "releasedAtUtc"))
+        _check(sampled <= down < up <= now and (up-down).total_seconds() <= MAX_PULSE
+               and type(r["releasedInputTick"]) is int and r["releaseFallback"] == "not-needed-foreground",
+               "unconfirmed-strike-timing")
+
+
+class _NativeWindow:
+    def __init__(self, reader, target, key, maximum, review, stop, defend):
+        self.target, self.key, self.maximum = target, key, maximum
+        self.review, self.stop = review, stop
+        self.owner = (os.getpid(), _owner_start_ticks())
+        self.tick = review["inputTick"]
+        self.logs = []
+        self.ended = False
+        self.process = None
+        self.args = [str(reader), "player-action", "--operation", "defend-4", "--standby", "--json",
+                     "--expected-host", target["hostName"], "--pid", str(target["processId"]),
+                     "--expect-start-ticks", target["processStartUtcTicks"],
+                     "--expect-sha256", target["executableSha256"], "--expect-hwnd", hex(target["hwnd"]),
+                     "--expect-player-key", str(key), "--expect-target-key", "0", "--max-health", str(maximum),
+                     "--owner-pid", str(self.owner[0]), "--owner-start-ticks", str(self.owner[1]),
+                     "--stop-file", str(stop.stop_file), "--review-ticks", str(review["reviewTicks"]),
+                     "--expect-input-tick", str(self.tick)]
+        if defend:
+            self.args.append("--execute")
+
+    def _read(self):
+        try:
+            for line in iter(self.process.stdout.readline, b""):
+                self.lines.put(line)
+        finally:
+            self.lines.put(None)
+
+    def __enter__(self):
+        self.lines = queue.SimpleQueue()
+        self.process = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+        self.reader = threading.Thread(target=self._read, name="rr2-native-receipts", daemon=True)
+        self.reader.start()
+        try:
+            self.call(None)
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+        return self
+
+    def __exit__(self, kind, *_):
+        if kind:
+            self.stop.set()
+        try:
+            if not self.ended and self.process.poll() is None:
+                self.process.stdin.write(b"close\n")
+                self.process.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            self.process.stdin.close()
+            # Do not kill a child in its release path. It is also bounded by
+            # the review, read lease, cancellation and stdin deadlines.
+            code = self.process.wait()
+            self.reader.join()
+            self.process.stdout.close()
+        if kind is None:
+            _check(code == 0 and self.lines.get_nowait() is None, "unverified-controller-cleanup")
+
+    def call(self, message):
+        _check(not self.stop.is_set() and not self.stop.stop_file.exists() and not self.ended, "stopped")
+        _check(last_input() == self.tick, "external-input")
+        now = time.monotonic()
+        if message is not None:
+            self.process.stdin.write((message+"\n").encode("ascii"))
+            self.process.stdin.flush()
+        try:
+            data = self.lines.get(timeout=3 if message is None else .6)
+        except queue.Empty as exc:
+            self.stop.set()
+            raise DefenseError("native-timeout") from exc
+        _check(data is not None and len(data) <= 16384, "missing-native-receipt")
+        receipt = json.loads(data, object_pairs_hook=_strict_object)
+        sent = message is not None and message.startswith("strike ")
+        idle = message is None or message.startswith("idle ")
+        self.ended = sent or receipt.get("status") in ("blocked", "halted")
+        self.logs.append({"elapsedSeconds": time.monotonic()-now, "receipt": receipt})
+        _check(receipt["status"] in ("ready", "completed"), receipt.get("reason") or "native-veto")
+        _same_receipt(receipt, self.target, self.key, self.maximum, self.review, self.tick,
+                      self.owner, self.stop.stop_file, operation="idle-check" if idle else "defend-4",
+                      sent=sent, now=datetime.now(timezone.utc))
+        if sent:
+            self.tick = receipt["releasedInputTick"]
+        _check(last_input() == self.tick and not self.stop.is_set(), "intervening-input")
+        return receipt
+
+
+class DefenseWindow:
+    """One foreground owner. Process movement synchronously through the same owner."""
+    def __init__(self, target, session_id, key, maximum, root, reader, review, *, defend=False):
+        self.target, self.key, self.maximum = dict(target), key, maximum
+        self.root, self.reader, self.review = root, Path(reader), review
+        self.session_id = session_id
+        self.player_id = f"u{key:016X}"
+        _check(type(defend) is bool and type(key) is int and 0 < key < 2**64 and type(maximum) is int
+               and maximum > 0 and self.reader.is_file(), "invalid-configuration")
+        self.defend = defend
+        self.stop = StopSignal(root)
+        self.policy = WaypointDefense(target, session_id, self.player_id, maximum, allow_sparse=True)
+        self.native = None
+        self.last = self.decision = self.release = self.hit = None
+        self.log = []
+        self._fresh = None
+        self._used = False
+        self.stream = SurvivalStream(target, session_id, self.player_id, allow_sparse=True,
+                                     on_hazard=self.stop.release_motion, on_failure=self.stop.set)
+
+    def _identify(self):
+        host, pid = self.target["hostName"], self.target["processId"]
+        _check(socket.gethostname().casefold() == host.casefold(), "wrong-machine")
+        fresh, self._fresh = self._fresh, None
+        if fresh is not None:
+            # A transaction just validated by _same_receipt has independently
+            # checked the live PID/start, pinned file, owner, HWND and foreground.
+            completed, receipt = fresh
+            _check(0 <= time.monotonic()-completed <= .15, "stale-standby-identity")
+            target = receipt["target"]
+            selection = dict(status="ready", workflow="physical", ownerHost=target["machineName"],
+                             target=dict(hostName=target["machineName"], processId=target["processId"],
+                                         processStartUtcTicks=str(target["processStartUtcTicks"]),
+                                         executablePath=target["executablePath"],
+                                         executableSha256=target["executableSha256"].lower(),
+                                         hwnd=int(target["windowHandle"], 16)))
+        else:
+            selection = physical_rift.select_physical(host, pid)
+        _check(selection.get("target") == self.target, "changed-target")
+        return selected_identity(selection, host, pid)
+
+    def __enter__(self):
+        _check(not self._used, "window-already-consumed")
+        self._used = True
+        _plain_path(self.root)
+        self.root.mkdir()
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(wp.cli_stop_controls(self.stop))
+                self.lease = stack.enter_context(PhysicalClientReservation(self._identify(), self._identify))
+                self.native = _NativeWindow(self.reader, self.target, self.key, self.maximum,
+                                            self.review, self.stop, self.defend)
+                stack.enter_context(self.native)
+                stack.enter_context(self.stream)
+                self._next()
+                self._next()
+                self._stack = stack.pop_all()
+            return self
+        except BaseException:
+            self._save()
+            raise
+
+    def _save(self):
+        with (self.root / "receipts.json").open("x", encoding="utf-8") as out:
+            json.dump(dict(target=self.target, playerId=self.player_id,
+                           stopped=self.stop.is_set(), hazardous=self.stream.hazardous,
+                           failure=self.stream.failure, inputs=self.native.logs if self.native else [],
+                           actions=self.log, hit=self.hit, automaticResume=False), out, indent=2, allow_nan=False)
+        with (self.root / "observations.jsonl").open("x", encoding="utf-8") as out:
+            for row in self.stream.records():
+                preserved = {k: v for k, v in row.receipt.items() if k not in ("snapshot", "wire")}
+                preserved.update(wire=row.receipt["wire"].decode("utf-8"),
+                                 startedAt=row.started_at, sampledAt=row.sampled_at)
+                out.write(json.dumps(preserved, allow_nan=False)+"\n")
+
+    def __exit__(self, kind, exc, tb):
+        try:
+            self._stack.__exit__(kind, exc, tb)
+        finally:
+            self._save()
+
+    def remaining(self):
+        return MAX_REVIEW - (utc_ticks()-self.review["reviewTicks"])/TICKS_PER_SECOND
+
+    def _guard(self):
+        _check(not self.stop.is_set() and not self.stop.stop_file.exists()
+               and not self.stream.failure and 0 < self.remaining() <= MAX_REVIEW, "expired-or-stopped")
+        _check(last_input() == self.native.tick, "intervening-input")
+
+    def _record(self, decision):
+        self.decision = decision
+        self.log.append(dict(sequence=self.last.report["sequence"], now=time.monotonic(), **decision))
+        _check(decision["action"] != "halt", decision["reason"])
+        return decision
+
+    def _next(self, *, pending=False):
+        self.last = self.stream.next()
+        hit = self.stream.hits(self.last) if self.release is not None and self.hit is None else None
+        awaiting = bool(not pending and self.decision and self.decision["action"] == "release-motion")
+        decision = self.policy.update(self.last.report, self.last.frame, started_at=self.last.started_at,
+                                      sampled_at=self.last.sampled_at, now=time.monotonic(),
+                                      preflight_pending=pending, awaiting_release=awaiting,
+                                      stop=self.stop.is_set(), hit=hit)
+        self._record(decision)
+        if hit is not None:
+            self.hit = hit
+
+    def _drain(self, *, preflight=False):
+        while self.stream.pending():
+            self._next(pending=preflight)
+        self.stream.require_current(self.last)
+
+    def _pin(self, receipt, completed):
+        self._fresh = (completed, receipt)
+        self.lease.check()
+        self._guard()
+
+    def observe(self):
+        """Handle any observed interruption. Never send a travel key here."""
+        self._guard()
+        self._drain()
+        if self.decision["action"] not in ("release-motion", "preflight") or not self.defend:
+            return self.decision
+        _check(self.release is None and self.stream.hazardous and self.stop.movement_file.is_file(),
+               "missing-motion-interrupt")
+        if not self.policy.directed_attack or not _ready(self.last.frame, True):
+            return self.decision
+        ident = self.last.frame.get("targetId")
+        key = 0 if ident is None else int(ident[1:], 16)
+        ready = self.native.call(f"ready {self.native.tick} {key}")
+        completed = time.monotonic()
+        self._drain(preflight=True)
+        self._pin(ready, completed)
+        candidate = self._record(self.policy.released(ready, now=time.monotonic(), stop=self.stop.is_set()))
+        if candidate["action"] != "strike":
+            return candidate
+        self.stream.require_current(self.last)
+        self._guard()
+        result = self.native.call("strike " + str(candidate["attackTicksCandidate"]))
+        self.release = time.monotonic()
+        self._record(self.policy.receipt(result, now=self.release, stop=self.stop.is_set()))
+        self.stream.mark_release(self.release, candidate["abilityId"])
+        return self.decision
+
+    def idle_check(self, *, monitoring=False):
+        """Also require an independent current idle bracket before each movement."""
+        if self.observe()["action"] != "watch" or self.stream.hazardous:
+            if monitoring:
+                return None
+            raise DefenseError("active-hazard")
+        native = self.native.call("idle "+str(self.native.tick))
+        completed = time.monotonic()
+        self._drain()
+        self._pin(native, completed)
+        if monitoring and self.stream.hazardous:
+            return native
+        _check(self.decision["action"] == "watch" and not self.stream.hazardous
+               and not self.stop.movement_file.exists(), "motion-interrupted")
+        p = self.last.frame["player"]
+        _check(self.last.report["health"] == self.maximum and p["level"] == 45
+               and p["calling"] == "warrior" and not self.last.frame.get("targetId")
+               and _ready(self.last.frame, True), "not-ready-for-guarded-motion")
+        return native
+
+    def monitor(self, seconds):
+        _check(0 < seconds <= 24, "invalid-duration")
+        start = time.monotonic()
+        checks = 0
+        while time.monotonic()-start < seconds and self.remaining() > 1.5:
+            decision = self.observe()
+            if decision["action"] == "watch" and time.monotonic()-start >= checks*.75:
+                if self.idle_check(monitoring=True) is not None:
+                    checks += 1
+                if self.stream.hazardous:
+                    continue
+            elif self.hit or decision["action"] == "replan" or (
+                    not self.defend and decision["action"] != "watch"):
+                break
+            self._next()
+        return dict(samples=len(self.stream.records()), nativeChecks=checks, action=self.decision["action"],
+                    reason=self.decision["reason"], release=self.release is not None, hitCandidate=bool(self.hit),
+                    hazardous=self.stream.hazardous, seconds=time.monotonic()-start)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", type=Path, required=True, help="Pinned select_physical receipt")
+    parser.add_argument("--session-file", type=Path, help="Current survival binding")
+    parser.add_argument("--unit-key", type=int)
+    parser.add_argument("--max-health", type=int)
+    parser.add_argument("--native-reader", type=Path)
+    parser.add_argument("--review-dir", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--capture", action="store_true", help="Capture the foreground window and exit without input")
+    mode.add_argument("--reviewed-image-sha256", help="Digest of a reviewed in-world, chat-closed frame")
+    parser.add_argument("--seconds", type=float, default=10)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--defend", action="store_true",
+                        help="Enable one conditional Sweeping Strike on the confirmed top-row 4 binding")
+    args = parser.parse_args(argv)
+    if args.capture and args.defend:
+        parser.error("--capture cannot request defense")
+    if not args.capture and None in (args.session_file, args.unit_key, args.max_health,
+                                     args.native_reader, args.output_dir):
+        parser.error("Monitoring requires session file, unit key, max health, native reader and output directory")
+    try:
+        _check(0 < args.seconds <= 24, "invalid-duration")
+        data = _load(args.target.absolute())
+        target = data.get("target", data)
+        if args.capture:
+            print(json.dumps(capture_review(args.review_dir.absolute(), target)))
+            return 0
+        session = args.session_file.read_text(encoding="ascii").strip()
+        review = verified_review(args.review_dir.absolute(), target, args.reviewed_image_sha256)
+        with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
+                           args.native_reader.absolute(), review, defend=args.defend) as controller:
+            result = controller.monitor(args.seconds)
+        print(json.dumps(dict(status="ended", **result, STOP=True, automaticResume=False)))
+        return 0 if result["action"] == "watch" and not result["hazardous"] else 3
+    except (ValueError, OSError, RuntimeError, KeyError, AttributeError, TypeError, OverflowError) as exc:
+        print(json.dumps(dict(status="halted", reason=str(exc)[:180], STOP=True, automaticResume=False)))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
