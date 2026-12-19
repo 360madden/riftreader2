@@ -1,7 +1,8 @@
-"""Replay a native XYZ burst spanning two independently verified Telemetry passes."""
+"""Replay one native XYZ burst or two released-pulse endpoints around Telemetry scans."""
 from __future__ import annotations
 
 import argparse
+from datetime import timedelta
 import json
 import math
 from pathlib import Path
@@ -64,8 +65,10 @@ def lua_points(summary, report, verified):
     return sorted(first.items()), sorted((k, v) for k, v in second.items() if k > boundary)
 
 
-def replay(summary, native, pulse=None):
+def replay(summary, native, pulse=None, *, after=None):
     summary, native = Path(summary), Path(native)
+    paired = after is not None
+    require(not paired or pulse is not None, "paired-bursts-require-pulse")
     verified = zone.replay(summary)
     report, summary_sha = zone.load(summary, verified["evidenceSummarySha256"])
     trace, trace_sha = preview._read_native(native)
@@ -82,16 +85,36 @@ def replay(summary, native, pulse=None):
     stamp = zone._stamp
     samples = source["observations"]
     start, end = stamp(trace["firstSampleUtc"]), stamp(trace["lastSampleUtc"])
-    require(start < stamp(left["startedAtUtc"]) and end > stamp(right["completedAtUtc"])
-            and (end[0] - start[0]).total_seconds() <= 15, "native-burst-must-span-both-scans")
-    before = [xyz(r) for r in samples if stamp(r["completedAtUtc"]) < stamp(left["startedAtUtc"])]
-    after = [xyz(r) for r in samples if stamp(r["startedAtUtc"]) > stamp(right["completedAtUtc"])]
-    require(len(before) >= 2 and len(after) >= 2, "insufficient-native-endpoints")
+    left_start, right_end = stamp(left["startedAtUtc"]), stamp(right["completedAtUtc"])
+    sources = {"telemetry": summary_sha}
+    if paired:
+        # A measured pulse must acquire its own native lease. Never concatenate
+        # the two endpoint files into an apparent trace of the intervening trip.
+        tail, tail_sha = preview._read_native(Path(after))
+        second, _ = zone.load(Path(after), tail_sha)
+        require(tail["identity"] == identity and tail["unitKey"] == trace["unitKey"],
+                "native-player-or-process-changed")
+        require(end < left_start and right_end < stamp(tail["firstSampleUtc"]),
+                "paired-bursts-must-bracket-both-scans")
+        require(stamp(tail["lastSampleUtc"]) <= (start[0] + timedelta(seconds=30), start[1]),
+                "paired-bursts-too-long")
+        sources.update(nativeBefore=trace_sha, nativeAfter=tail_sha)
+        before = [xyz(r) for r in samples]
+        later = [xyz(r) for r in second["observations"]]
+        count = len(before) + len(later)
+    else:
+        require(start < left_start and end > right_end
+                and end <= (start[0] + timedelta(seconds=15), start[1]),
+                "native-burst-must-span-both-scans")
+        sources["native"] = trace_sha
+        before = [xyz(r) for r in samples if stamp(r["completedAtUtc"]) < left_start]
+        later = [xyz(r) for r in samples if stamp(r["startedAtUtc"]) > right_end]
+        count = len(samples)
+    require(len(before) >= 2 and len(later) >= 2, "insufficient-native-endpoints")
     l1, l2 = lua_points(summary, report, verified)
     require(len(l1) >= 2 and len(l2) >= 2, "insufficient-advancing-lua-endpoints")
-    a, b = before[-1], after[0]
+    a, b = before[-1], later[0]
     c, d = l1[-1][1], l2[-1][1]
-    sources = {"native": trace_sha, "telemetry": summary_sha}
     if pulse is not None:
         check = calibration.from_helper_receipt(Path(pulse))
         receipt, sources["pulse"] = zone.load(pulse, check["sourceReceiptSha256"])
@@ -107,7 +130,7 @@ def replay(summary, native, pulse=None):
                 "pulse-outside-telemetry-gap")
         require(close(xyz(fb["beforeXYZ"]), a) and close(xyz(fb["afterXYZ"]), b),
                 "pulse-endpoints-disagree")
-    stable = (all(close(p, a) for p in before) and all(close(p, b) for p in after)
+    stable = (all(close(p, a) for p in before) and all(close(p, b) for p in later)
               and close(l1[-2][1], c) and close(l2[-2][1], d))
     changed = min(error(a, b)[0], error(c, d)[0]) >= MIN_CHANGE
     agreement = close(a, c) and close(b, d)
@@ -115,25 +138,28 @@ def replay(summary, native, pulse=None):
     return dict(schema="rr2.motion-feedback/1", status="matching-motion-candidates" if matched
                 else "inconclusive", sourceSha256=sources, host=verified["hostName"],
                 processId=verified["processId"], player=verified["playerUnitId"],
-                zone=verified["zoneIdCandidate"], nativeCount=len(samples),
-                nativeEndpointCounts=[len(before), len(after)], newLuaFrames=len(l2),
+                zone=verified["zoneIdCandidate"], nativeCount=count,
+                nativeLayout="paired-endpoints" if paired else "single-burst",
+                nativeEndpointCounts=[len(before), len(later)], newLuaFrames=len(l2),
                 nativeXYZ=[a, b], luaXYZ=[c, d], luaSequences=[l1[-1][0], l2[-1][0]],
                 nativeDistanceXZ=error(a, b)[0], luaDistanceXZ=error(c, d)[0],
                 endpointErrorsXZandY=[error(a, c), error(b, d)], stableEndpoints=stable,
                 changed=changed, agreement=agreement,
-                nativeIntermediateCount=sum(not close(xyz(r), a) and not close(xyz(r), b)
-                                            for r in samples),
+                nativeIntermediateCount=None if paired else sum(
+                    not close(xyz(r), a) and not close(xyz(r), b) for r in samples),
                 luaIntermediateCount=sum(not close(p, c) and not close(p, d) for _, p in l2),
                 STOP=True, executionEligible=False, navigationQualified=False,
-                scope="Ordered endpoints only. No synchronized clocks, input causation, "
+                scope=("Separate native bursts with an unobserved gap. " if paired else "") +
+                      "Ordered endpoints only. No synchronized clocks, input causation, "
                       "intermediate path agreement, freshness guarantee or collision clearance.")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("summary", type=Path, help="physical Telemetry zone summary.json")
-    parser.add_argument("native", type=Path, help="native position burst spanning both passes")
-    parser.add_argument("--pulse", type=Path, help="optional released move-key XYZ receipt in the gap")
+    parser.add_argument("native", type=Path, help="native position burst spanning both scans or before scan 1")
+    parser.add_argument("--after", type=Path, help="separate native burst after scan 2, requires --pulse")
+    parser.add_argument("--pulse", type=Path, help="released move-key XYZ receipt between scans")
     try:
         result = replay(**vars(parser.parse_args(argv)))
         print(json.dumps(result, allow_nan=False))

@@ -1,4 +1,6 @@
 """Synthetic, source-backed movement feedback with independent publisher frames."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import unittest
 
@@ -85,7 +87,7 @@ class MotionFeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "insufficient-native"):
             self.compare()
 
-    def test_pulse_fits_only_in_gap(self):
+    def pulse(self, second="11"):
         f = self.fixture
         f.record["passes"][0].update(startedAtUtc=fixtures.TIME+"11.12Z", completedAtUtc=fixtures.TIME+"11.18Z")
         f.save()
@@ -99,11 +101,94 @@ class MotionFeedbackTests(unittest.TestCase):
         for key in ("beforeXYZ", "afterXYZ"):
             pulse["xyzFeedback"][key]["unitKey"] = str(fixtures.SELF)
         path = f.folder / "pulse.json"
-        for second, accepted in (("11", True), ("12", False)):
-            raw = json.dumps(pulse).replace("2026-11-11T14:54:05.", fixtures.TIME+second+".")
-            path.write_text(raw, encoding="utf-8")
-            if accepted:
-                self.assertIn("pulse", self.compare(path)["sourceSha256"])
+        raw = json.dumps(pulse).replace("2026-11-11T14:54:05.", fixtures.TIME+second+".")
+        path.write_text(raw, encoding="utf-8")
+        return path
+
+    def test_pulse_fits_only_in_gap(self):
+        self.assertIn("pulse", self.compare(self.pulse())["sourceSha256"])
+        with self.assertRaisesRegex(ValueError, "pulse-outside"):
+            self.compare(self.pulse("12"))
+
+    def split(self):
+        tail = self.fixture.folder / "after.json"
+        rows = self.report["observations"]
+        for path, group in ((self.trace, rows[:2]), (tail, rows[3:])):
+            data = dict(self.report, requestedSamples=len(group), completedSamples=len(group),
+                        observations=[dict(row, index=i) for i, row in enumerate(group, 1)])
+            path.write_text(json.dumps(data), encoding="utf-8")
+        return tail
+
+    def test_paired_cli_reports_no_native_trace_and_pins_both_sources(self):
+        tail, pulse = self.split(), self.pulse()
+        with redirect_stdout(StringIO()) as output:
+            code = motion.main([str(self.fixture.summary), str(self.trace),
+                                "--after", str(tail), "--pulse", str(pulse)])
+        result = json.loads(output.getvalue())
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["nativeCount"], 4)
+        self.assertEqual(result["nativeLayout"], "paired-endpoints")
+        self.assertEqual(result["nativeEndpointCounts"], [2, 2])
+        self.assertIsNone(result["nativeIntermediateCount"])
+        self.assertIn("unobserved gap", result["scope"])
+        self.assertFalse(result["executionEligible"])
+        self.assertTrue(result["STOP"])
+        for key, path in (("nativeBefore", self.trace), ("nativeAfter", tail), ("pulse", pulse)):
+            self.assertEqual(result["sourceSha256"][key], motion.zone.digest(path.read_bytes()))
+
+    def test_paired_requires_released_pulse_in_scan_gap(self):
+        tail = self.split()
+        with self.assertRaisesRegex(ValueError, "require-pulse"):
+            motion.replay(self.fixture.summary, self.trace, after=tail)
+        with self.assertRaisesRegex(ValueError, "pulse-outside"):
+            motion.replay(self.fixture.summary, self.trace, self.pulse("12"), after=tail)
+        pulse = self.pulse()
+        raw = json.loads(pulse.read_bytes())
+        raw["releaseSucceeded"] = False
+        pulse.write_text(json.dumps(raw))
+        with self.assertRaisesRegex(ValueError, "release"):
+            motion.replay(self.fixture.summary, self.trace, pulse, after=tail)
+
+    def test_paired_identity_and_player_must_match(self):
+        for field in ("processStartUtcTicks", "unitKey"):
+            tail = self.split()
+            raw = json.loads(tail.read_bytes())
+            if field == "unitKey":
+                for row in raw["observations"]:
+                    row[field] = "42"
             else:
-                with self.assertRaisesRegex(ValueError, "pulse-outside"):
-                    self.compare(path)
+                raw["identity"][field] += 1
+            tail.write_text(json.dumps(raw))
+            with self.assertRaisesRegex(ValueError, "native-player-or-process"):
+                motion.replay(self.fixture.summary, self.trace, self.pulse(), after=tail)
+
+    def test_paired_even_one_overlapping_endpoint_is_rejected(self):
+        rows = self.report["observations"]
+        pulse = self.pulse()
+        for row, field, stamp in ((rows[1], "completedAtUtc", "11.12Z"),
+                                  (rows[3], "startedAtUtc", "12.40Z")):
+            original = row[field]
+            row[field] = fixtures.TIME + stamp
+            with self.assertRaisesRegex(ValueError, "must-bracket"):
+                motion.replay(self.fixture.summary, self.trace, pulse, after=self.split())
+            row[field] = original
+
+    def test_paired_30_second_cap_preserves_native_ticks(self):
+        pulse = self.pulse()
+        last = self.report["observations"][-1]
+        last["completedAtUtc"] = fixtures.TIME+"40.1000000Z"
+        result = motion.replay(self.fixture.summary, self.trace, pulse, after=self.split())
+        self.assertEqual(result["status"], "matching-motion-candidates")
+        last["completedAtUtc"] = fixtures.TIME+"40.1000001Z"
+        with self.assertRaisesRegex(ValueError, "too-long"):
+            motion.replay(self.fixture.summary, self.trace, pulse, after=self.split())
+
+    def test_paired_requires_settled_endpoints_and_pulse_agreement(self):
+        pulse = self.pulse()
+        rows = self.report["observations"]
+        rows[-1]["x"] += .1
+        result = motion.replay(self.fixture.summary, self.trace, pulse, after=self.split())
+        self.assertEqual(result["status"], "inconclusive")
+        rows[-2]["x"] += .1
+        with self.assertRaisesRegex(ValueError, "pulse-endpoints"):
+            motion.replay(self.fixture.summary, self.trace, pulse, after=self.split())
