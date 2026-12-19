@@ -1,6 +1,38 @@
 # Current status
 
-**2026-12-19 — LEGION Watch → bridge → plaza. Connected in simulation. Execution stays off.**
+**2026-12-19 — LEGION Watch → bridge → plaza. Strict offline selection now takes the eastern detour.**
+
+The 209-point route still fails the 0.30 obstacle margin at buried Watch face 218 (about 0.2045). Placement 223, body 192, face 218 maps to composite triangle 101, Watch obstacle 58 and union obstacle 80 by exact XYZ. Its minimum depth below terrain is 0.14944.
+
+The 251-point route replaces only the modeled Watch bypass, preserves every recorded leg and covers 218.27979 units. It widens the pillar turn at point 16, avoids clipping the east edge at 46 and keeps reverse tracks off the steep triangle at 49. No burial exemption is needed. The raw obstacle report retains duplicated floor hits. Only verified connected supports are separated for the distinct-obstacle check.
+
+From the RR2 root on LEGION, compare both original-height paths on the same local meshes. The selector requires continuous support, terrain clearance and the full distinct-obstacle margin. It returns the shortest qualifying candidate for simulation or exits 1 if neither qualifies. It does not evaluate controller traces or cylinders. Keep `STOP=true`.
+
+```powershell
+$root = 'artifacts/patch-recovery/patch-20261219-01'
+$east = "$root/connect-watch-01/east-185-01"
+$py = '.local/physical-python-link/core/Scripts/python.exe'
+& $py -B scripts/waypoint_corridor.py tests/fixtures/watch_bridge_plaza.json `
+  --detour tests/fixtures/watch_east_detour.json --select-strict `
+  --floor "$east/corridor-floor-union.obj" `
+  --mesh-sha256 2B32DD00B7BAF389A308B63FB4D3B440B947623F6690D934D3BDAF190B99164C `
+  --obstacles "$east/obstacles-union.obj" `
+  --obstacle-sha256 74914632D55C91F302FAC4FF11BA312AAB43B1EF3A5E6A55CE21B8188C6397AA `
+  --terrain "$root/connect-alignment-01/corridor-terrain.obj" `
+  --terrain-sha256 35C2AF9B3688D183684B1CA036F7D8ADE1268CFCAE54160790D84B70FB34565C
+```
+
+| Independent offline checks | Result |
+|---|---|
+| Planned detour on 2,150 floor, 741 obstacle and 1,949 terrain triangles | Zero height jumps. Distinct-obstacle lower bound 0.33788 at supplied heights, 0.33100 after floor projection with offset 0.060. |
+| 105,683 archived triangles and 98 cylinders, both directions, four headings, nominal and faster response | 16/16 runs and 4,016/4,016 goals. Worst final XZ error 0.09035 or less. Minimum distinct-obstacle clearance 0.32549 at simulated heights and 0.32778 with slope-adjusted heights. Minimum cylinder clearance 0.42695. |
+| Seven response profiles on the smaller Watch export | 55/56 finished. All completed tracks cleared 0.30 with 0.01 tracking allowance, worst raw bound 0.30092. One noisy arrival at junction 6 correctly stopped on confirmation at 0.30145. Preserve the 0.30 guard. |
+
+Portable replay uses `python -B -m unittest tests.test_waypoint_corridor tests.test_waypoint_terrain_clearance`. Local evidence under the root above includes `connect-independent-01/east-185-bend4-46-all.json`, `stress-east-251-01/bend-49-and-46-geometry.json`, `stress-east-251-01/settle-point-6.json` and `connect-watch-01/east-185-01/east-bend46-uncertainty-01/summary.json`.
+
+**Execution stays disabled.** The 0.30 margin applies to distinct obstacles. Steep terrain came within 0.12672 in a faster run. With XZ fixed and slope-adjusted height varied by the historical 0.020326 error, eight nominal tracks retained 0.30787 Watch obstacle clearance. This is a sensitivity test. Build 1182 height observations reach only 8.21° versus 27.77° on this trip. Horizontal alignment, steep-slope contact, bridge behavior and missing bodies remain unverified. Next, test coupled horizontal and height error against the archived faces before considering live qualification.
+
+**Earlier 209-point baseline on LEGION, before the eastern detour (2026-12-19).**
 
 The 209-point corridor starts on Watch at (7216.670, 872.778, 3028.481) and ends in the plaza at (7377.956, 871.776, 3069.373). It covers 190.824 source units in 3D. The separate western approach below is outside this trip. All ten sections share exact XYZ junctions. They combine historical observations and modeled replacements across time gaps.
 
