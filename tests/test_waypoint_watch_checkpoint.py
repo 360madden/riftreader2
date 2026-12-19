@@ -26,6 +26,61 @@ def guard():
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_interior_has_strict_ends_and_signed_disk_limit(self):
+        point = Position(-.29, 10., .5)
+        self.assertIs(cp.locate([ROW], point, interior=True), ROW)
+        self.assertEqual(cp.interior_projection(ROW, point), dict(along=.5, lateral=-.29, remaining=1.5))
+        for x, z in ((0., 0.), (0., .31), (.2, .30), (0., 1.69), (.2, 1.70),
+                     (0., 2.), (.290001, 1.), (-.290001, 1.), (math.nan, 1.), (False, 1.)):
+            p = Position(x, 10., z)
+            with self.subTest(p=p), self.assertRaises(ValueError):
+                cp.interior_projection(ROW, p)
+            with self.subTest(p=p), self.assertRaises(ValueError):
+                cp.locate([ROW], p, interior=True)
+        for z in (.310001, 1.689999):
+            self.assertIs(cp.locate([ROW], Position(.29, 10., z), interior=True), ROW)
+        for invalid in (1, 0, "true", None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "boolean"):
+                cp.locate([ROW], point, interior=invalid)
+
+    def test_interior_rejects_crossings_anchors_and_partial_overlaps(self):
+        p = Position(0., 10., 1.)
+        crossing = dict(ROW, origin=[-1., 10., 1.], goalXYZ=[1., 10., 1.], bearing=90.)
+        self.assertAlmostEqual(cp.interior_projection(crossing, Position(0., 10., 1.2))["lateral"], -.2)
+        anchor = dict(ROW, origin=[.2, 10., 1.], goalXYZ=[.2, 10., 3.])
+        parallel = dict(ROW, origin=[.305, 10., 0.], goalXYZ=[.305, 10., 2.])
+        for other in (ROW, crossing, anchor, parallel, dict(ROW, bearing=90.)):
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                cp.locate([ROW, other], p, interior=True)
+        with patch.object(cp, "TIP", (.305, 10., 1.)), self.assertRaisesRegex(ValueError, "bridge"):
+            cp.locate([ROW], p, interior=True)
+
+    def test_interior_cli_keeps_full_envelope_goal_and_stopped_status(self):
+        terrain = guard()
+        terrain.check.return_value = dict(along=1., lateral=.1)
+        with patch.object(cp, "checkpoints", return_value=[ROW]), \
+                patch.object(cp, "TerrainFeedback", return_value=terrain) as build:
+            args = [str(ROOT), "--at", ".1", "10", "1"]
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(cp.main(args), 1)
+            self.assertNotIn("interior", json.loads(out.getvalue()))
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                cp.select(ROOT, Position(.1, 10., 1.), interior=1)
+            build.assert_not_called()
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(cp.main([*args, "--interior"]), 0)
+            result = json.loads(out.getvalue())
+            self.assertIs(result["interior"], True)
+            self.assertTrue(result["STOP"])
+            self.assertFalse(result["automaticResume"] or result["executionEligible"])
+            self.assertEqual(result["projection"], dict(along=1., lateral=.1, remaining=1.))
+            self.assertEqual(result["checkpoint"], cp.confirm(ROW, terrain))
+            self.assertEqual(build.call_args.args[2:], (Position(*ROW["origin"]), 0., 2.))
+            self.assertEqual(result["goalXYZ"], ROW["goalXYZ"])
+            terrain.check.side_effect = ValueError("height unresolved")
+            with self.assertRaisesRegex(ValueError, "height"):
+                cp.select(ROOT, Position(.1, 10., 1.), interior=True)
+
     def test_exactly_one_anchor_no_skip_or_crossing(self):
         origin = Position(*ROW["origin"])
         self.assertIs(cp.locate([ROW], Position(.30, 10., 0.)), ROW)
@@ -85,6 +140,23 @@ class CheckpointTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/"watch-01/index.json").is_file(), "LEGION archive unavailable")
 class ArchiveTests(unittest.TestCase):
+    def test_seam_and_watch_interiors_rebuild_original_envelope(self):
+        rows = cp.checkpoints(ROOT)
+        for index in (2, 13, 31):
+            row = rows[index]
+            terrain, original = cp.select(ROOT, Position(*row["origin"]))
+            p = terrain.goal(terrain.length/2)
+            with self.assertRaises(ValueError):
+                cp.locate(rows, p)
+            self.assertIs(cp.locate(rows, p, interior=True), row)
+            rebuilt, token = cp.select(ROOT, p, interior=True)
+            self.assertEqual(token, original)
+            self.assertEqual(rebuilt.goal(rebuilt.length), Position(*row["goalXYZ"]))
+            proj = cp.interior_projection(row, p)
+            checked = rebuilt.check(p)
+            self.assertEqual((proj["along"], proj["lateral"]), (checked["along"], checked["lateral"]))
+            self.assertAlmostEqual(proj["remaining"], terrain.length/2)
+
     def test_connections_and_seam_match_full_source_model(self):
         rows = cp.checkpoints(ROOT)
         self.assertEqual(len(rows), 32)

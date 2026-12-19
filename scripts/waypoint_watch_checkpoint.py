@@ -1,9 +1,10 @@
 """Find one surveyed lane from an observed LEGION position, stopping before the bridge.
 
-python -B -m scripts.waypoint_watch_checkpoint PATCH_DIR --at X Y Z
+python -B -m scripts.waypoint_watch_checkpoint PATCH_DIR --at X Y Z [--interior]
 
-The two West connectors start at the last surveyed leg 22 station. Matching an
-anchor is spatial evidence only. Never infer prior progress or resume a run.
+The two West connectors start at the last surveyed leg 22 station. Matching a
+lane is spatial evidence only. Never infer prior progress or resume a run.
+Use --interior only for a new review from strictly inside a single lane.
 """
 import argparse
 import json
@@ -16,7 +17,7 @@ from scripts.physical_position_terrain import OFFSET
 from scripts.verify_navigation_sweep import read_mesh
 from scripts.waypoint_bridge_fence import CENTER_LIMIT
 from scripts.waypoint_grade_pulse import grade_pulse_limit
-from scripts.waypoint_local_course import ARRIVAL, LATERAL, LIMITS, PADDING
+from scripts.waypoint_local_course import ARRIVAL, LATERAL, LIMITS, PADDING, RADIAL
 from scripts.waypoint_surface_profile import floor_sampler
 from scripts.waypoint_terrain_feedback import TerrainFeedback
 
@@ -74,13 +75,62 @@ def checkpoints(root):
     return connectors+guides
 
 
-def locate(rows, position):
-    """Require a unique starting anchor. Never snap to a nearest remote lane."""
+def _check_position(position):
     if not isinstance(position, Position) or any(type(v) not in (int, float) or not math.isfinite(v)
                                                 for v in (position.x, position.y, position.z)):
         raise ValueError("invalid checkpoint position")
-    if planar_distance(Position(*TIP), position) <= ARRIVAL:
+
+
+def _project(row, position):
+    start, end = Position(*row["origin"]), Position(*row["goalXYZ"])
+    _check_position(start)
+    _check_position(end)
+    length, bearing = row["distanceXZ"], row["bearing"]
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in (length, bearing)) or length <= 0:
+        raise ValueError("invalid Watch lane")
+    angle = math.radians(bearing)
+    s, c = math.sin(angle), math.cos(angle)
+    if not math.hypot(end.x-start.x-length*s, end.z-start.z-length*c) <= 1e-8:
+        raise ValueError("inconsistent Watch lane")
+    dx, dz = position.x-start.x, position.z-start.z
+    along, lateral = s*dx+c*dz, c*dx-s*dz
+    return dict(along=along, lateral=lateral, remaining=length-along)
+
+
+def interior_projection(row, position):
+    """Project onto one original guide. Only locate checks the other lanes."""
+    _check_position(position)
+    point = _project(row, position)
+    radius = ARRIVAL+RADIAL
+    if planar_distance(Position(*TIP), position) <= radius:
         raise ValueError("end of Watch approach, bridge stopped")
+    if not (radius < point["along"] < row["distanceXZ"]-radius and point["remaining"] > radius
+            and abs(point["lateral"])+RADIAL <= ARRIVAL):
+        raise ValueError("outside strict Watch lane interior")
+    return point
+
+
+def locate(rows, position, *, interior=False):
+    """Require one anchor or, by explicit request, one unambiguous interior."""
+    if type(interior) is not bool:
+        raise ValueError("expected boolean interior")
+    _check_position(position)
+    if planar_distance(Position(*TIP), position) <= ARRIVAL+(RADIAL if interior else 0.):
+        raise ValueError("end of Watch approach, bridge stopped")
+    if interior:
+        # Count even a partial disk overlap with another guide as ambiguous.
+        matches = []
+        for row in rows:
+            if any(planar_distance(Position(*row[k]), position) <= ARRIVAL+RADIAL
+                   for k in ("origin", "goalXYZ")):
+                raise ValueError("too close to a Watch anchor")
+            p = _project(row, position)
+            if min(p["along"], p["remaining"]) >= 0 and abs(p["lateral"]) <= ARRIVAL+RADIAL:
+                matches.append(row)
+        if len(matches) != 1:
+            raise ValueError("expected one Watch lane interior")
+        interior_projection(matches[0], position)
+        return matches[0]
     matches = [row for row in rows if planar_distance(Position(*row["origin"]), position) <= ARRIVAL]
     if len(matches) != 1:
         raise ValueError("expected one Watch checkpoint")
@@ -109,10 +159,10 @@ def confirm(row, terrain):
                 maximumForwardMs=grade_pulse_limit(model))
 
 
-def select(root, position):
+def select(root, position, *, interior=False):
     """Check one complete new static envelope, including the observed height."""
     root = Path(root)
-    row = locate(checkpoints(root), position)
+    row = locate(checkpoints(root), position, interior=interior)
     mode = row["mode"]
     floor = (root/"livecheck-position-01/terrain-6912-3072.obj" if mode == "west"
              else root/f"{mode}-01/terrain.obj")
@@ -130,12 +180,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--at", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"))
+    parser.add_argument("--interior", action="store_true", help="review a new start strictly inside one guide")
     args = parser.parse_args(argv)
     result = dict(schema="rr2.stopped-watch-checkpoint/1", host="LEGION", automaticResume=False, **LIMITS)
+    if args.interior:
+        result["interior"] = True
     try:
         position = Position(*args.at)
-        terrain, checkpoint = select(args.root, position)
+        terrain, checkpoint = select(args.root, position, interior=args.interior)
         row = terrain.model
+        if args.interior:
+            result["projection"] = interior_projection(row, position)
         result.update(status="matched", checkpoint=checkpoint, observation=terrain.check(position),
                       **{k: row[k] for k in ("origin", "goalXYZ", "bearing", "distanceXZ",
                                             "minimumObstacleXZ", "modeledFloorLowerBound")})
