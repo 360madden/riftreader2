@@ -164,6 +164,85 @@ class DefenseTests(unittest.TestCase):
             f["combatLatch"].update(sparseSequence=0, failureSequence=1)
         self.assertEqual(self.read(combat=False, edit=failed), "halt")
 
+    def test_damage_before_positive_combat_keeps_original_clock_and_selection(self):
+        def selected(f):
+            f.update(targetId=A, target=dict(id=A, level=15, relation="hostile"))
+        for edit, key in ((None, "0"), (selected, str(int(A[1:], 16)))):
+            self.sparse_setup()
+            self.onset(combat=False, edit=edit)
+            at = self.clock
+            self.assertFalse(self.p.directed_attack)
+            self.read(combat=False, awaiting=True, edit=edit)
+            self.assertFalse(self.p.directed_attack)
+            self.read(awaiting=True, edit=edit)
+            self.assertTrue(self.p.directed_attack)
+            result = self.release(selectedTargetKeyBefore=key)
+            self.assertEqual((result["action"], result["attackSequence"]), ("strike", 1))
+            self.assertEqual(result["attackSampledAt"], at)
+            self.assertAlmostEqual(result["attackClock"], at-.1)
+            self.assertAlmostEqual(result["attackAgeSeconds"], .68)
+
+    def test_delayed_observation_does_not_refresh_expiry(self):
+        self.sparse_setup()
+        self.onset(combat=False)
+        self.read(combat=False, delay=.45, awaiting=True)
+        self.read(delay=.46, awaiting=True)
+        self.assertFalse(self.p.directed_attack)
+        self.assertEqual(self.release()["action"], "halt")
+        self.sparse_setup()
+        self.onset(combat=False)
+        self.read(combat=False, delay=.44, awaiting=True)
+        self.read(delay=.44, awaiting=True)
+        self.assertTrue(self.p.directed_attack)
+        self.assertEqual(self.release()["reason"], "spent-ready-incoming-expired")
+        self.assertEqual(self.p.attempts, 0)
+
+    def test_observed_false_or_new_avoidance_cancels_delayed_damage(self):
+        def explicit_false(f):
+            f["player"]["combat"] = False
+            f["combatLatch"].update(playerCombat=False, playerCombatObserved=True)
+
+        for edit, later in ((explicit_false, None), (None, explicit_false)):
+            self.sparse_setup()
+            self.onset(combat=False, edit=edit)
+            self.read(combat=False, awaiting=True, edit=later)
+            self.read(awaiting=True)
+            self.assertFalse(self.p.directed_attack)
+            self.assertEqual(self.release()["action"], "halt")
+        self.sparse_setup()
+        self.onset(combat=False)
+        self.read(awaiting=True, incoming=True, edit=lambda f:
+                  f["combatLatch"]["lastAttack"].update(kind="dodge"))
+        self.assertFalse(self.p.directed_attack)
+        self.assertEqual(self.release()["action"], "halt")
+
+    def test_additional_damage_cannot_restart_an_unconfirmed_onset(self):
+        for caster in (A, B):
+            self.sparse_setup()
+            self.onset(combat=False)
+            self.attacks.append((caster, self.clock+.05))
+            self.read(combat=False, awaiting=True)
+            self.read(awaiting=True)
+            self.assertFalse(self.p.directed_attack)
+            self.assertEqual(self.release()["action"], "halt")
+
+    def test_delayed_damage_rejects_rebinding_engagement_and_selection(self):
+        def selected(f):
+            f.update(targetId=A, target=dict(id=A, level=15, relation="hostile"))
+        for edit in (selected, lambda f: f["combatLatch"].update(engagementSequence=2),
+                     lambda f: f["combatLatch"].update(failureSequence=1,
+                                                      uncertainSequence=self.sequence+1)):
+            self.sparse_setup()
+            self.onset(combat=False)
+            self.assertEqual(self.read(awaiting=True, edit=edit), "halt")
+            self.assertEqual(self.release()["action"], "halt")
+        for native in (dict(combat=False), dict(health=0), dict(selectedTargetKeyBefore="42")):
+            self.sparse_setup()
+            self.onset(combat=False)
+            self.read(awaiting=True)
+            self.assertEqual(self.release(**native)["action"], "halt")
+            self.assertEqual(self.p.attempts, 0)
+
     def test_sparse_damage_requires_positive_hostile_lower_level_npc_evidence(self):
         for change in (dict(casterRelation="friendly"), dict(casterPlayer=True), dict(damage=0),
                        dict(casterStatus="unavailable"), dict(casterLevel=45), dict(casterLevel=55),

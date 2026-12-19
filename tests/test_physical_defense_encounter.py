@@ -264,6 +264,42 @@ class EncounterTests(unittest.TestCase):
         self.push(incoming=True, hp=92)
         self.check_strike()
 
+    def test_damage_then_positive_combat_requires_both_observations_and_one_ready(self):
+        self.push(incoming=True, combat=False, hp=96)
+        at = self.src.clock
+        self.w.observe()
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.assertEqual(self.commands, [])
+        self.push(hp=96)
+        strike = self.check_strike()
+        self.assertEqual(strike["attackSampledAt"], at)
+        self.assertAlmostEqual(strike["attackAgeSeconds"], .38)
+        for _ in range(2):
+            self.push(hp=96)
+            self.assertEqual(self.w.observe()["action"], "wait-hit")
+        self.push(hit=True, incoming=True, hp=92)
+        self.w.observe()
+        self.assertIsNotNone(self.w.hit)
+        self.assertEqual(len(self.commands), 2)
+
+    def test_late_combat_after_expiry_never_spends_ready(self):
+        self.push(incoming=True, combat=False, hp=96)
+        self.w.observe()
+        for _ in range(4):
+            self.push(combat=False, hp=96)
+            self.w.observe()
+        self.push(hp=96)
+        self.w.observe()
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.assertFalse(self.w.policy.directed_attack)
+        self.assertFalse(self.commands)
+
+    def test_delayed_combat_cannot_survive_lost_lua_confirmation_during_ready(self):
+        self.push(incoming=True, combat=False, hp=96)
+        self.push(hp=96)
+        self.during_ready = lambda: self.push(combat=False, hp=96)
+        self.check_spent_ready("spent-ready-no-directed-incoming-damage")
+
     def test_inflight_new_damage_cannot_refresh_the_attack(self):
         self.push(incoming=True)
         original = self.src.clock

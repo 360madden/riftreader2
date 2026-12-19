@@ -148,6 +148,8 @@ class WaypointDefense:
         self._native_time = self._hit_marker = self._ability = None
         self._pending_at = None
         self._released = False
+        self._deferred = None
+        self._can_defer = allow_sparse
 
     def _decision(self, action, reason, **details):
         self.action, self.reason = action, reason
@@ -247,17 +249,30 @@ class WaypointDefense:
                 return self._decision("wait", "post-release-hit-candidate-with-incoming")
         else:
             _require(hit is None, "unexpected-hit")
+        if self._deferred is not None:
+            self._check_deferred(pending)
+        if report["combat"] is True or report["changes"]["engagementSequence"]:
+            self._can_defer = False
         if report["incoming"]:
+            first = self._can_defer
+            self._can_defer = False
             last = report["lastAttack"]
+            trigger = (sampled, last["clock"], report["attackSequence"], clock-last["clock"],
+                       deepcopy(last))
             directed = (last["kind"] == "damage" and last.get("caster")
                         and _unit(last["caster"]) in report["attackers"])
             if directed and (self._sparse or "failureSequence" in report["counters"]):
-                directed = report["combat"] is True and _npc_damage(frame, last)
+                npc = _npc_damage(frame, last)
+                directed = report["combat"] is True and npc
+                if (first and npc and report["combat"] is None
+                        and report["incomingCount"] == 1 and not pending and not self._released):
+                    # Only the first unambiguous damage event can wait for
+                    # combat. Further incoming events cannot extend that wait.
+                    self._deferred = (trigger, _selection(frame, last))
             if not directed:
                 self._attack = None
             elif not pending:
-                self._attack = (sampled, last["clock"], report["attackSequence"], clock-last["clock"],
-                                deepcopy(last))
+                self._attack = trigger
         if pending or releasing:
             # Never refresh the original trigger or make a second decision
             # while awaiting independent native evidence for that trigger.
@@ -283,6 +298,31 @@ class WaypointDefense:
         if native is not None:
             return self._preflight(native, utc)
         return self._consider(preflight=False)
+
+    def _attack_age(self, attack):
+        sampled, clock, _, initial_age, _ = attack
+        # Include host waiting time even if the source clock falls behind.
+        return max(initial_age + (self._now-sampled),
+                   (self._report["frameTime"]-clock) + (self._now-self._sample))
+
+    def _check_deferred(self, pending):
+        trigger, selection = self._deferred
+        report = self._report
+        combat = report["combat"]
+        # CombatWatch already rejects any lastAttack rewrite at a fixed
+        # sequence. Keep the original age and selection through ready as well.
+        if (report["attackSequence"] != trigger[2] or combat is False
+                or self._attack is not None and combat is not True
+                or self._attack_age(trigger) > ATTACK_WINDOW):
+            self._deferred = self._attack = None
+            return
+        _require(_selection(self._frame, trigger[4]) == selection, "changed-deferred-selection")
+        promote = combat is True and self._attack is None
+        _require(report["changes"]["engagementSequence"] == int(promote), "ambiguous-engagement")
+        if promote:
+            _require(not pending and self._frame["combatLatch"]["lastEngagementClock"] >= trigger[1],
+                     "unconfirmed-engagement-order")
+            self._attack = trigger
 
     @property
     def directed_attack(self):
@@ -311,11 +351,8 @@ class WaypointDefense:
         _require(self._released, "motion-release-required")
         if not self._report["combat"] or self._attack is None:
             return self._decision("wait", "no-directed-incoming-damage")
-        sampled, clock, sequence, initial_age, trigger = self._attack
-        # The event can be old when first polled. Include time waiting on the
-        # host, and never reduce the age if the two clocks drift apart.
-        age = max(initial_age + (self._now-sampled),
-                  (self._report["frameTime"]-clock) + (self._now-self._sample))
+        sampled, clock, sequence, _, trigger = self._attack
+        age = self._attack_age(self._attack)
         if age > ATTACK_WINDOW:
             self._attack = None
             return self._decision("wait", "incoming-expired")
@@ -333,7 +370,7 @@ class WaypointDefense:
         _require(self._ability in (None, ability), "learned-ability-changed")
         if not preflight:
             return self._decision("preflight", "fresh-native-combat-required")
-        self._attack = None
+        self._deferred = self._attack = None
         self._strike, self._ability = self._now, ability
         self.attempts += 1
         # Approximate UTC for the independent native age gate. Round toward
