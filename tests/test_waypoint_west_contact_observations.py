@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -58,8 +59,32 @@ class WestContactTests(unittest.TestCase):
         self.assertAlmostEqual(result["maximumShortfallY"], .00021313343040674226, places=10)
         self.assertAlmostEqual(result["lowest"]["gradeDegrees"], 2.1231004594485383)
         self.assertEqual(result["lowest"]["feature"], "face")
+        cell = result["lowest"]["roundingCell"]
+        self.assertAlmostEqual(cell["maximumImprovementY"], 3.870576620101929e-5, places=14)
+        self.assertTrue(cell["insideGuardedShell"] and cell["insideSerializedTrial"])
+        self.assertEqual(cell, west._rounding_cell(xyz, .25, mesh[0][::-1]))
         with self.assertRaises(ValueError):
             west._summarize(mesh, .25, [dict(point, xyz=(0., 0., 0.))])
+
+    def test_rounding_cell_strict_margin_and_distinct_xyz(self):
+        # The upper Y cell boundary reaches the serialized margin exactly.
+        xyz = west._xyz(dict(x=0., y=.05, z=0.))
+        h = xyz[1]+2**-29-west.MARGIN
+        face = [(-2., h, -2.), (-2., h, 4.), (4., h, -2.)]
+        row = dict(xyz=xyz, phase="held", stage="first", pulse=1)
+        r = west._summarize([face], .25, [row, row])
+        self.assertEqual(r["float32Rounding"], dict(finiteFaceXYZ=1, serializedTrialMargin=west.MARGIN,
+                                                    insideGuardedShellXYZ=1, insideSerializedTrialXYZ=0))
+        self.assertGreaterEqual(r["lowest"]["roundingCell"]["maximumImprovementY"], 2**-29)
+
+    def test_rounding_can_cross_a_face_boundary_or_remove_the_shortfall(self):
+        face = [(0., 0., -3.), (0., 0., 3.), (4., 0., 0.)]
+        self.assertIsNone(west._rounding_cell((0., .03125, 0.), .25, face))
+        self.assertIsNone(west._rounding_cell((1., .05, 0.), .25, face))  # not binary32
+        # At 870 the half-ULP in Y alone is larger than this shortfall.
+        raised = [(x, 870.-west.SHELL+1e-5, z) for x, _, z in face]
+        cell = west._rounding_cell((1., 870., 0.), .25, raised)
+        self.assertFalse(cell["insideGuardedShell"] or cell["insideSerializedTrial"])
 
     def test_missing_pin_stops(self):
         with TemporaryDirectory() as folder, redirect_stdout(StringIO()) as output:
@@ -68,6 +93,22 @@ class WestContactTests(unittest.TestCase):
         self.assertTrue(result["STOP"])
         self.assertFalse(result["movementAuthorized"] or result["contactResponseVerified"]
                          or result["liveBridgeObserved"] or result["executionEligible"])
+
+
+ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
+
+
+@unittest.skipUnless((ROOT/"navigation-live-02/audit-fence01.json").is_file()
+                     and (ROOT/west.support.OWNER/"report.json").is_file(), "LEGION West archive unavailable")
+class RetainedWestTests(unittest.TestCase):
+    def test_four_shortfalls_remain_after_rounding_without_a_contact_claim(self):
+        report = west.review(ROOT)
+        self.assertEqual(report["nonpositiveXYZ"], 5)
+        self.assertEqual(report["float32Rounding"], dict(finiteFaceXYZ=5, serializedTrialMargin=west.MARGIN,
+                                                         insideGuardedShellXYZ=4, insideSerializedTrialXYZ=4))
+        self.assertEqual(report["lowest"]["face"], 10443)
+        self.assertTrue(report["STOP"])
+        self.assertFalse(report["contactResponseVerified"] or report["movementAuthorized"])
 
 
 if __name__ == "__main__":

@@ -6,6 +6,8 @@ The measured capsule is stationary. Moving XYZ candidates are cached positions,
 not simultaneous contacts. The shell and all existing clearance gates are unchanged.
 """
 import argparse
+from fractions import Fraction as F
+from itertools import product
 import json
 import math
 from pathlib import Path
@@ -14,9 +16,11 @@ import struct
 from scripts import replay_guarded_terrain_course as course, waypoint_player_support_1182 as support
 from scripts.compare_physical_player_context_pair import load
 from scripts.replay_physical_defense import check
-from scripts.verify_navigation_sweep import _cross, _sub, read_mesh
+from scripts.verify_navigation_sweep import _cross, _dot, _sub, read_mesh
 from scripts.waypoint_bridge_contact_calibration import FloorContact
+from scripts.waypoint_bridge_contact_fit import MARGIN
 from scripts.waypoint_bridge_transition import SHELL
+from scripts.waypoint_surface_profile import _point, _span
 
 AUDIT = "5D09BAAE96190DDB7F5C96521E26305FA9D63D18BAD75D49125BBA120F746489"
 FLAGS = dict(support.FLAGS, movementAuthorized=False, contactResponseVerified=False, liveBridgeObserved=False)
@@ -63,6 +67,36 @@ def _points(directory, stages, owner):
                        xyz=_xyz(sample["position"]))
 
 
+def _rounding_cell(xyz, radius, triangle):
+    """Can nearest binary32 rounding alone explain a shortfall on this face?"""
+    if tuple(xyz) != struct.unpack("<3f", struct.pack("<3f", *xyz)):
+        return None
+    # Symmetric half-ULPs enclose the cell even at a power-of-two boundary.
+    half = [F(2)**max(-150, math.frexp(v)[1]-25) if v else F(2)**-150 for v in xyz]
+    a, b, c = face = tuple(map(_point, triangle))
+    normal = _cross(_sub(b, a), _sub(c, a))
+    if normal[1] < 0:
+        normal = tuple(-v for v in normal)
+    norm2 = _dot(normal, normal)
+    x, y, z = _point(xyz)
+    center = (x, y+F(radius), z)
+    # Projection and signed separation are affine. If all eight projections
+    # lie on the finite triangle, convexity covers the entire rounding cell.
+    for signs in product((-1, 1), repeat=3):
+        p = tuple(v+s*h for v, s, h in zip(center, signs, half))
+        d = _dot(_sub(p, a), normal)
+        if d <= 0:
+            return None
+        q = tuple(v-n*d/norm2 for v, n in zip(p, normal))
+        if _span(q, q, face, 0) is None:
+            return None
+    gain = sum(abs(n)*h for n, h in zip(normal, half))
+    best = _dot(_sub(center, a), normal)+gain
+    return dict(maximumImprovementY=math.nextafter(float(gain/normal[1]), math.inf),
+                insideGuardedShell=best**2 < norm2*(F(radius)+F(SHELL))**2,
+                insideSerializedTrial=best**2 < norm2*(F(radius)+F(MARGIN))**2)
+
+
 def _summarize(mesh, radius, points):
     floor = FloorContact(mesh)
     groups, unique, observed = {}, {}, []
@@ -74,6 +108,8 @@ def _summarize(mesh, radius, points):
             nx, ny, nz = _cross(_sub(b, a), _sub(c, a))
             unique[xyz] = dict(minusTangentY=y-tangent, face=face, feature=feature,
                                gradeDegrees=math.degrees(math.atan2(math.hypot(nx, nz), abs(ny))))
+            if y <= tangent:
+                unique[xyz]["roundingCell"] = _rounding_cell(xyz, radius, mesh[face])
         groups.setdefault(point["phase"], {})[xyz] = unique[xyz]["minusTangentY"]
         observed.append(dict(point, **unique[xyz]))
     check(observed, "no observations")
@@ -81,7 +117,11 @@ def _summarize(mesh, radius, points):
     minimum = observed[index]
     nearby = [row for row in observed[max(index-1, 0):index+2] if row is not minimum
               and row["stage"] == minimum["stage"] and row["pulse"] == minimum["pulse"]]
+    cells = [row["roundingCell"] for row in unique.values() if row.get("roundingCell")]
     return dict(distinctXYZ=len(unique), nonpositiveXYZ=sum(v["minusTangentY"] <= 0 for v in unique.values()),
+                float32Rounding=dict(finiteFaceXYZ=len(cells), serializedTrialMargin=MARGIN,
+                                     insideGuardedShellXYZ=sum(c["insideGuardedShell"] for c in cells),
+                                     insideSerializedTrialXYZ=sum(c["insideSerializedTrial"] for c in cells)),
                 phases={phase: dict(distinctXYZ=len(values), nonpositiveXYZ=sum(v <= 0 for v in values.values()),
                                     minMinusTangentY=min(values.values()), maxMinusTangentY=max(values.values()))
                         for phase, values in groups.items()},
@@ -106,7 +146,8 @@ def review(patch):
                 pulses=sum(len(row["traces"]) for row in audit["stages"]),
                 **_summarize(mesh, radius, _points(directory, audit["stages"], owner)), **FLAGS,
                 scope="West native W trace phases and settled walking-stage poses. XYZ deduplicated "
-                      "independently per phase and overall. Vertical differences to finite-face tangency "
+                      "independently per phase and overall. Rounding checks only nonpositive XYZ on fixed "
+                      "faces. The serialized Watch margin is a trial on West. Differences to tangency "
                       "are diagnostic only. No synchronous contacts, deck measurements or travel inference.")
 
 
