@@ -264,8 +264,12 @@ public sealed class CurrentBuildFacingTests
             var observations = new List<CurrentBuildFacingCandidate>();
             var options = new Dictionary<string, string>
             {
-                ["--pid"] = "123", ["--start-ticks"] = "456", ["--sha256"] = identity.ExecutableSha256,
-                ["--output"] = path, ["--samples"] = count.ToString(), ["--interval-ms"] = "0"
+                ["--pid"] = "123",
+                ["--start-ticks"] = "456",
+                ["--sha256"] = identity.ExecutableSha256,
+                ["--output"] = path,
+                ["--samples"] = count.ToString(),
+                ["--interval-ms"] = "0"
             };
             Assert.Equal(0, await CurrentBuildFacingSampleCommand.RunAsync(options, TextWriter.Null, default,
                 (_, _, _) => Task.FromResult<IAsyncDisposable>(new Lease(() => Assert.True(session.Disposed))),
@@ -275,9 +279,14 @@ public sealed class CurrentBuildFacingTests
             var expected = Path.Combine(directory.FullName, "legacy.json");
             await JsonReportWriter.WriteNewAsync(expected, new
             {
-                schemaVersion = 1, contractVersion = "native-current-facing-candidate-samples/1",
-                status = "complete", identity, requestedSamples = count, completedSamples = count,
-                observation = observations[^1], observations,
+                schemaVersion = 1,
+                contractVersion = "native-current-facing-candidate-samples/1",
+                status = "complete",
+                identity,
+                requestedSamples = count,
+                completedSamples = count,
+                observation = observations[^1],
+                observations,
                 limitations = new[]
                 {
                     "Owner and consumed bytes are rechecked; sequential reads cannot exclude ABA.",
