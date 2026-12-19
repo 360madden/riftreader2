@@ -1,6 +1,27 @@
 # Current status
 
-**2026-12-19 — Western approaches on LEGION, offline only.** Using the retained build 1182 start (7134.956, 871.77313, 3066.645), the western crop supported two 25-point approaches in source coordinates. Both original Watch goals failed the 0.50 vertical snap limit (0.979 and 1.432). Moving those goals down to terrain still hit placement 223, body 192, triangle 201 on segment 23. The shortened approaches end before that structure. Neither reaches its original destination.
+**2026-12-19 — LEGION offline stairs, bridge and plaza replay. Keep execution off.**
+
+The western approach reached raised goal 0 in the controller model. Combining the terrain with placement 223's ramp brought both goal snaps within 0.08 vertically. The first stair route replayed 29 waypoints and 138 pulses with final XZ error 0.147. Its margin depends on modeled height. No build 1182 traversal was observed.
+
+| Western path | Lower bound at modeled Y | With ±0.01 Y uncertainty |
+|---|---:|---:|
+| Shortened 0 / 1 | 0.3419 / 0.3430 | 0.3331 / 0.3342 |
+| Via stairs 0 | 0.3098 | 0.3012 |
+| Compact stairs 0 | 0.3114 | 0.3014 |
+| Simulated controller 0 | 0.3061 | **0.2962** |
+
+The strict margin is 0.30. The shortened candidates used 99 supplied triangles. Extended paths used their union with local structure faces, retaining 263 triangles after excluding terrain and the four supporting ramp faces 201–204. Face 200 remains in the check even though its lip lies below terrain. Direct paths and the second stair route missed the margin. Following the reconstructed source floor at historical offsets +0.055 and +0.080 reduced controller bounds to 0.2044 and 0.2294. Recheck collision semantics for the buried lip and deck face 207 before admitting any extension. Keep the guard unchanged.
+
+The southern detour to the eastern stairs (`structure-ramp-01/entrances/eastcourse2-sweep.json`) passed the obstacle margin at both offsets. Full geometry gave a lower bound of −0.0089 at +0.055 with 20 sampled contacts, versus +0.0132 at +0.080. At Z 3032, none of 131 probes from X 7233.95 through 7234.60 in 0.005 steps satisfied both checks at +0.055. The obstacle margin first passed at X 7234.245, while the last positive local terrain bound was at X 7234.160. Other bypasses remain untested.
+
+Four independent build 1179 recordings cover the eastern approach, bridge and two plaza legs. The build 1182 speed model reached all 122 goals at each of four starting bearings, with worst final XZ error 0.280. Y came from recorded traces. Gaps of 17.48, 76.70 and 10.20 XZ units remain between regions. Twelve additional legs without matching zone evidence were withheld.
+
+For saved meshes, repeat `--source-review FILE` in `waypoint_local_plan.py` to exclude hits, unresolved findings and unreviewed alternatives. Pulse playback checks saved goal heights and fresh released feedback. Missing heights remain planar. Replay the ramp regression with `python -B -m unittest -k west tests.test_waypoint_long_routes`. To check a specific mesh use `python -B scripts/verify_navigation_sweep.py PATH.json MESH.obj --mesh-sha256 SHA256 --height-error 0.01`. Exit codes 0, 1 and 2 mean supplied surface margin proved, unresolved and invalid input. No result establishes world clearance.
+
+Local evidence under `artifacts/patch-recovery/patch-20261219-01/` includes `bridge-replay-01/summary.json`, `bridge-controller-sim-01.json`, `offline-watch-223-support-01/placement-223-support.json` and `offline-west-7134-01/sweep-01/{summary,envelopes,floor-02/summary}.json`. The local `structure-ramp-01/branch-evidence.json` manifest pins 89 files.
+
+**2026-12-19 — Earlier terrain-only approaches on LEGION, offline only.** Using the retained build 1182 start (7134.956, 871.77313, 3066.645), the western crop supported two 25-point approaches in source coordinates. Both original Watch goals failed the 0.50 vertical snap limit (0.979 and 1.432). Moving those goals down to terrain still hit placement 223, body 192, triangle 201 on segment 23. The shortened approaches end before that structure. Neither reaches its original destination.
 
 | Approach | Terrain endpoint XYZ | Length | Remaining 3D gap | Simulated endpoint error XZ | Minimum sampled separation on simulated track |
 |---|---|---:|---:|---:|---:|
@@ -9,7 +30,7 @@
 
 The planner selected 1 for shorter length. Approach 0 ended closer to its own goal. The original shortened polylines passed 503 sampled capsule checks. The controller simulation used the measured W speed and A/D rates with ideal planar feedback, interpolating Y from the nearest point on the terrain path for geometry checks. Its tracks deviated up to 0.2552 and 0.2255 horizontally. All 540 track samples passed against represented surfaces with radius 0.50, height 1.80 and margin 0.30 plus half the sampling interval. This leaves only about 0.022 and 0.024 extra at the ends. These are discrete samples, with no live movement or swept collision verification.
 
-Keep route execution off. The source transform remains unqualified, with one unknown body and two unresolved placements. The four measured calibration movements agree in bearing to 0.03° and five distinct positions sit about 0.057 above two flat triangles. These points cannot establish horizontal alignment. The next geometry check needs a supported connection to the raised Watch surface and independent landmarks at different elevations. Older bridge traces must keep their original process, build and zone evidence.
+Keep route execution off. The source transform remains unqualified, with one unknown body and two unresolved placements. The four measured calibration movements agree in bearing to 0.03° and five distinct positions sit about 0.057 above two flat triangles. These points cannot establish horizontal alignment. Independent landmarks at different elevations are still needed for registration. Older bridge traces must keep their original process, build and zone evidence.
 
 Evidence on LEGION lives under `artifacts/patch-recovery/patch-20261219-01/offline-west-7134-01/`. The terrain manifest `verification.json` (SHA-256 `F10A6B0B09B7B1A181C391CA44CDB3289D68CC5F1BDD200ACF4062609F300A59`) pins 38 files and eight inputs. Its `replayFromRr2` command reproduces the shortened plan with a fresh output folder. The model manifest `controller-sim-clearance-01/verification.json` (SHA-256 `B66941082AA06D1295483D6A40384E135666BC0A8ABA2A8AB953CF49FEC62366`) binds both simulated tracks and 20 evidence files. For a candidate and its corresponding source review use `python -B scripts/waypoint_navigation_candidate.py inspect CANDIDATE.json --source-review REVIEW.json`. Use `--receipt-record FILE.jsonl N` with the continuous route exporter to select a specific nonblank record starting at 1. The offline controller regression runs under `python -B scripts/validate_cloud_navigation.py --lane all`.
 
