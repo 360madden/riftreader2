@@ -9,12 +9,28 @@ from unittest.mock import patch
 from scripts import guarded_terrain_waypoint as command
 from scripts import replay_guarded_terrain_course as audit
 from scripts import waypoint_seam_reference as seam
+from scripts import waypoint_watch_reference as watch
 
 ROOT = audit.wp.ROOT/"artifacts/patch-recovery/patch-20261219-01"
 START = (7167.748416632669, 871.7831762110117, 3074.1046582920662)
 
 
 class SeamReplayTests(unittest.TestCase):
+    def test_watch_requires_both_exact_inventories(self):
+        pins = {k: dict(referenceSha256=seam.INDEX) for k in seam.DIRECT}
+        pins.update({k: dict(referenceSha256=watch.INDEX) for k in watch.DIRECT})
+        model = dict(meshSha256=watch.FLOOR, directWatchSha256=watch.INDEX, obstacleXZ=pins)
+        self.assertEqual(audit._lane_source(model), "watch")
+        for key in pins:
+            copy = deepcopy(model)
+            del copy["obstacleXZ"][key]
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "signature"):
+                audit._lane_source(copy)
+        for edit in (dict(directSeamSha256=seam.INDEX), dict(directWestSha256=None),
+                     dict(meshSha256=seam.FLOOR), dict(directWatchSha256=seam.INDEX)):
+            with self.assertRaisesRegex(ValueError, "signature"):
+                audit._lane_source(dict(model, **edit))
+
     def test_exact_sources_and_categories(self):
         model = dict(meshSha256=seam.FLOOR, directSeamSha256=seam.INDEX,
                      obstacleXZ={k: dict(referenceSha256=seam.INDEX) for k in seam.DIRECT})
@@ -35,10 +51,10 @@ class SeamReplayTests(unittest.TestCase):
     def test_reader_uses_fixed_files_and_keeps_the_source_in_the_cache_key(self):
         with patch.object(audit, "TerrainFeedback") as build:
             lane = audit._lane_reader(ROOT)
-            for name in ("seam", "west", "transfer", "seam"):
+            for name in ("seam", "west", "transfer", "watch", "seam"):
                 lane(START, 96.18, 2.36, name)
-            self.assertEqual(build.call_count, 3)
-            seam_call, west_call, old = build.call_args_list
+            self.assertEqual(build.call_count, 4)
+            seam_call, west_call, old, watch_call = build.call_args_list
             self.assertEqual(seam_call.args[0], ROOT/"seam-01/terrain.obj")
             self.assertEqual(west_call.args[0], ROOT/"livecheck-position-01/terrain-6912-3072.obj")
             self.assertEqual(old.args, west_call.args)
@@ -46,6 +62,9 @@ class SeamReplayTests(unittest.TestCase):
             self.assertIsNone(seam_call.kwargs["west_root"])
             self.assertEqual(west_call.kwargs["west_root"], ROOT)
             self.assertIsNone(old.kwargs["west_root"])
+            self.assertEqual(watch_call.args[0], ROOT/"watch-01/terrain.obj")
+            self.assertEqual(watch_call.kwargs["watch_root"], ROOT)
+            self.assertIsNone(watch_call.kwargs["seam_root"])
             with self.assertRaises(ValueError):
                 lane(START, 96.18, 2.36, "changed")
 
@@ -62,7 +81,22 @@ class SeamReplayTests(unittest.TestCase):
             self.assertIsNone(build.call_args.kwargs["west_root"])
             with self.assertRaises(SystemExit):
                 command.main(args+["--west-root", "a"])
+            with self.assertRaises(SystemExit):
+                command.main(args+["--watch-root", "a"])
             self.assertEqual(build.call_count, 1)
+            self.assertEqual(command.main(["--watch-root" if k == "--seam-root" else k for k in args]), 2)
+            self.assertEqual(build.call_args.kwargs["watch_root"], Path("a"))
+            self.assertIsNone(build.call_args.kwargs["seam_root"])
+
+    @unittest.skipUnless((ROOT/"watch-01/index.json").is_file(), "Local Watch package unavailable")
+    def test_last_walking_guide_stops_before_bridge(self):
+        lane = audit._lane_reader(ROOT)
+        origin = (7219.45-8/3, 871.7761865234374, 3050.)
+        guard = lane(origin, 90., 8/3, "watch")
+        self.assertEqual(audit._lane_source(guard.model), "watch")
+        self.assertGreater(guard.model["minimumObstacleXZ"], .92)
+        with self.assertRaisesRegex(ValueError, "insufficient"):
+            lane(tuple(guard.model["goalXYZ"]), 90., 1., "watch")
 
     @unittest.skipUnless((ROOT/"seam-01/index.json").is_file(), "Local seam package unavailable")
     def test_auditor_verifies_real_crossing(self):

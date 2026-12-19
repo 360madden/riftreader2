@@ -327,6 +327,8 @@ def main(argv=None):
                         help="Recompute the pinned West mesh and anchor distances from this archive")
     source.add_argument("--seam-root", type=Path,
                         help="Check the pinned four-tile seam using this archive and its seam-01/terrain.obj")
+    source.add_argument("--watch-root", type=Path,
+                        help="Check the pinned Watch approach using this archive and watch-01/terrain.obj")
     parser.add_argument("--reference", nargs=2, action="append", required=True, metavar=("FILE", "SHA256"))
     parser.add_argument("--origin", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"))
     parser.add_argument("--lane-bearing", type=float, required=True)
@@ -348,7 +350,7 @@ def main(argv=None):
         refs = [(Path(path), pin) for path, pin in args.reference]
         terrain = TerrainFeedback(args.floor, refs, wp.Position(*args.origin), args.lane_bearing,
                                   args.lane_length, lateral=1., padding=1.75,
-                                  west_root=args.west_root, seam_root=args.seam_root)
+                                  west_root=args.west_root, seam_root=args.seam_root, watch_root=args.watch_root)
         goal = None if args.station is None else terrain.goal(args.station)
         data = _load(args.target.absolute())
         target = data.get("target", data)

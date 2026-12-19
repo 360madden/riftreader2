@@ -16,7 +16,7 @@ from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import MovementAction, Position, planar_distance
 from scripts.replay_physical_defense import check, ticks
 from scripts.waypoint_heading import choose_turn, damp_lane_turn
-from scripts import waypoint_seam_reference as seam
+from scripts import waypoint_seam_reference as seam, waypoint_watch_reference as watch
 from scripts.waypoint_terrain_feedback import TerrainFeedback
 from scripts.waypoint_west_reference import DIRECT, PROJECTION
 
@@ -123,6 +123,13 @@ def _direct_west(model):
 def _lane_source(model):
     pins = {name: row["referenceSha256"] for name, row in model["obstacleXZ"].items()}
     direct = {k for k, pin in pins.items() if pin == seam.INDEX}
+    approach = {k for k, pin in pins.items() if pin == watch.INDEX}
+    if approach or "directWatchSha256" in model or model.get("meshSha256") == watch.FLOOR:
+        check(model.get("directWatchSha256") == watch.INDEX and model.get("meshSha256") == watch.FLOOR
+              and approach == set(watch.DIRECT) and direct == set(seam.DIRECT)
+              and "directSeamSha256" not in model and "directWestSha256" not in model
+              and PROJECTION not in pins.values(), "invalid direct Watch signature")
+        return "watch"
     if direct or "directSeamSha256" in model or model.get("meshSha256") == seam.FLOOR:
         check(model.get("directSeamSha256") == seam.INDEX and model.get("meshSha256") == seam.FLOOR
               and direct == set(seam.DIRECT) and "directWestSha256" not in model
@@ -137,11 +144,13 @@ def _lane_reader(patch):
 
     @lru_cache(maxsize=4)
     def lane(origin, bearing, distance, source):
-        check(source in ("seam", "west", "transfer"), "unknown lane source")
-        floor = patch/("seam-01/terrain.obj" if source == "seam" else "livecheck-position-01/terrain-6912-3072.obj")
+        check(source in ("watch", "seam", "west", "transfer"), "unknown lane source")
+        floor = (patch/f"{source}-01/terrain.obj" if source in ("seam", "watch")
+                 else patch/"livecheck-position-01/terrain-6912-3072.obj")
         return TerrainFeedback(floor, refs, Position(*origin), bearing, distance, lateral=1., padding=1.75,
                                west_root=patch if source == "west" else None,
-                               seam_root=patch if source == "seam" else None)
+                               seam_root=patch if source == "seam" else None,
+                               watch_root=patch if source == "watch" else None)
     return lane
 
 
@@ -302,6 +311,8 @@ def _stage(folder, basis, lane):
         metrics["directWestSha256"] = PROJECTION
     if "directSeamSha256" in model:
         metrics["directSeamSha256"] = seam.INDEX
+    if "directWatchSha256" in model:
+        metrics["directWatchSha256"] = watch.INDEX
     owner = (target, identity, binding, review["sourceIdentitySha256"], review["epoch"])
     return metrics, owner, poses, idle[0], idle[-1]
 
