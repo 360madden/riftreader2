@@ -1,20 +1,20 @@
 # RR2 roadmap
 
-**December 20, LEGION.** Continue local steering and terrain checks under one
-physical owner. Prioritize survival between pulses as well as during a hold.
-Require a current in-world player, paired advancing addon and native evidence,
-foreground and clean release. Keep movement stopped through any hazard. Only
-the operator-confirmed defensive 4 is in scope on fresh hostile NPC damage.
-After manual intervention wait for handoff and reacquire the pose. A stop
-inside a lane needs a fresh match to its unique interior. Keep defense
-available through the final post-idle report. Use the
-addon's eight retained reports because the old scan missed updates as the
-session aged. Extend the 42.37-unit trip with automatic turn or walk selection
-on the 32-stage West approach. Stop before the ramp and retain the historical
-fence after goal 116. The 80-stage course works under moderate modeled drift.
-The measured player radius and West positions leave the bridge shell conflict
-open. Compare joint position and stored ground reads at the planned Seam 4
-stop and on the ramp before a crossing. See [current results](../status.md).
+**December 20, LEGION.** Keep RIFT closed and continue offline. The western
+bypass avoids the steep seam and reversing connector. It reaches the ramp
+stop in 36 walking legs. The 84-leg simulation clears seven modeled motion
+tracks, but the deck shell still fails under stress. Retain the stop before
+the ramp and the historical fence after goal 116. Ground response and
+physical obstacle extents remain unresolved. See [current results](../status.md).
+
+For any later authorized run, reacquire the player, foreground, reviewed
+view, calibration and paired addon and native feedback under one owner.
+Use the publisher ring and verify release. Keep defense available during map
+work, holds and settling through the final post-idle report. Only the
+confirmed defensive 4 is in scope on verified lower-level hostile NPC damage.
+Stop travel on every hazard. After handoff, match a fresh pose to one anchor
+or lane interior. Verify the first western bypass turn and compare joint
+position and ground reads at seam goal 3 before extending the 42.37-unit trip.
 
 **November 27 navigation priority:** Resume functional local navigation ahead of
 additional player-stat discovery. The coordinate-driven local planner now
