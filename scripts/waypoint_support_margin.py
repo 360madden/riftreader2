@@ -12,10 +12,12 @@ from pathlib import Path
 import sys
 
 if __package__:
+    from .waypoint_support_contact import contact_bound
     from .verify_navigation_sweep import _cross, _dot, _sub, read_mesh
     from .waypoint_navigation_candidate import MAX_CANDIDATE_BYTES, _read_document, _xyz
     from .waypoint_terrain_clearance import _key, sweep_track
 else:
+    from waypoint_support_contact import contact_bound
     from verify_navigation_sweep import _cross, _dot, _sub, read_mesh
     from waypoint_navigation_candidate import MAX_CANDIDATE_BYTES, _read_document, _xyz
     from waypoint_terrain_clearance import _key, sweep_track
@@ -59,7 +61,11 @@ def _offline(doc):
             and doc["navigationQualified"] is False and doc["worldCollisionVerified"] is False)
 
 
-def review(replay, model, mesh, *, replay_sha256, mesh_sha256, shell, height_error=None):
+def review(replay, model, mesh, *, replay_sha256, mesh_sha256, shell, height_error=None,
+           support_lift=None, obstacle_shell=None):
+    if ((support_lift is None) != (obstacle_shell is None)
+            or (support_lift is not None and height_error is not None)):
+        raise ValueError("contact review requires both lift and obstacle shell with original errors")
     runs, digest = _read_document(replay, MAX_CANDIDATE_BYTES)
     guide, model_digest = _read_document(model, MAX_CANDIDATE_BYTES)
     if digest != replay_sha256.upper() or runs["model"] != model_digest:
@@ -116,7 +122,10 @@ def review(replay, model, mesh, *, replay_sha256, mesh_sha256, shell, height_err
                           positiveSeparationProved=result["positiveSeparationProved"],
                           approximateLowerBound=result["approximateLowerBound"],
                           endpointExample=min(examples, key=lambda e: e["shellGap"], default=None))
-    return dict(schema="rr2.support-shell/1", replaySha256=digest, modelSha256=model_digest,
+        if support_lift is not None:
+            rows[name]["contact"] = contact_bound(track, guide, triangles, shell=shell,
+                                                  lift=support_lift, obstacle_shell=obstacle_shell)
+    report = dict(schema="rr2.support-shell/1", replaySha256=digest, modelSha256=model_digest,
                 meshSha256=mesh_digest, sharedFaces=len(faces), shell=shell,
                 horizontalError=radial, heightError=vertical, replayHeightError=runs["vertical"],
                 tracks=len(rows), results=rows,
@@ -127,6 +136,14 @@ def review(replay, model, mesh, *, replay_sha256, mesh_sha256, shell, height_err
                 scope="Shared support triangles and hypothetical shell only. No obstacle or live contact claim.",
                 STOP=True, simulationOnly=True, navigationQualified=False, executionEligible=False,
                 worldCollisionVerified=False, inputSent=False)
+    if support_lift is not None:
+        report["contactModel"] = dict(
+            maxUpwardCorrection=support_lift, obstacleShell=obstacle_shell, strictObstacleMargin=.30,
+            boundedTracks=sum(row["contact"]["bounded"] for row in rows.values()),
+            scope="Conditional upward response on connected source supports only. "
+                  "Obstacle coverage limited to remaining mesh and supplied distinct triangles. "
+                  "No cylinders, live contact, correction authority or change to the raw decision.")
+    return report
 
 
 def main(argv=None):
@@ -137,6 +154,8 @@ def main(argv=None):
     parser.add_argument("--mesh-sha256", required=True)
     parser.add_argument("--shell", type=float, required=True, help="outward shell in world units")
     parser.add_argument("--height-error", type=float, help="sensitivity test instead of replay Y error")
+    parser.add_argument("--support-lift", type=float, help="conditional vertical response budget")
+    parser.add_argument("--obstacle-shell", type=float, help="shell on all distinct obstacles for lift test")
     args = parser.parse_args(argv)
     try:
         report = review(**vars(args))

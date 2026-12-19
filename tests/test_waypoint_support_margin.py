@@ -93,3 +93,63 @@ class SupportShellTests(unittest.TestCase):
         self.track["continuousXYZ"] = [[False, 0, 0], [1, 0, 0]]
         with self.assertRaisesRegex(ValueError, "path point"):
             self.run_review()
+
+    def contact(self, lift=.0125, **kwargs):
+        self.guide.update(offset=.06, slopeAdjusted=True,
+                          distinct=[[[0, 4, -1], [1, 4, 1], [-1, 4, 1]]])
+        self.track.setdefault("trace", self.track["continuousXYZ"])
+        return self.run_review(support_lift=lift, obstacle_shell=.1, **kwargs)
+
+    def test_conditional_contact_never_replaces_raw_failure(self):
+        report = self.contact()
+        self.assertEqual(report["proved"], 0)
+        self.assertEqual(report["overlapExamples"], 1)
+        self.assertEqual(report["contactModel"]["boundedTracks"], 1)
+        response = report["results"]["forward"]["contact"]
+        self.assertTrue(response["contactFromBelow"])
+        self.assertAlmostEqual(response["coreGap"], .04)
+        self.assertAlmostEqual(response["liftedGap"], .0025)
+        self.assertTrue(response["strictObstacleMarginProved"])
+        self.assertFalse(report["executionEligible"])
+        self.assertTrue(report["STOP"])
+
+    def test_lift_cannot_invent_clearance_or_relax_obstacle_margin(self):
+        self.assertEqual(self.contact(lift=.01)["contactModel"]["boundedTracks"], 0)
+        self.mesh.write_text("v -2 0 -2\nv 2 0 -2\nv 0 0 2\nf 1 2 3\n"
+                             "v -1 2.29 -1\nv 1 2.29 -1\nv 0 2.29 1\nf 4 5 6\n")
+        # The overhead obstacle passes without correction, fails with lift.
+        self.assertTrue(self.contact(lift=.005)["results"]["forward"]["contact"]["strictObstacleMarginProved"])
+        result = self.contact()["results"]["forward"]["contact"]
+        self.assertFalse(result["strictObstacleMarginProved"])
+        self.assertFalse(result["bounded"])
+
+    def test_contact_keeps_disconnected_duplicates_as_obstacles(self):
+        # Exact duplicate of a listed floor, outside the centerline; no seam.
+        self.guide["supports"].append([[.3, 0, -.1], [.5, 0, -.1], [.4, 0, .1]])
+        self.mesh.write_text(self.mesh.read_text() + "v .3 0 -.1\nv .5 0 -.1\nv .4 0 .1\nf 5 6 7\n")
+        result = self.contact()["results"]["forward"]["contact"]
+        self.assertEqual(result["rejectedDuplicates"], 1)
+        self.assertFalse(result["bounded"])
+
+    def test_wrong_reconstruction_or_lowered_uncertainty_refused(self):
+        with self.assertRaisesRegex(ValueError, "original errors"):
+            self.contact(height_error=.001)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            self.contact(lift=.03)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            self.contact(shell=.15)
+        self.track["trace"] = [[0, .061, 0], [.1, .06, 0]]
+        with self.assertRaisesRegex(ValueError, "sampled height"):
+            self.contact()
+        self.track["trace"][0][1] = .06
+        self.track["continuousXYZ"][0][1] = .07
+        with self.assertRaisesRegex(ValueError, "reconstruction"):
+            self.contact()
+
+    def test_above_cap_and_steep_plane_never_classified_as_upward_contact(self):
+        from scripts.waypoint_support_contact import _under_cap
+        path = [[0, .06, 0], [0, .06, .1]]
+        overhead = [[-1, .54, -1], [1, .54, -1], [0, .54, 1]]
+        self.assertFalse(_under_cap(path, [overhead], .01, .02, .05))
+        steep = [[-1, -3, -1], [1, -1, -1], [0, -2, 1]]
+        self.assertFalse(_under_cap(path, [steep], .01, .02, .05))
