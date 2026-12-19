@@ -291,6 +291,7 @@ class TripBudget:
     started: float
     pulses: int = 0
     hold_ms: int = 0
+    walk_yaw_varied: bool = False
 
     def check(self, action=None):
         if time.monotonic() - self.started > MAX_TRIP_SECONDS:
@@ -679,7 +680,8 @@ def align_heading(adapter, target, current, stop, lease, budget, emit, *, focus=
             raise WaypointError("Facing exceeded its 20-second budget")
         if budget is not None:
             budget.check()
-        action = choose_turn(current.bearing, target, rates)
+        action = choose_turn(current.bearing, target, rates,
+                             trim=budget is not None and budget.walk_yaw_varied)
         if action is None:
             return current, actions
         if stop.is_set():
@@ -849,6 +851,9 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
                     beforeSource=before.source, afterSource=current.source)
             feedback = controller.record_feedback(current.position, time.monotonic() - started)
             check_leg_pose(current)
+            # Preserve the normal pulse trace unless forward feedback shows yaw variation.
+            if face_waypoints and budget is not None and abs(heading_error(current.bearing, before.bearing)) > .01:
+                budget.walk_yaw_varied = True
             emit({"status": feedback.status, "position": asdict(current.position),
                   "acquired":current.acquired,"distance": feedback.distance_after, "pulse": len(actions), "bearing": current.bearing,
                   "key": action.key, "holdMs": action.hold_ms})

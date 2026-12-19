@@ -69,6 +69,35 @@ class HeadingTests(unittest.TestCase):
         self.assertTrue(all(not focus for _, focus in adapter.calls[1:]))
         self.assertEqual(result["totalHoldMs"], sum(a.hold_ms for a, _ in adapter.calls))
 
+    def test_small_walk_drift_leaves_margin_on_next_alignment_only(self):
+        class DriftingRift(TurningRift):
+            def pulse(self, action, *, focus):
+                receipt = super().pulse(action, focus=focus)
+                if action.key == "w":
+                    self.bearing += .08
+                return receipt
+
+        # One W reaches .6 and leaves a 3.95 degree error to the next point.
+        # Another W without a correction would cross the hard four-degree limit.
+        angle = math.radians(-3.87)
+        points = [("First", 0, .6), ("Next", math.sin(angle), .6 + math.cos(angle))]
+        adapter = DriftingRift()
+        legs = run_route(adapter, points, ImmediateStop(), face_waypoints=True)
+        self.assertEqual(legs[-1]["status"], "arrived")
+        self.assertEqual([a.key for a, _ in adapter.calls][:2], ["w", "d"])
+        self.assertEqual(adapter.calls[1][0].hold_ms, 20)
+        self.assertFalse(adapter.calls[1][1])
+        self.assertEqual(legs[-1]["turnPulses"], 1)
+
+        steady = TurningRift()
+        run_route(steady, points, ImmediateStop(), face_waypoints=True)
+        self.assertTrue(all(action.key == "w" for action, _ in steady.calls))
+
+    def test_optional_alignment_trim_must_improve_with_minimum_turn(self):
+        rates = {"a": .5, "d": -.5}
+        self.assertIsNone(choose_turn(0, 3.8, rates, trim=True))
+        self.assertIsNone(choose_turn(0, -3.8, rates, trim=True))
+
     def test_forward_progress_cannot_hide_heading_drift(self):
         class DriftingRift(TurningRift):
             def pulse(self, action, *, focus):
