@@ -599,6 +599,10 @@ class PhysicalAdapter:
             raise WaypointError("Turn calibration direction or speed invalid")
         return rates
 
+    def _dispatch_pulse(self, command, action):
+        return subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
     def pulse(self, action, *, focus, measurement_path=None, trace_xyz=False):
         """Optionally retain helper XYZ on one foreground translation, never on turns."""
         command = [str(physical_rift._native_reader_path()), "move-key", "--pid", str(self.pid),
@@ -625,8 +629,7 @@ class PhysicalAdapter:
             measurement_start = datetime.now(timezone.utc)
         # Do not kill the helper to implement STOP: its bounded executor owns
         # unconditional key release. STOP latches and prevents the next pulse.
-        completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
-                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        completed = self._dispatch_pulse(command, action)
         try:
             receipt = json.loads(completed.stdout.splitlines()[-1])
         except (ValueError, IndexError) as exc:

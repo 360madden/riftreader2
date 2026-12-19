@@ -1,0 +1,339 @@
+"""One guarded physical turn or local ground waypoint, with no automatic restart.
+
+This is a bounded, reviewed local experiment. It intentionally requires an
+existing physical calibration, verified foreground image, fresh survival
+binding and explicit consent to both motion and one conditional defensive 4.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts import physical_rift, physical_waypoints as wp
+from scripts.capture_physical_telemetry_zone import native_zone
+from scripts.physical_defense_window import DefenseWindow, DefenseError, _check, _load, last_input, verified_review
+from scripts.survival_live import _strict_object
+from scripts.waypoint_motion_interlock import validate_release
+from scripts.waypoint_terrain_feedback import TerrainFeedback
+
+
+def _save(path, value):
+    with path.open("x", encoding="utf-8") as out:
+        json.dump(value, out, indent=2, allow_nan=False)
+
+
+def _point(row):
+    return wp.Position(*(row[k] for k in "xyz"))
+
+
+def _new_pose(previous, current):
+    _check(0 <= time.monotonic()-current.acquired <= 2, "stale-pose")
+    if previous is not None:
+        _check(previous.source != current.source and current.acquired > previous.acquired,
+               "repeated-pose")
+
+
+class MotionGate:
+    """Service every addon generation, including during reads, holds and settling.
+
+    The foreground owner waits for an independent interlock release receipt
+    before servicing a hazard. The sampler can publish the motion STOP at any
+    point, including while the owner is inside a native operation.
+    """
+    def __init__(self, window, pool):
+        self.window, self.pool = window, pool
+        self.interrupted = False
+        self.pulses = 0
+
+    def check(self):
+        w = self.window
+        w._guard()
+        w._drain()
+        if w.stream.hazardous or w.stop.movement_file.exists():
+            if not self.interrupted and (w.stream.hazardous or w.native.alert):
+                self.interrupted = True
+                w.monitor(6.)
+            raise wp.Stopped("Encounter or motion STOP. No route resumption.")
+        _check(w.decision["action"] == "watch" and w.release is None, "unresolved-defense")
+
+    def is_set(self):
+        if self.window.stop.is_set():
+            return True
+        self.check()
+        return False
+
+    def idle(self):
+        self.check()
+        try:
+            self.window.idle_check()
+        except DefenseError:
+            self.check()
+            raise
+        self.check()
+
+    def wait(self, seconds):
+        deadline = time.monotonic()+seconds
+        while not self.is_set():
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                return False
+            self.window.stop.wait(min(.025, remaining))
+        return True
+
+    def observe_during(self, function, *args, **kwargs):
+        self.check()
+        task = self.pool.submit(function, *args, **kwargs)
+        while not task.done():
+            # The sampler has already revoked motion on a hazard. Drain in
+            # order, but do not borrow a second native read lease for a
+            # defense preflight until this one has returned successfully.
+            self.window._guard()
+            self.window._drain()
+            self.window.stop.wait(.025)
+        result = task.result()
+        self.check()
+        return result
+
+    def move(self, dispatch, command, action, pose):
+        w = self.window
+        self.check()
+        _check(w.defend and w.remaining() >= 4 and self.pulses < 5
+               and action.key in ("a", "d", "w") and type(action.hold_ms) is int
+               and 20 <= action.hold_ms <= 150, "motion-budget")
+        _check(Path(command[0]).absolute() == w.reader.absolute() and command[1] == "move-key"
+               and "--no-focus" in command and "--execute" in command
+               and (action.key != "w" or "--trace-xyz" in command), "unexpected-motion-request")
+        self.idle()
+        before = w.native.tick
+        cmd = [*command, "--interlock-stop-file", str(w.stop.movement_file),
+               "--expect-input-tick", str(before), "--owner-pid", str(w.native.owner[0]),
+               "--owner-start-ticks", str(w.native.owner[1]), "--expect-player-key", str(w.key),
+               "--max-health", str(w.maximum)]
+        w.stream.require_current(w.last)
+        _check(0 <= time.monotonic()-pose.acquired < 2 and w.remaining() >= 3.5,
+               "pose-or-review-expired")
+        self.pulses += 1
+        task = self.pool.submit(dispatch, cmd, action)
+        # No unrelated input or attack until this pulse has a verified release.
+        fault = None
+        while not task.done():
+            if fault is None:
+                try:
+                    w._drain()
+                except BaseException as exc:
+                    w.stop.set()
+                    fault = exc
+            time.sleep(.015)
+        completed = task.result()
+        receipt = json.loads(completed.stdout, object_pairs_hook=_strict_object)
+        _save(w.root / f"delivery-{self.pulses}.json", receipt)
+        if fault is not None:
+            raise fault
+        expected_exit = 2 if receipt.get("status") in ("blocked", "input-uncertain") else 0
+        _check(completed.returncode == expected_exit, "motion-exit-disagreement")
+        pins = dict(target=w.target, unit_key=w.key, max_health=w.maximum,
+                    owner=w.native.owner, stop_file=w.stop.movement_file, input_tick=before,
+                    key=action.key, hold_ms=action.hold_ms, now=datetime.now(timezone.utc))
+        if receipt.get("reason") == "interlock-idle-changed-before-admission":
+            from scripts.waypoint_motion_interlock import validate_withheld
+            w.stop.release_motion()
+            tick = validate_withheld(receipt, **pins)
+            _check(tick == before == last_input(), "external-input-at-motion-veto")
+            self.interrupted = True
+            w.monitor(6.)
+            raise wp.Stopped("Player left idle before movement. Travel remains stopped.")
+        tick = validate_release(receipt, **pins,
+                                hazard=w.stream.hazardous and w.stop.movement_file.exists())
+        _check(tick == last_input(), "external-input-after-motion")
+        w.native.tick = tick
+        self.check()
+        return completed
+
+
+class GuardedAdapter(wp.PhysicalAdapter):
+    gate = latest = expected = None
+
+    def attach(self, gate, terrain):
+        _check(self.gate is None and self.target == gate.window.target
+               and self.unit_key == str(gate.window.key)
+               and terrain.model["host"].casefold() == self.host.casefold(), "motion-binding")
+        self.gate, self.terrain = gate, terrain
+        self.goal = self.anchor = None
+        self.turns = 0
+
+    def read(self, *, include_target=False):
+        if self.gate is None:
+            return super().read(include_target=include_target)
+        _check(not include_target, "self-only")
+        pose = self.gate.observe_during(super().read)
+        _new_pose(self.latest, pose)
+        height = self.terrain.check(pose.position)
+        if self.expected is not None:
+            _check(wp.spatial_distance(pose.position, self.expected) < .020, "trace-pose-disagreement")
+            self.expected = None
+        if self.goal is None and self.anchor is not None:
+            _check(wp.spatial_distance(pose.position, self.anchor) < .020, "turn-displacement")
+        self.latest = pose
+        path = self.gate.window.root / "poses.jsonl"
+        with path.open("a", encoding="utf-8") as out:
+            out.write(json.dumps(dict(**asdict(pose), terrain=height,
+                                      sha256=hashlib.sha256(Path(pose.source).read_bytes()).hexdigest().upper()),
+                                 allow_nan=False)+"\n")
+        return pose
+
+    def _dispatch_pulse(self, command, action):
+        return self.gate.move(super()._dispatch_pulse, command, action, self.latest)
+
+    def pulse(self, action, *, focus):
+        _check(self.gate is not None and focus is False and self.anchor is not None, "unreviewed-pulse")
+        start = self.latest.position
+        angle = abs(wp.heading_error(self.desired, self.latest.bearing))
+        if action.key in ("a", "d"):
+            _check(angle <= (100 if self.goal is None else 35)
+                   and self.turns < (5 if self.goal is None else 2), "reviewed-turn-limit")
+            self.turns += 1
+            return super().pulse(action, focus=False)
+        _check(action.key == "w" and self.goal is not None and angle <= 4, "forward-heading")
+        model = self.terrain.predict(start, self.goal, action, self.calibrations(self.latest)["w"])
+        index = self.gate.pulses+1
+        path = self.gate.window.root / f"measured-{index}.json"
+        receipt = super().pulse(action, focus=False, measurement_path=path, trace_xyz=True)
+        feedback = receipt["xyzFeedback"]
+        points = [_point(feedback["beforeXYZ"]), *map(_point, receipt["xyzTrace"]["samples"]),
+                  _point(feedback["afterXYZ"])]
+        self.expected = points[-1]
+        trace = self.terrain.trace(start, self.goal, points, leg_start=self.anchor, max_travel=model["maxTravel"])
+        _save(path.with_name(f"terrain-{index}.json"), dict(model=model, trace=trace))
+        return receipt
+
+
+def _verify_player(pose, frame, key):
+    p = frame["player"]
+    coords = tuple(float(p["coord"+a]) for a in "XYZ")
+    _check(p["id"].lower() == f"u{key:016x}" and p["player"] is True
+           and math.dist(coords, (pose.position.x, pose.position.y, pose.position.z)) <= .02,
+           "lua-pose-disagreement")
+
+
+def _goal(adapter, start, goal, angle):
+    _check((goal is None) != (angle is None), "one-destination-required")
+    adapter.goal, adapter.anchor = goal, start.position
+    if goal is not None:
+        _check(.30 < wp.planar_distance(start.position, goal) <= 3.25, "local-distance-limit")
+        angle = math.degrees(math.atan2(goal.x-start.position.x, goal.z-start.position.z))
+    _check(math.isfinite(angle) and -180 <= angle <= 180
+           and abs(wp.heading_error(angle, start.bearing)) <= (100 if goal is None else 35),
+           "local-turn-limit")
+    adapter.desired = angle
+
+
+def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None):
+    """Run one stage under a current authorization. Arrival never starts another."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        gate = MotionGate(window, pool)
+        adapter.attach(gate, terrain)
+
+        def log(event):
+            with (window.root / "events.jsonl").open("a", encoding="utf-8") as out:
+                out.write(json.dumps(event, allow_nan=False)+"\n")
+
+        zone_read = gate.observe_during(native_zone, adapter.selection, window.root, "zone",
+                                        read=physical_rift.read_native)
+        _check(zone_read["zoneIdCandidate"] == zone, "zone-changed")
+        start = wp.read_stationary(adapter, gate)
+        _verify_player(start, window.last.frame, window.key)
+        _check(wp.planar_distance(start.position, terrain.origin) <= .30, "unexpected-start")
+        _goal(adapter, start, goal, angle)
+        _save(window.root / "start.json",
+              dict(start=asdict(start), goal=asdict(goal) if goal is not None else None,
+                   heading=adapter.desired, zone=zone_read, binding=adapter.binding,
+                   review=window.review["imageSha256"], terrain=terrain.model))
+        gate.idle()
+        if not window.defend:
+            return dict(status="observed-only", start=asdict(start.position), bearing=start.bearing,
+                        heading=adapter.desired, inputSent=False)
+        budget = wp.TripBudget(time.monotonic())
+        if goal is None:
+            final, turns = wp.align_heading(adapter, angle, start, gate, gate, budget, log, focus=False)
+            result = dict(status="facing", position=asdict(final.position), bearing=final.bearing,
+                          headingError=wp.heading_error(angle, final.bearing), pulses=len(turns),
+                          actions=turns, allPulsesReleased=True)
+        else:
+            result = wp.run_leg(adapter, goal.x, goal.z, gate, log, focus=False, reservation=gate,
+                                budget=budget, face_waypoints=True, goal_y=goal.y,
+                                arrival_bounds=wp.ArrivalBounds.independent_reads(
+                                    horizontal_error=.01, height_error=.020327))
+        _save(window.root / "result.json", result)
+        settled = wp.verify_stopped_pose(adapter, after=result["status"])
+        _save(window.root / "settled.json", settled)
+        _check(settled["status"] == "pass" and result["allPulsesReleased"]
+               and result["pulses"] == gate.pulses, "unverified-stop")
+        gate.check()
+        _verify_player(adapter.latest, window.last.frame, window.key)
+        gate.idle()
+        return {k: result[k] for k in ("status", "position", "bearing", "pulses", "distance",
+                                       "headingError", "allPulsesReleased") if k in result}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", type=Path, required=True)
+    parser.add_argument("--session-file", type=Path, required=True)
+    parser.add_argument("--unit-key", type=int, required=True)
+    parser.add_argument("--max-health", type=int, required=True)
+    parser.add_argument("--zone-id", required=True)
+    parser.add_argument("--basis-sha256", required=True)
+    parser.add_argument("--review-dir", type=Path, required=True)
+    parser.add_argument("--reviewed-image-sha256", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--floor", type=Path, required=True)
+    parser.add_argument("--reference", nargs=2, action="append", required=True, metavar=("FILE", "SHA256"))
+    parser.add_argument("--origin", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"))
+    parser.add_argument("--lane-bearing", type=float, required=True)
+    parser.add_argument("--lane-length", type=float, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--turn-to", type=float)
+    action.add_argument("--station", type=float)
+    parser.add_argument("--execute", action="store_true", help="Execute this single reviewed movement stage")
+    parser.add_argument("--defend", action="store_true", help="Confirm top-row 4 is the authorized Sweeping Strike")
+    args = parser.parse_args(argv)
+    if args.execute != args.defend:
+        parser.error("Supply both --execute and --defend or neither for a read-only preflight")
+    try:
+        _check(0 < args.lane_length <= 4 and math.isfinite(args.lane_bearing), "invalid-lane")
+        refs = [(Path(path), pin) for path, pin in args.reference]
+        terrain = TerrainFeedback(args.floor, refs, wp.Position(*args.origin), args.lane_bearing,
+                                  args.lane_length, lateral=1., padding=1.75)
+        goal = None if args.station is None else terrain.goal(args.station)
+        data = _load(args.target.absolute())
+        target = data.get("target", data)
+        session = args.session_file.read_text(encoding="ascii").strip()
+        review = verified_review(args.review_dir.absolute(), target, args.reviewed_image_sha256)
+        adapter = GuardedAdapter(target["hostName"], target["processId"])
+        _check(adapter.target == target and adapter.basis_sha == args.basis_sha256.upper()
+               and adapter.unit_key == str(args.unit_key), "changed-calibration-or-target")
+        with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
+                           physical_rift._native_reader_path().absolute(), review, defend=args.defend) as window:
+            result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to)
+        _check(not window.stream.hazardous, "post-action-hazard")
+        print(json.dumps(dict(result, STOP=True, automaticResume=False, navigationQualified=False)))
+        return 0
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, AttributeError, OverflowError) as exc:
+        print(json.dumps(dict(status="halted", reason=str(exc)[:200], STOP=True, automaticResume=False)))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
