@@ -258,6 +258,26 @@ class StreamTests(unittest.TestCase):
             self.read(sample(3, 10.04))
         self.assertEqual(len(self.failures), 1)
 
+    def test_packed_coverage_is_opt_in_and_preserves_binding_and_consecutive_frames(self):
+        self.reader.assert_called_once_with(TARGET, self.nonce, PLAYER, None,
+                                            coverage_sha256=None, local_1182=False, compact=False)
+        self.s = self.make(self.nonce, packed=True, local_1182=True)
+        self.feed.closing = self.s._closing
+        self.reader.assert_called_with(TARGET, self.nonce, PLAYER, None, coverage_sha256=None,
+                                       local_1182=True, compact=False, packed=True)
+        with self.assertRaisesRegex(stream.StreamError, "gap"), self.s:
+            self.s.require_current(self.fresh())
+            self.read(sample(4, 10.04))
+        self.assertTrue(self.s.hazardous)
+        self.assertEqual(len(self.failures), 1)
+
+    def test_packed_coverage_rejects_mixed_modes_before_opening_wire(self):
+        for options in (dict(packed=0), dict(packed=1), dict(packed=None), dict(packed=True, compact=True),
+                        dict(packed=True, coverage_sha256="A"*64), dict(packed=True, start_address=0x2000000)):
+            with self.subTest(options=options), self.assertRaisesRegex(stream.StreamError, "invalid-packed-option"):
+                self.make(self.nonce, **options)
+        self.assertEqual(self.reader.call_count, 1)
+
     def test_sparse_is_explicit_and_unknown_by_default(self):
         with self.assertRaisesRegex(stream.StreamError, "invalid-sparse-option"):
             self.make(self.nonce, allow_sparse=1)

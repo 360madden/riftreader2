@@ -1,11 +1,15 @@
 """Synthetic native and foreground receipts. No desktop or game access."""
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from scripts import physical_defense_window as window
+from scripts import physical_survival_stream as stream
+from tests.test_physical_survival_wire import NONCE, PLAYER, TARGET as WIRE_TARGET
 
 NOW = datetime(2026, 12, 19, 6, 30, tzinfo=timezone.utc)
 TICKS = int(NOW.timestamp())*10_000_000 + window.DOTNET_EPOCH
@@ -43,6 +47,34 @@ def native(sent=False):
 
 
 class DefenseWindowTests(unittest.TestCase):
+    def test_packed_cli_reaches_only_the_requested_wire_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp)/"binding"
+            session.write_text(NONCE, encoding="ascii")
+            args = ["--target", "target.json", "--session-file", str(session),
+                    "--review-dir", tmp, "--reviewed-image-sha256", "B"*64,
+                    "--unit-key", str(int(PLAYER[1:], 16)), "--max-health", "100",
+                    "--native-reader", __file__, "--output-dir", tmp]
+            with patch.object(window, "_load", return_value=WIRE_TARGET), \
+                    patch.object(window, "verified_review", return_value=REVIEW), \
+                    patch.object(window.physical_rift, "is_local_host", return_value=True), \
+                    patch.object(stream, "SurvivalWire", wraps=stream.SurvivalWire) as reader, \
+                    patch.object(window.DefenseWindow, "__enter__") as enter, \
+                    patch.object(window.DefenseWindow, "__exit__", return_value=False), redirect_stdout(StringIO()):
+                enter.return_value.monitor.return_value = dict(action="watch", hazardous=False)
+                for flags, packed in (([], {}), (["--packed-coverage"], {"packed": True})):
+                    self.assertEqual(window.main(args+flags), 0)
+                    reader.assert_called_with(WIRE_TARGET, NONCE, PLAYER, None, coverage_sha256=None,
+                                              local_1182=False, compact=False, **packed)
+
+    def test_packed_cli_excludes_compact_and_hinted_coverage(self):
+        args = ["--target", "unused", "--review-dir", "unused", "--capture", "--packed-coverage"]
+        with patch.object(window, "_load", side_effect=AssertionError("must fail during parsing")):
+            for other in (["--compact-coverage"], ["--coverage-sha256", "A"*64]):
+                with self.subTest(flags=other), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+                    window.main(args+other)
+                self.assertEqual(error.exception.code, 2)
+
     def test_foreground_review_binds_exact_epoch_identity_digest_and_input(self):
         def review(proof=PROOF, meta=REVIEW, digest="B"*64, now=TICKS, tick=7):
             window._review_metadata(proof, meta, TARGET, digest, now, tick)
