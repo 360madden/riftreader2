@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts import waypoint_watch_checkpoint as cp
+from scripts import waypoint_seam_detour as detour, waypoint_watch_checkpoint as cp
 from scripts.movement_controller import Position
 from tests.test_waypoint_grade_pulse import fixture
 
@@ -26,6 +26,23 @@ def guard():
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_detour_requires_explicit_boolean_and_the_exact_selected_model(self):
+        position = Position(*ROW["origin"])
+        terrain = guard()
+        for invalid in (0, 1, "yes", None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "boolean"):
+                cp.checkpoints(ROOT, seam_detour=invalid)
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "boolean"):
+                cp.select(ROOT, position, seam_detour=invalid)
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "boolean"):
+                cp.confirm(ROW, terrain, seam_detour=invalid)
+        self.assertNotIn("seamDetour", cp.confirm(ROW, terrain))
+        for edit in ({}, dict(index=0), dict(index=True), dict(index=12), dict(mode="watch")):
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, "alternate"):
+                cp.confirm(dict(ROW, **edit), terrain, seam_detour=True)
+        with patch.object(cp, "DETOUR_MODELS", cp.DETOUR_MODELS[::-1]), self.assertRaisesRegex(ValueError, "pins"):
+            cp.checkpoints(ROOT, seam_detour=True)
+
     def test_interior_has_strict_ends_and_signed_disk_limit(self):
         point = Position(-.29, 10., .5)
         self.assertIs(cp.locate([ROW], point, interior=True), ROW)
@@ -140,6 +157,70 @@ class CheckpointTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/"watch-01/index.json").is_file(), "LEGION archive unavailable")
 class ArchiveTests(unittest.TestCase):
+    def test_detour_reconstructs_one_full_model_at_a_time_and_keeps_both_fences(self):
+        original = cp.checkpoints(ROOT)
+        with patch.object(detour, "replace_seam", side_effect=AssertionError), \
+                patch.object(cp, "TerrainFeedback", wraps=cp.TerrainFeedback) as build:
+            rows = cp.checkpoints(ROOT, seam_detour=True)
+            build.assert_not_called()
+            self.assertEqual(len(rows), 32)
+            self.assertTrue(all(set(row) == set(cp.FIELDS) for row in rows))
+            self.assertEqual(rows[:5], original[:5])
+            self.assertEqual(rows[13:], original[13:])
+            self.assertTrue(all(a["goalXYZ"] == b["origin"] for a, b in zip(rows, rows[1:])))
+            self.assertEqual([tuple(r["goalXYZ"][::2]) for r in rows[5:13]], list(detour.TARGETS))
+            pins = []
+            for offset in (0, *range(2, 14), 31):
+                row = rows[offset]
+                count = build.call_count
+                terrain, details = cp.select(ROOT, Position(*row["origin"]), seam_detour=True)
+                self.assertEqual(build.call_count, count+1)
+                self.assertIs(details["seamDetour"], True)
+                self.assertEqual(details, cp.confirm(row, terrain, seam_detour=True))
+                if row["mode"] == "seam":
+                    pins.append(details["modelSha256"])
+                if offset == 5:
+                    self.assertEqual(details["maximumForwardMs"], 110)
+                    with self.assertRaisesRegex(ValueError, "checkpoint terrain mismatch"):
+                        cp.confirm(original[offset], terrain, seam_detour=True)
+                with patch.dict(terrain.model, scope="changed"), self.assertRaisesRegex(ValueError, "alternate"):
+                    cp.confirm(row, terrain, seam_detour=True)
+            self.assertEqual(cp.route._digest(pins), detour.MODELS)
+            self.assertEqual(details["modelSha256"], cp.FOOT_MODEL)
+            edge = max(x for x, _ in terrain.model["envelopeXZ"])
+            with patch.object(cp, "CENTER_LIMIT", edge), self.assertRaisesRegex(ValueError, "bridge"):
+                cp.confirm(row, terrain, seam_detour=True)
+            with self.assertRaisesRegex(ValueError, "bridge"):
+                cp.select(ROOT, Position(*cp.TIP), seam_detour=True)
+        with patch.object(detour, "TARGETS", ((7172.31, 3069.2), *detour.TARGETS[1:])):
+            with self.assertRaisesRegex(ValueError, "geometry"):
+                cp.checkpoints(ROOT, seam_detour=True)
+            self.assertEqual(cp.checkpoints(ROOT), original)
+
+    def test_alternate_interior_and_cli_keep_independent_checks(self):
+        rows = cp.checkpoints(ROOT, seam_detour=True)
+        row = rows[6]
+        p = Position(*row["origin"])
+        with self.assertRaisesRegex(ValueError, "one Watch"):
+            cp.select(ROOT, p)
+        with self.assertRaisesRegex(ValueError, "anchor"):
+            cp.select(ROOT, p, interior=True, seam_detour=True)
+        with self.assertRaisesRegex(ValueError, "height"):
+            cp.select(ROOT, Position(p.x, p.y+1, p.z), seam_detour=True)
+        terrain, details = cp.select(ROOT, p, seam_detour=True)
+        at = terrain.goal(.8)
+        args = [str(ROOT), "--seam-detour", "--at", str(at.x), str(at.y), str(at.z)]
+        with redirect_stdout(StringIO()) as out:
+            self.assertEqual(cp.main(args), 1)
+        self.assertTrue(json.loads(out.getvalue())["STOP"])
+        with redirect_stdout(StringIO()) as out:
+            self.assertEqual(cp.main([*args, "--interior"]), 0)
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["STOP"] and result["seamDetour"] and result["interior"])
+        self.assertFalse(result["automaticResume"] or result["inputSent"] or result["executionEligible"])
+        self.assertEqual(result["checkpoint"], details)
+        self.assertEqual(result["projection"], cp.interior_projection(row, at))
+
     def test_seam_and_watch_interiors_rebuild_original_envelope(self):
         rows = cp.checkpoints(ROOT)
         for index in (2, 13, 31):

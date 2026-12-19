@@ -1,6 +1,6 @@
 """Find one surveyed lane from an observed LEGION position, stopping before the bridge.
 
-python -B -m scripts.waypoint_watch_checkpoint PATCH_DIR --at X Y Z [--interior]
+python -B -m scripts.waypoint_watch_checkpoint PATCH_DIR --at X Y Z [--interior] [--seam-detour]
 
 The two West connectors start at the last surveyed leg 22 station. Matching a
 lane is spatial evidence only. Never infer prior progress or resume a run.
@@ -30,6 +30,40 @@ WEST_MODELS = ("2497D3A603E11B93239F1D80695AB2678557CFF9A45488E780000D922CF05B7C
 # Projection of the 29 independently rebuilt static guides. Only these six
 # geometric fields are used. No report or cached clearance is read at runtime.
 GEOMETRY = "ED6BEFCE50014F0C76CE00571E4E6F89ACAEA44FEFD08AB5DB8BD97AAE0B2E11"
+DETOUR_GEOMETRY = "57AB24151166798C96143182BA775D50CBB7CC06BBA3B859E6C45526D1CFA916"
+# In order from replace_seam(_west(...)), excluding West and the final flat
+# which already have individual pins. Rebuild only the selected model.
+DETOUR_MODELS = (
+    "86D0068E0A127EF3F931B26182340F421E564DAA30301E9126085BFC7624C4C6",
+    "DFED88F8B3AC351520EFED74B73C941786AE4B1A233C2B8DCE8697501EF1F1B6",
+    "7CF820DF27C87AA96FEDDE9B4A8A26BAB768E92A471B6BE0B06C73B95EDB39B3",
+    "F7319792EC8FF6316DEA99C121A5FB997FB1CE7379C7FCCB2B3E54004F4C48D7",
+    "B20E577BFB053A1AE14F02AB0AF52D8EDF8B3BB3B40636411EAE0037065A8908",
+    "D386E89751B16A5F2AB08CBA4EB3C00B4F1D2700BD3928774EA90C6EC9969A63",
+    "262C9A9F7170E80A76A61515D7F7CF9808F3BF26FE3D03DC5D4CF81B8BAA5DC6",
+    "9E00B329A70735D6F309ED1F3FF6459CB975372B5D82ABF0DBDE236F48167477",
+    "8D23BC79DC7238478B62A6E38E776BB8F5EB531C5525CFFAA44BED5043480191",
+    "5A0795E1864E815D2EF1E155D7B278ECA2A936DDC88C2EE0C31FDD56F012B3B6",
+    "4DDC74212AC67E703F93427DE2835886DB8F851A2D1B37ABA73A1CDC6D494F7F",
+    "606BB02EF0D490BEB92E920D0EB32A831C7F8D2AE3627E9D85B795AA45EC4E8E",
+    "C97FD57349228F59EDA17D29EEF29DEE89D84077DC8B67B746DC87EBE218089A",
+    "5E72106B3A1A5E728A4C8A1B5A92E140B7E67FAD8F8BA1C5D92D17168203517D",
+    "5919BFFD2CAB20B8C71695AA442A0F2D8C27FBC88258A9CCD2E653E8F1E513A2",
+    "1B93D4877CE9DB938682B68CF05DC6608F1E22B0004AE882EF06F0A5FC125550",
+    "D2442A047264C77E4D02BB9BF3FB7256179D09B4B0649A9B4A3CFF3CCC742EC5",
+    "48EED35C547F9007038CB6C7A41121CA488B59D50D3F86279B530C37A909F59C",
+    "F785C1BADF376817FFEA55915D0593E40129F0E18BA308110B9A7BDC9FB31472",
+    "772BA07735C6376E9C8E6599D46F532F11ED51C7C92115DE51E905E959AC4334",
+    "1E2C4817C2BE6CD4B03079F54F7DA8D66AE215E1B5C43418A0D4FCB04780332F",
+    "04F7E382140DEDB2D3A7B1A1C7461626A0148DD2937B58AF2E2734313A2D6FDA",
+    "C23C6621B0C1BE4EE879B7EBF623B263B182CA8EF996CFA3E948D7E462CE6679",
+    "6D4AF08B60A60D39C58BD3C61F02B08667A398B47E66A2F487384D9BFAC3CEFD",
+    "F27625ADCF0DBC5A992D7A59612FF871DCE7516523B38730F2752839FF465832",
+    "B20C664E25B740C791875E21C8874207FE59E9F02AEAA509C4BC9E07DBB31599",
+    "B964A3DBBAD03C4E0F669214C67D3EDA3D2D6CF78BAA162FD4B1642605D9C9AB",
+    "368B6D477246BB5E7460B4695B516617EC2EC8BAB935895D74C22BA6FDAEC25A",
+    "E8DCA5B9FCF1E4A4CE1ED819DB79751108A4D12AD0566A9E1EB0A24B99878F42",
+)
 TIP = (route.END[0]+2., route.END[1], route.END[2])
 FOOT_MODEL = "6AA8A54E21F2257119CC0EFE2B984234F1514D26D5498B0C53CABB12528F6962"
 FIELDS = ("index", "origin", "goalXYZ", "bearing", "distanceXZ", "mode")
@@ -45,12 +79,21 @@ def _direction(origin, x, z, count):
     return math.degrees(math.atan2(dx, dz)), math.hypot(dx, dz)/count
 
 
-def checkpoints(root):
+def checkpoints(root, *, seam_detour=False):
     """Reconstruct geometry cheaply. This alone does not check any obstacles."""
+    if type(seam_detour) is not bool:
+        raise ValueError("expected boolean seam_detour")
+    seam_legs = route.SEAM_LEGS
+    if seam_detour:
+        from scripts import waypoint_seam_detour as detour
+        seam_legs = seam_legs[:2] + tuple((x, z, 1) for x, z in detour.TARGETS)
+        if (route._digest(DETOUR_MODELS[:11]) != detour.MODELS
+                or route._digest(DETOUR_MODELS[11:]) != route.WATCH_MODELS):
+            raise ValueError("changed alternate Watch pins")
     root = Path(root)
     guides = []
     origin = list(route.START)
-    for mode, pin, legs in (("seam", route.seam.FLOOR, route.SEAM_LEGS),
+    for mode, pin, legs in (("seam", route.seam.FLOOR, seam_legs),
                             ("watch", route.watch.FLOOR, route.WATCH_LEGS)):
         mesh, _ = read_mesh(root/f"{mode}-01/terrain.obj", pin)
         sample = floor_sampler(mesh, offset=OFFSET, slope_adjusted=True)
@@ -63,7 +106,7 @@ def checkpoints(root):
                 guides.append(dict(mode=mode, index=len(guides)+1, origin=origin, goalXYZ=goal,
                                    bearing=angle, distanceXZ=length))
                 origin = goal
-    if route._digest(guides) != GEOMETRY or tuple(origin) != route.END:
+    if route._digest(guides) != (DETOUR_GEOMETRY if seam_detour else GEOMETRY) or tuple(origin) != route.END:
         raise ValueError("changed Watch course geometry")
     # Only this additional flat guide refines the coarse approach box.
     guides.append(_last_flat())
@@ -139,14 +182,22 @@ def locate(rows, position, *, interior=False):
     return matches[0]
 
 
-def confirm(row, terrain):
+def confirm(row, terrain, *, seam_detour=False):
     """Cross-check the fresh terrain reconstruction against the selected lane."""
+    if type(seam_detour) is not bool:
+        raise ValueError("expected boolean seam_detour")
     model = terrain.model
     expected = {k: row[k] for k in FIELDS if k not in ("index", "mode")}
     source = {"west": "directWestSha256", "seam": "directSeamSha256", "watch": "directWatchSha256"}
     pin = {"west": west.PROJECTION, "seam": route.seam.INDEX, "watch": route.watch.INDEX}
     mode, index = row["mode"], row["index"]
     digest = route.model_digest(model)
+    if seam_detour:
+        indices = {"west": range(1, 3), "seam": range(1, 12), "watch": range(12, 31)}
+        models = WEST_MODELS if mode == "west" else DETOUR_MODELS + (FOOT_MODEL,)
+        if (type(index) is not int or index not in indices.get(mode, ())
+                or digest != models[index-1]):
+            raise ValueError("alternate Watch model mismatch")
     if (model.get(source[mode]) != pin[mode] or any(model.get(k) != v for k, v in expected.items())
             or terrain.goal(terrain.length) != Position(*row["goalXYZ"])
             or (mode == "west" and digest != WEST_MODELS[index-1])):
@@ -155,14 +206,16 @@ def confirm(row, terrain):
         if (row != _last_flat() or digest != FOOT_MODEL
                 or not max(x for x, _ in model["envelopeXZ"]) < CENTER_LIMIT):
             raise ValueError("invalid final flat guide, bridge stopped")
-    return dict(mode=mode, index=index, modelSha256=digest,
-                maximumForwardMs=grade_pulse_limit(model))
+    details = dict(mode=mode, index=index, modelSha256=digest, maximumForwardMs=grade_pulse_limit(model))
+    if seam_detour:
+        details["seamDetour"] = True
+    return details
 
 
-def select(root, position, *, interior=False):
+def select(root, position, *, interior=False, seam_detour=False):
     """Check one complete new static envelope, including the observed height."""
     root = Path(root)
-    row = locate(checkpoints(root), position, interior=interior)
+    row = locate(checkpoints(root, seam_detour=seam_detour), position, interior=interior)
     mode = row["mode"]
     floor = (root/"livecheck-position-01/terrain-6912-3072.obj" if mode == "west"
              else root/f"{mode}-01/terrain.obj")
@@ -173,7 +226,7 @@ def select(root, position, *, interior=False):
     terrain = TerrainFeedback(floor, refs, Position(*row["origin"]), row["bearing"], row["distanceXZ"],
                               lateral=LATERAL, padding=PADDING, **options)
     terrain.check(position)
-    return terrain, confirm(row, terrain)
+    return terrain, confirm(row, terrain, seam_detour=seam_detour)
 
 
 def main(argv=None):
@@ -181,13 +234,16 @@ def main(argv=None):
     parser.add_argument("root", type=Path)
     parser.add_argument("--at", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"))
     parser.add_argument("--interior", action="store_true", help="review a new start strictly inside one guide")
+    parser.add_argument("--seam-detour", action="store_true", help="use the pinned alternate seam before the bridge")
     args = parser.parse_args(argv)
     result = dict(schema="rr2.stopped-watch-checkpoint/1", host="LEGION", automaticResume=False, **LIMITS)
     if args.interior:
         result["interior"] = True
+    if args.seam_detour:
+        result["seamDetour"] = True
     try:
         position = Position(*args.at)
-        terrain, checkpoint = select(args.root, position, interior=args.interior)
+        terrain, checkpoint = select(args.root, position, interior=args.interior, seam_detour=args.seam_detour)
         row = terrain.model
         if args.interior:
             result["projection"] = interior_projection(row, position)
