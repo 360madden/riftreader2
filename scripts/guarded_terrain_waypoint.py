@@ -150,6 +150,9 @@ class MotionGate:
                "--max-health", str(w.maximum), "--expect-xyz", ",".join(repr(float(v)) for v in expected)]
         selected_at = time.monotonic()
         self.require_reviewed_row()
+        # An external owner can revoke input during the final stream check.
+        # The native interlock covers revocation after this point.
+        w._guard()
         _check(0 <= time.monotonic()-pose.acquired < 2 and w.remaining() >= 3.5,
                "pose-or-review-expired")
         self.pulses += 1
@@ -453,7 +456,7 @@ def main(argv=None):
     variant.add_argument("--seam-detour", action="store_true",
                          help="With --next-watch-root, skirt the steep seam. Separate turns of 100 ms or more.")
     variant.add_argument("--west-bypass", action="store_true",
-                         help="With --next-watch-root, use the 37-leg route west of boulder 106. "
+                         help="With --next-watch-root, use the 36-leg route west of boulder 106. "
                               "Separate turns of 100 ms or more. Keep the same stop before the bridge.")
     parser.add_argument("--reference", nargs=2, action="append", metavar=("FILE", "SHA256"))
     parser.add_argument("--origin", nargs=3, type=float, metavar=("X", "Y", "Z"))

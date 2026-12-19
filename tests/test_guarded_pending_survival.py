@@ -60,10 +60,34 @@ class PendingSurvivalTests(unittest.TestCase):
         self.feed.requests.get(timeout=1)  # both rows published, next read in flight
         self.assertEqual(self.w.stream.pending(), 2)
 
-    def move(self):
+    def move(self, key="w"):
         cmd = [str(self.w.reader), "move-key", "--execute", "--no-focus", "--trace-xyz"]
         pose = SimpleNamespace(position=stage.wp.Position(3., 10., 5.), acquired=time.monotonic())
-        self.gate.move(Mock(), cmd, SimpleNamespace(key="w", hold_ms=100), pose)
+        self.gate.move(Mock(), cmd, SimpleNamespace(key=key, hold_ms=100), pose)
+
+    def test_owner_stop_during_last_feed_check_blocks_every_movement_before_submit(self):
+        with self.w.stream:
+            self.baseline()
+            current = self.w.stream.caught_up
+
+            def request_stop(last):
+                self.assertTrue(current(last))
+                self.w.stop.stop_file.touch(exist_ok=False)
+                return True
+
+            # Install only after idle and entry checks. Simulate an external
+            # owner writing owner.stop alone during the final feed comparison.
+            self.gate.watch_entry = lambda _: setattr(self.w.stream, "caught_up", request_stop)
+            with self.assertRaisesRegex(defense.DefenseError, "expired-or-stopped"):
+                self.move("w")
+            self.assertTrue(self.w.stop.stop_file.is_file())
+            self.assertFalse(self.w.stop.movement_file.exists())
+            for key in ("a", "d"):
+                with self.assertRaisesRegex(defense.DefenseError, "expired-or-stopped"):
+                    self.move(key)
+            self.assertEqual(self.gate.pulses, 0)
+            self.gate.pool.submit.assert_not_called()
+            self.w.monitor.assert_not_called()
 
     def check_interruption(self):
         self.assertTrue(self.w.stop.movement_file.is_file())
