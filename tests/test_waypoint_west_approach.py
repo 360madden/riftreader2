@@ -63,6 +63,43 @@ class RetainedTests(unittest.TestCase):
         for key, value in approach.LIMITS.items():
             self.assertIs(r[key], value)
 
+    def test_feedback_stays_inside_the_reviewed_strip_in_both_directions(self):
+        # No resets at Z=3072. Each run gets one simulator and one initial
+        # pose. Use the actual translation samples and all intervening
+        # support transitions, not interpolation of the old target heights.
+        from tests.test_waypoint_corridor import PROFILES, app, terrain_replay
+
+        report = approach.review(ROOT)
+        self.assertTrue(report["modelPassed"])
+        fixture = approach.bridge._pinned(approach.bridge.FIXTURES/"watch_west_approach.json",
+                                          approach.bridge.WEST)
+        path = approach.bridge.assemble(fixture)["pointsXYZ"][:report["count"]]
+        floor, _, _ = approach._floor(ROOT, report["envelopeXZ"])
+        bounds = app.ArrivalBounds.independent_reads(horizontal_error=report["radial"],
+                                                     height_error=report["heightError"])
+        self.assertEqual(len(PROFILES), 7)
+        for name in PROFILES:
+            for index in range(8):
+                with self.subTest(profile=name, heading=index % 4, reverse=index >= 4):
+                    legs, _, trace, surface = terrain_replay(
+                        path, name, index, bounds, floor, offset=approach.local.OFFSET)
+                    self.assertEqual(len(legs), len(path))
+                    for leg in legs:
+                        self.assertEqual(leg["status"], "arrived")
+                        self.assertLessEqual(leg["distance"] + bounds.horizontal_error, .30)
+                        dy = abs(leg["position"]["y"] - leg["goal"]["y"])
+                        self.assertLessEqual(dy + bounds.height_error, .50)
+                    self.assertEqual(surface["maxJump"], 0)
+                    knots = surface["pointsXYZ"]
+                    self.assertTrue(any(z == 3072 for _, _, z in knots))
+                    for track in (trace, knots):
+                        self.assertLess(approach._footprint(track), report["lateral"])
+                    result = approach.local.sweep_track(
+                        knots, floor, horizontal_error=bounds.horizontal_error,
+                        height_error=bounds.height_error)
+                    self.assertTrue(result["positiveSeparationProved"])
+                    self.assertGreater(result["approximateLowerBound"], 0)
+
     def test_strict_margin_contact_does_not_pass(self):
         with patch.object(approach, "_structures", return_value={"body": {"gap": .30}}):
             report = approach.review(ROOT)
