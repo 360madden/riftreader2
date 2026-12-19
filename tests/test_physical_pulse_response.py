@@ -68,6 +68,22 @@ class PulseResponseTests(unittest.TestCase):
             with self.subTest(bearing=bearing), self.assertRaises(ValueError):
                 response.measure(path, bearing)
 
+    def test_strafe_keys_project_onto_opposite_calibrated_axes(self):
+        for key, bearing, reverse in (("q", 180, 0), ("e", 0, 180)):
+            doc = pulse()
+            doc["keys"] = [key]
+            for event in doc["keyHoldWindows"] + doc["keySendEvents"]:
+                event["key"] = key
+            path = self.save(doc)
+            report = response.review([(path, bearing)])
+            row = report["pulses"][0]
+            self.assertAlmostEqual(row["along"], .5)
+            self.assertAlmostEqual(row["lateral"], 0.)
+            self.assertAlmostEqual(row["trace"]["maxAbsoluteLateral"], .04)
+            self.assertEqual(report["observedRateEnvelopes"][key]["count"], 1)
+            with self.assertRaisesRegex(ValueError, "insufficient displacement"):
+                response.measure(path, reverse)
+
     def test_bad_time_wrong_owner_and_missing_release(self):
         for change in (dict(unitKey="9"), dict(startedAtUtc="2026-11-11T14:54:05.251Z", phase="other")):
             doc = pulse()

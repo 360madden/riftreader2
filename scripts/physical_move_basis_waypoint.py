@@ -99,6 +99,10 @@ def read_basis(path):
     return b, hashlib.sha256(raw).hexdigest().upper()
 
 
+# In the physical +Z toward +X bearing convention, Q is the positive quarter turn.
+TRANSLATION_OFFSETS = {"w": 0, "s": 180, "q": 90, "e": -90}
+
+
 def candidate_calibrations(b, actor_degrees=None):
     """Build unqualified 100-ms reference vectors; never create input authority."""
     if "laterW" in b["samples"]:
@@ -113,7 +117,7 @@ def candidate_calibrations(b, actor_degrees=None):
         vectors = {key: (number(row.get("vxCandidate")), number(row.get("vzCandidate")))
                    for key, row in b["samples"].items()}
     if actor_degrees is not None:
-        for key, offset in {"w": 0, "s": 180, "q": 90, "e": -90}.items():
+        for key, offset in TRANSLATION_OFFSETS.items():
             speed = math.hypot(*vectors[key])
             bearing = math.radians(offset - actor_degrees)
             vectors[key] = (speed * math.sin(bearing), speed * math.cos(bearing))

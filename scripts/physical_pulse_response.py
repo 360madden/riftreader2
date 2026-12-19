@@ -1,4 +1,4 @@
-"""Replay released build 1182 W/S pulses along independently supplied headings.
+"""Replay released build 1182 W/S/Q/E pulses along independently supplied headings.
 
 Example: python scripts/physical_pulse_response.py --pulse before.json -38.5
 Repeat --pulse PATH FORWARD_DEGREES for separate historical receipts. Bearing
@@ -19,6 +19,7 @@ if __package__ in (None, ""):
 from scripts.compare_physical_player_context_pair import load
 from scripts.physical_motion_terrain import _trace_rows
 from scripts.physical_move_key_calibration import from_helper_receipt
+from scripts.physical_move_basis_waypoint import TRANSLATION_OFFSETS
 from scripts.physical_position_terrain import RADIUS
 from scripts.physical_rift import _utc_tick_order_key as tick
 from scripts.summarize_native_vitals_burst import BUILD_1182
@@ -70,7 +71,7 @@ def measure(path, bearing):
     doc, digest = load(path, verified["sourceReceiptSha256"])
     key = verified["key"]
     bounds = verified["holdBoundsCandidate"]
-    if (key not in ("w", "s") or verified["gameBuildSha256"] != BUILD_1182 or not bounds
+    if (key not in TRANSLATION_OFFSETS or verified["gameBuildSha256"] != BUILD_1182 or not bounds
             or doc.get("xyzSettleApplied") is not True or doc.get("focusAttempt") is not None
             or type(doc.get("xyzSettleMilliseconds")) is not int or not 1 <= doc["xyzSettleMilliseconds"] <= 2000
             or not 20 <= doc["holdMilliseconds"] <= 300):
@@ -86,9 +87,15 @@ def measure(path, bearing):
         raise ValueError("invalid hold envelope")
     s, c = math.sin(math.radians(bearing)), math.cos(math.radians(bearing))
 
+    # Retain the existing signed lateral convention for W/S. For strafes,
+    # use the same quarter-turns as the live controller and project off-axis
+    # error onto the forward line.
+    if key in ("q", "e"):
+        s, c = (c, -s) if TRANSLATION_OFFSETS[key] == 90 else (-c, s)
+
     def project(row):
         x, z = row["x"]-before["x"], row["z"]-before["z"]
-        return (1 if key == "w" else -1)*(s*x + c*z), c*x - s*z
+        return (-1 if key == "s" else 1)*(s*x + c*z), c*x - s*z
 
     along, lateral = project(after)
     error = 2*float(RADIUS)
@@ -114,7 +121,7 @@ def review(pulses):
     if len({tick(row["downStartUtc"]) for row in rows}) != len(rows):
         raise ValueError("duplicate key event")
     ranges = {}
-    for key in ("w", "s"):
+    for key in TRANSLATION_OFFSETS:
         group = [row for row in rows if row["key"] == key]
         if group:
             ranges[key] = dict(count=len(group), minimum=min(row["rateRange"][0] for row in group),
