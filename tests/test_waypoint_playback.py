@@ -91,6 +91,58 @@ class PlaybackTests(unittest.TestCase):
                     "identity": {"runtimeIdentity": identity}, "position": {"x": 0, "y": 10, "z": 0},
                     "source": "retained-native-pose.json", "observedAtUtc": "2026-11-12T20:00:00+00:00"}]}
 
+    def test_review_metadata_blocks_ordinary_approach_before_runner_or_checkpoint(self):
+        from scripts.physical_waypoints import validate_route_document
+        from scripts.waypoint_replay_readiness import replay_readiness
+        from scripts.waypoint_route_library import _validate
+
+        identity = BoundSim.binding["runtimeIdentity"]
+        for tag in ({"simulationOnly": True}, {"reviewOnly": True}, {"STOP": True},
+                    {"candidateOnly": True}, {"executionEligible": False},
+                    {"movementEligible": False}, {"navigationQualified": False},
+                    {"worldCollisionVerified": False}, {"executionEligible": "false"},
+                    {"simulationOnly": 0}, {"schema": "rr2.corridor-review/1"},
+                    {"schema": "rr2.terrain-replay/1", "executionEligible": True}):
+            with self.subTest(tag=tag):
+                doc = dict(waypoints=[["A", 19, 0], ["B", 20, 0]], heights=[10, 10], **tag)
+                for validate in (validate_route_document, _validate):
+                    with self.assertRaisesRegex(ValueError, "offline-review"):
+                        validate(doc)
+                status = replay_readiness(doc, identity, dict(x=0, y=10, z=0), approach_start=True)
+                self.assertFalse(any(row["ready"] for row in status.values()))
+                runner = Mock()
+                with self.assertRaisesRegex(ProgressError, "offline-review"):
+                    play_route(BoundSim(), doc, threading.Event(), lambda _: None,
+                               runner=runner, checkpoint=self.checkpoint, approach_start=True)
+                runner.assert_not_called()
+                self.assertFalse(self.checkpoint.exists())
+
+    def test_resume_rechecks_saved_metadata_even_when_route_hash_matches(self):
+        from scripts.waypoint_replay_readiness import replay_readiness
+
+        identity = BoundSim.binding["runtimeIdentity"]
+        doc = {"waypoints": [["A", 0, 0], ["B", 1, 0]], "heights": [10, 10]}
+        position = dict(x=0, y=10, z=0)
+        cursor = RouteProgress(doc, identity=identity)
+        cursor.begin(position)
+        cursor.confirm_arrival(0, cursor.ordered_points[0])
+        cursor.save(self.checkpoint)
+        saved = json.loads(self.checkpoint.read_bytes())
+        saved["route"]["simulationOnly"] = True
+        self.checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+        original = self.checkpoint.read_bytes()
+        status = replay_readiness(doc, identity, position, self.checkpoint)
+        self.assertTrue(status["forward"]["ready"])
+        self.assertFalse(status["resume"]["ready"])
+        self.assertIn("offline-review", status["resume"]["reason"])
+        runner = Mock()
+        with self.assertRaisesRegex(ProgressError, "offline-review"):
+            play_route(BoundSim(), doc, threading.Event(), lambda _: None,
+                       runner=runner, checkpoint=self.checkpoint, resume=True)
+        runner.assert_not_called()
+        self.assertEqual(self.checkpoint.read_bytes(), original)
+
+
     def test_measured_point_identity_and_invalid_provenance_refuse_before_runner(self):
         documents = [self.measured_document(**{key: value}) for key, value in (
             ("machine", "OTHER"), ("gameBuildSha256", "b" * 64), ("unitKey", "999"))]

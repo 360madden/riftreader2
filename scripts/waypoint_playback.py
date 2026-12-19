@@ -66,6 +66,11 @@ def validate_playback_document(document, identity):
     """Share saved evidence admission between read-only readiness and execution."""
     if not isinstance(document, dict):
         raise ProgressError("route document must be an object")
+    from scripts.waypoint_candidate_adoption import reject_review_route
+    try:
+        reject_review_route(document)
+    except ValueError as exc:
+        raise ProgressError(str(exc)) from exc
     if not isinstance(identity, dict) or not all(isinstance(identity.get(key), str) and identity[key]
             for key in ("machine", "gameBuildSha256", "unitKey")):
         raise ProgressError("identity requires machine, build and player")
@@ -117,6 +122,9 @@ def validate_playback_document(document, identity):
 
 
 def validate_checkpoint_scope(document, cursor):
+    # The route hash covers the ordered geometry, not all the metadata.
+    # A clean caller document must not override a saved review prohibition.
+    validate_playback_document(cursor.document, cursor.identity)
     if document.get("candidateAdoption") != cursor.document.get("candidateAdoption"):
         raise ProgressError("Candidate route checkpoint belongs to a different adoption scope")
 

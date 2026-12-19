@@ -331,14 +331,34 @@ def _adoption_digest(document):
 
 def reject_review_route(document):
     """Raw review and screenshot candidates are not executable route documents."""
-    if isinstance(document, dict) and document.get("schema") in {
+    if not isinstance(document, dict):
+        raise ValueError("route document must be an object")
+    schema = document.get("schema")
+    if schema is not None and not isinstance(schema, str):
+        raise ValueError("invalid route schema")
+    if schema in {
             "rr2.local-path-plan/1", "riftworld.obstacle-aware-route/1",
             "riftworld.route-draft-check/1", "riftworld.route-draft/1"}:
         raise ValueError("local-path-candidate-requires-scoped-adoption")
     if "riftWorldCandidate" in document:
         raise ValueError("review-candidate-requires-scoped-adoption")
-    if isinstance(document, dict) and document.get("schema") == "rr2.retained-wgc-composite-candidates/1":
+    if schema == "rr2.retained-wgc-composite-candidates/1":
         raise ValueError("pixel-composite-candidate-requires-independent-route-evidence")
+    # Copying XYZ into waypoints does not make an offline assessment playable.
+    # Keep legacy manual routes without these flags. Explicit prohibitions or
+    # malformed flag types take precedence over any other eligibility fields.
+    if (schema in {"rr2.offline-corridor/1", "rr2.corridor-review/1", "rr2.offline-choice/1",
+                   "rr2.terrain-clearance/1", "rr2.terrain-replay/1", "rr2.floor-profile/1",
+                   "rr2.offline-sweep/1", "rr2.buried-faces/1", "rr2.separate-buried-faces/1",
+                   "rr2.navigation-candidate-review/1", "rr2.finite-cast-review/1",
+                   "rr2.retained-leg-feedback/1", "riftworld.candidate-path/1",
+                   "riftworld.navigation-source-review/1", "riftworld.finite-route-casts/1"}
+            or any(document.get(k, False) is not False
+                   for k in ("simulationOnly", "reviewOnly", "candidateOnly", "STOP"))
+            or any(document.get(k, True) is not True
+                   for k in ("executionEligible", "movementEligible", "navigationQualified",
+                             "worldCollisionVerified"))):
+        raise ValueError("offline-review-route-is-not-playable")
 
 
 def validate_adopted_route(document, identity, current_context, direction):
