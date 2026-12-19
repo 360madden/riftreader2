@@ -320,8 +320,11 @@ def main(argv=None):
     parser.add_argument("--reviewed-image-sha256", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--floor", type=Path, required=True)
-    parser.add_argument("--west-root", type=Path,
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--west-root", type=Path,
                         help="Recompute the pinned West mesh and anchor distances from this archive")
+    source.add_argument("--seam-root", type=Path,
+                        help="Check the pinned four-tile seam using this archive and its seam-01/terrain.obj")
     parser.add_argument("--reference", nargs=2, action="append", required=True, metavar=("FILE", "SHA256"))
     parser.add_argument("--origin", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"))
     parser.add_argument("--lane-bearing", type=float, required=True)
@@ -342,7 +345,8 @@ def main(argv=None):
         _check(0 < args.lane_length <= 4 and math.isfinite(args.lane_bearing), "invalid-lane")
         refs = [(Path(path), pin) for path, pin in args.reference]
         terrain = TerrainFeedback(args.floor, refs, wp.Position(*args.origin), args.lane_bearing,
-                                  args.lane_length, lateral=1., padding=1.75, west_root=args.west_root)
+                                  args.lane_length, lateral=1., padding=1.75,
+                                  west_root=args.west_root, seam_root=args.seam_root)
         goal = None if args.station is None else terrain.goal(args.station)
         data = _load(args.target.absolute())
         target = data.get("target", data)

@@ -178,5 +178,5 @@ class RetainedCourseTests(unittest.TestCase):
             value[keys[-1]] = "changed"
             path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
             with self.subTest(name=name, field=field), self.assertRaises(ValueError):
-                audit._stage(folder, basis, floor, lambda *args: guard)
+                audit._stage(folder, basis, lambda *args: guard)
             path.write_bytes(original)

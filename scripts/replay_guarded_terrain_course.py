@@ -16,6 +16,7 @@ from scripts.compare_physical_player_context_pair import load
 from scripts.movement_controller import MovementAction, Position, planar_distance
 from scripts.replay_physical_defense import check, ticks
 from scripts.waypoint_heading import choose_turn, damp_lane_turn
+from scripts import waypoint_seam_reference as seam
 from scripts.waypoint_terrain_feedback import TerrainFeedback
 from scripts.waypoint_west_reference import DIRECT, PROJECTION
 
@@ -83,9 +84,9 @@ def _attempts(rows):
     return counts
 
 
-def _forward(folder, i, action, before, after, goal, anchor, basis, guard, floor):
+def _forward(folder, i, action, before, after, goal, anchor, basis, guard):
     measured = folder/f"measured-{i}.json"
-    report = motion.compare(floor, guard.model["meshSha256"], pulse=measured, trace_xyz=True)
+    report = motion.compare(guard.floor, guard.model["meshSha256"], pulse=measured, trace_xyz=True)
     saved, digest = load(measured, report["sources"][0]["sha256"])
     _same(saved, action, "measured delivery")
     check(report["comparisonPassed"] and report["unitKey"] == basis["identity"]["unitKey"],
@@ -117,6 +118,31 @@ def _direct_west(model):
     check(model.get("directWestSha256") == PROJECTION and direct == set(DIRECT),
           "invalid direct West signature")
     return True
+
+
+def _lane_source(model):
+    pins = {name: row["referenceSha256"] for name, row in model["obstacleXZ"].items()}
+    direct = {k for k, pin in pins.items() if pin == seam.INDEX}
+    if direct or "directSeamSha256" in model or model.get("meshSha256") == seam.FLOOR:
+        check(model.get("directSeamSha256") == seam.INDEX and model.get("meshSha256") == seam.FLOOR
+              and direct == set(seam.DIRECT) and "directWestSha256" not in model
+              and PROJECTION not in pins.values(), "invalid direct seam signature")
+        return "seam"
+    return "west" if _direct_west(model) else "transfer"
+
+
+def _lane_reader(patch):
+    """Rebuild only from known local files, regardless of any path in a stage."""
+    refs = [(patch/"livecheck-archive-02"/name, sha) for name, sha in REFS]
+
+    @lru_cache(maxsize=4)
+    def lane(origin, bearing, distance, source):
+        check(source in ("seam", "west", "transfer"), "unknown lane source")
+        floor = patch/("seam-01/terrain.obj" if source == "seam" else "livecheck-position-01/terrain-6912-3072.obj")
+        return TerrainFeedback(floor, refs, Position(*origin), bearing, distance, lateral=1., padding=1.75,
+                               west_root=patch if source == "west" else None,
+                               seam_root=patch if source == "seam" else None)
+    return lane
 
 
 def _steering(start, poses, actions, rates):
@@ -153,7 +179,7 @@ def _steering(start, poses, actions, rates):
     return decisions
 
 
-def _stage(folder, basis, floor, lane):
+def _stage(folder, basis, lane):
     doc, receipt_sha = load(folder/"receipts.json")
     check(doc["stopped"] is False and doc["defenseEnabled"] is True, "incomplete stage")
     review = defense.replay(folder)
@@ -180,7 +206,7 @@ def _stage(folder, basis, floor, lane):
           "runtime identity")
     model = start["terrain"]
     check(0 < model["distanceXZ"] <= 4, "invalid lane length")
-    guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"], _direct_west(model))
+    guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"], _lane_source(model))
     _same(_normalized(model), _normalized(guard.model), "terrain model")
     poses, windows, poses_sha = _poses(folder, identity, key, guard, ticks(info["sampledAtUtc"]))
     turn = start["goal"] is None
@@ -224,7 +250,7 @@ def _stage(folder, basis, floor, lane):
         angle = abs(wp.heading_error(heading, before.bearing))
         if key_name == "w":
             check(not turn and angle <= 4, "forward heading")
-            seed, trace = _forward(folder, i, action, before, after, goal, anchor, basis, guard, floor)
+            seed, trace = _forward(folder, i, action, before, after, goal, anchor, basis, guard)
             traces.append(trace)
             files.update((f"measured-{i}.json", f"terrain-{i}.json"))
         else:
@@ -274,28 +300,23 @@ def _stage(folder, basis, floor, lane):
                    posesSha256=poses_sha, startSha256=start_sha, resultSha256=result_sha, settledSha256=settle_sha)
     if "directWestSha256" in model:
         metrics["directWestSha256"] = PROJECTION
+    if "directSeamSha256" in model:
+        metrics["directSeamSha256"] = seam.INDEX
     owner = (target, identity, binding, review["sourceIdentitySha256"], review["epoch"])
     return metrics, owner, poses, idle[0], idle[-1]
 
 
 def replay(directory, stages):
     directory = Path(directory)
-    patch = directory.parent
-    floor = patch/"livecheck-position-01/terrain-6912-3072.obj"
+    lane = _lane_reader(directory.parent)
     basis, pin = wp.read_waypoints_basis(wp.ROOT/".local/waypoints-calibration/legion")
     check(pin == BASIS and isinstance(stages, (tuple, list)) and stages, "missing stages or changed calibration")
-
-    @lru_cache(maxsize=4)
-    def lane(origin, bearing, distance, direct):
-        refs = [(patch/"livecheck-archive-02"/name, sha) for name, sha in REFS]
-        return TerrainFeedback(floor, refs, Position(*origin), bearing, distance, lateral=1., padding=1.75,
-                               west_root=patch if direct else None)
 
     rows, previous = [], None
     for name in stages:
         check(re.fullmatch(r"stage-(?:leg|turn)[0-9]{2,}[a-z0-9-]*", name)
               and not (directory/name).is_symlink(), "invalid stage name")
-        row, owner, poses, begin, end = _stage(directory/name, basis, floor, lane)
+        row, owner, poses, begin, end = _stage(directory/name, basis, lane)
         if previous:
             check(owner == identity and last < begin, "stage identity or time discontinuity")
             drift, angle = _stationary(previous, poses[0])

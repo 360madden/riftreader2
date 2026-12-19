@@ -5,7 +5,6 @@ Stages are independent. No inference about motion between them.
 """
 import argparse
 from dataclasses import asdict, dataclass
-from functools import lru_cache
 import json
 import math
 from pathlib import Path
@@ -98,15 +97,15 @@ def _pulse(rows, action, guard, anchor, goal, before, after, maximum):
                              interior=evidence)
 
 
-def _leg(folder, basis, floor, lane):
+def _leg(folder, basis, lane):
     # Reuse the full pose, native receipt, survival, identity and floor audit.
-    stage, _, poses, _, _ = course._stage(folder, basis, floor, lane)
+    stage, _, poses, _, _ = course._stage(folder, basis, lane)
     start, _ = course.load(folder/"start.json", stage["startSha256"])
     result, _ = course.load(folder/"result.json", stage["resultSha256"])
     raw = (folder/"observations.jsonl").read_bytes()
     rows = _samples(raw, stage["observationsSha256"])
     model = start["terrain"]
-    guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"], course._direct_west(model))
+    guard = lane(tuple(model["origin"]), model["bearing"], model["distanceXZ"], course._lane_source(model))
     anchor, goal = poses[1].position, Position(**start["goal"])
     heights = [guard.check(p)["heightBound"] for p in {s.point for s in rows}]
     pulses, cursor, stationary = [], 0, anchor
@@ -132,22 +131,15 @@ def _leg(folder, basis, floor, lane):
 def replay(directory, stages):
     check(isinstance(stages, (list, tuple)) and stages and len(set(stages)) == len(stages), "distinct legs required")
     directory = Path(directory)
-    patch = directory.parent
-    floor = patch/"livecheck-position-01/terrain-6912-3072.obj"
+    lane = course._lane_reader(directory.parent)
     basis, pin = course.wp.read_waypoints_basis(course.wp.ROOT/".local/waypoints-calibration/legion")
     check(pin == course.BASIS, "changed calibration")
-
-    @lru_cache(maxsize=2)
-    def lane(origin, bearing, distance, direct):
-        refs = [(patch/"livecheck-archive-02"/name, sha) for name, sha in course.REFS]
-        return course.TerrainFeedback(floor, refs, Position(*origin), bearing, distance, lateral=1., padding=1.75,
-                                      west_root=patch if direct else None)
 
     legs = []
     for name in stages:
         check(re.fullmatch(r"stage-leg[0-9]{2,}[a-z0-9-]*", name)
               and not (directory/name).is_symlink(), "invalid leg")
-        legs.append(_leg(directory/name, basis, floor, lane))
+        legs.append(_leg(directory/name, basis, lane))
     check(len({leg["observationsSha256"] for leg in legs}) == len(legs), "duplicate observation log")
     pulses = [p for leg in legs for p in leg["pulses"]]
     interior = [s for p in pulses for s in p["interior"]]

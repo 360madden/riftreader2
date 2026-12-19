@@ -41,7 +41,8 @@ class TerrainFeedback:
                             lateral=lateral, padding=padding, west_root=west_root, seam_root=seam_root)
         if not self.model["modelPassed"] or lateral <= RADIAL:
             raise ValueError("insufficient terrain or clearance in the padded envelope")
-        mesh, _ = read_mesh(floor, self.model["meshSha256"])
+        self.floor = Path(floor)
+        mesh, _ = read_mesh(self.floor, self.model["meshSha256"])
         self.faces = tuple(mesh[i] for i in self.model["terrainFaces"])
         self.sample = floor_sampler(self.faces, offset=OFFSET, slope_adjusted=True)
         self.origin, self.length = origin, distance
