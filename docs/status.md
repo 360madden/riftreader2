@@ -1,6 +1,43 @@
 # Current status
 
-**2026-12-19 — LEGION Watch → bridge → plaza. Combined-error replay passed with modeled terrain heights. Keep execution disabled.**
+**2026-12-19 — LEGION terrain feedback and recovery on the 251-point eastern route. Offline evidence only.**
+
+Waypoint 45 moved 0.030 in Z. The route now spans 218.34532 units with the original endpoints. Keep the 0.30 obstacle requirement. The shorter route still fails at buried face 218.
+
+Use `floor_sampler(faces, offset=.060, slope_adjusted=True)` to set the initial simulated Y and update it at each forward pulse. Choose the upper support at the simulated XZ, then apply the slope correction. Keep target heights fixed. For clearance, reconstruct support crossings with `profile` on the entire trace. Joining sampled heights with straight lines produced spurious floor penetrations and sub-margin sweeps on the tested tracks. `terrain_replay` in the corridor tests exposes both the samples and the continuous reconstruction.
+
+| Test on the current route | Outcome |
+|---|---|
+| 56 ordinary, 56 full-error and 128 held-out replays | 240/240 arrivals in each height model. All 60,240 goals, 4,320 intermediate confirmations and 290,603 observations per model. XZ tracks, timing and pulses matched. |
+| Independent slope-adjusted sweep across 105,683 triangles and 98 cylinder cores | Minimum distinct obstacle 0.302740, support 0.013788, cylinder 0.412178 under 0.010 radial XZ plus 0.020326 absolute Y uncertainty. |
+| Interpolated waypoint heights | Minimum obstacle 0.300557. The 119 tracks with possible floor penetration rule out using this interpolation for collision decisions. |
+| Interrupted replay with the original heading logic | Reverse fast-7 arrived but missed the overhead margin at placement 350, body 192, face 30. Clearance 0.273435. Moving waypoint 47 reduced clearance on other profiles. |
+
+All 56 full-error interrupted trips passed with bounded recovery. Each trip had eight explicit stops. All 448 attempts to move while STOP was set were blocked. After release and explicit resume, 224 completed goals continued at the next goal. The remaining 224 interruptions retried the unfinished goal. All 14,056 arrivals and 972 intermediate confirmations passed. The minimum distinct obstacle clearance across the 56 recoveries was 0.307078. Reverse fast-7 now has 0.318021. The 448 checkpoint hashes and all trajectory samples matched the independent diagnostic. See `joint-resume-01/manifest-implemented.json` and `compare-implemented.json` under the local evidence root.
+
+Bounded recovery uses `play_route(..., runner=run_route, height_aware=True, face_waypoints=True, arrival_bounds=ArrivalBounds.independent_reads(horizontal_error=.01, height_error=.020326))`. With these bounds, explicit resume targets 3.5 degrees throughout the resumed trip, including before new drift evidence arrives. A correction must improve alignment. Keep the four-degree stop guard, stationary confirmation and latched STOP. Checkpoints now revalidate the original endpoint and require consistent release evidence before advancing. A repeated indexed guide cannot consume a coincident successor.
+
+Run `python -B -m unittest tests.test_corridor_resume tests.test_waypoint_playback tests.test_waypoint_terrain_clearance` for portable checks. On LEGION, review a saved recovery track from the repository root with the following command.
+
+```powershell
+$root = 'artifacts/patch-recovery/patch-20261219-01'
+$east = "$root/connect-watch-01/east-185-01"
+$py = '.local/physical-python-link/core/Scripts/python.exe'
+& $py -B scripts/waypoint_terrain_clearance.py "$root/joint-resume-01/traces-implemented.json" `
+  --case fast-7 --goals 251 --offset .060 --horizontal-error .010 --height-error .020326 `
+  --floor "$east/corridor-floor-union.obj" `
+  --mesh-sha256 2B32DD00B7BAF389A308B63FB4D3B440B947623F6690D934D3BDAF190B99164C `
+  --obstacles "$east/obstacles-union.obj" `
+  --obstacle-sha256 74914632D55C91F302FAC4FF11BA312AAB43B1EF3A5E6A55CE21B8188C6397AA `
+  --terrain "$root/connect-alignment-01/corridor-terrain.obj" `
+  --terrain-sha256 35C2AF9B3688D183684B1CA036F7D8ADE1268CFCAE54160790D84B70FB34565C
+```
+
+For the negative control use `traces-m45.json` in the same directory. Exit 1 means clearance is unresolved and 2 means invalid inputs. Exit 0 covers the supplied surfaces only. No output grants movement authority.
+
+Local archive evidence under `artifacts/patch-recovery/patch-20261219-01/joint-archive-01` includes `m45-240-both.json`, `profile-e476103-summary.json` and `disk-resumetrim.json`. The 0.060 offset, slope response and uncertainty budgets remain simulation assumptions. The current client still lacks measured contact behavior on the steepest surfaces and deck transitions.
+
+**Earlier 251-point baseline before the waypoint 45 adjustment and checkpoint corrections.**
 
 Use `ArrivalBounds.independent_reads(horizontal_error=.010, height_error=.020326)` with `run_route` and known waypoint heights for this offline test. The 0.010 bound is the radius of a disk in XZ. Height error is independent. Neither value is a measured worst-case bound for the current client.
 
