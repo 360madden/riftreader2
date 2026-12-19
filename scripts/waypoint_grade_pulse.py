@@ -46,6 +46,13 @@ def grade_pulse_limit(model):
     slope = math.tan(math.radians(degrees))
     if slope > number("terrainLipschitz"):
         raise ValueError("centerline grade exceeds terrain bound")
+    return slope_pulse_limit(slope)
+
+
+def slope_pulse_limit(slope):
+    """Height budget alone. The caller must independently qualify the whole lane."""
+    if type(slope) not in (int, float) or not 0 <= slope <= 1e7:
+        raise ValueError("invalid forward grade")
     # A .50-radius sphere can change modeled foot lift when support changes.
     lift = .50 * (math.hypot(1, slope) - 1)
     for ms in range(150, 99, -5):

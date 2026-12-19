@@ -1,0 +1,279 @@
+"""Stopped controller replay from the last flat Watch checkpoint across the bridge.
+
+python -B -m scripts.waypoint_bridge_course PATCH_DIR
+The two layer proof is specific to these pinned inputs. No client or live adapter.
+"""
+import argparse
+from functools import lru_cache
+import json
+import math
+from pathlib import Path
+
+from scripts import waypoint_bridge_corridor as corridor, waypoint_bridge_fence as pins
+from scripts import waypoint_local_course_replay as replay, waypoint_player_support_1182 as player
+from scripts import waypoint_seam_reference as seam, waypoint_watch_reference as watch
+from scripts.compare_physical_player_context_pair import load
+from scripts.movement_controller import Position, planar_distance
+from scripts.physical_position_terrain import OFFSET, REFERENCE
+from scripts.verify_navigation_sweep import read_mesh, player_support_sweep
+from scripts.waypoint_bridge_floor import strip_grade
+from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL
+from scripts.waypoint_grade_pulse import slope_pulse_limit
+from scripts.waypoint_local_corridor import GUARD, RADIAL, MARGIN
+from scripts.waypoint_local_course import LATERAL, PADDING, LIMITS
+from scripts.waypoint_surface_profile import floor_sampler, profile
+from scripts.waypoint_terrain_clearance import support_roles, sweep_track
+from scripts.waypoint_terrain_feedback import TerrainFeedback, _point
+from scripts.waypoint_watch_checkpoint import TIP
+
+MESH_INDEX = "83885E571460CFFB6D5708065765F65CD85693D0A80A7729E746C4631BC3D5F3"
+DECK = (384, 31472, "hkpMoppBvTreeShape")
+TURN, EXIT = (7225.45, 3052.56), (7346.45, 3050.89)
+# All centers plus the horizontal observation error and .001 for rounding.
+WIDTH, PAD = LATERAL+RADIAL+.001, PADDING+RADIAL+.001
+REACH = .551  # beyond either bottom sphere plus the full support shell
+
+
+def _require(value, reason):
+    if not value:
+        raise ValueError(reason)
+
+
+def contact_bounds(slope, radius):
+    """Worst distance and angle to any point on or below the upper surface.
+
+    For any point within reach, its rise from the local floor is at most
+    slope * horizontal displacement. A vector v from that point to any
+    spine point therefore has v.y + slope*|v.xz| >= bottom. Vectors within
+    the shell but >=30 degrees from up cannot exceed the cone support below.
+    This uses the *unlifted* .060 foot offset, no credit for the slope lift.
+    """
+    _require(type(slope) in (float, int) and 0 <= slope < 1/math.sqrt(3)
+             and radius in (.25, .50), "invalid support parameters")
+    bottom = radius+OFFSET-slope*RADIAL-REFERENCE-GUARD
+    norm = math.hypot(1., slope)
+    outside = (radius+SHELL+GUARD)*(math.sqrt(3)/2+slope/2)
+    core = bottom/norm-radius
+    _require(core > 0 and bottom > outside, "bare support or side contact unresolved")
+    return dict(radius=radius, coreGap=core, stressedShellBound=core-SHELL,
+                nominalShellBound=(radius+OFFSET-GUARD)/norm-radius-SHELL,
+                outsideConeSlack=bottom-outside, coneDegrees=30,
+                sufficientFootHeight=(radius+SHELL+GUARD)*norm-radius+slope*RADIAL)
+
+
+def _extra(archive):
+    # These additional records were used in the original local-square census.
+    # The points have no inferred radius. Do not claim full object clearance.
+    refs, _ = load(archive/"local-square.json", seam.west.REFS[0][1])
+
+    def pinned(file):
+        pin, = [h for k, h in refs["pins"].items() if Path(k).name == file.name]
+        return load(file, pin)[0]
+
+    census = pinned(seam.ARCHIVE/"watch-typed-hkx-census-20261126-r1.json")
+    chair = pinned(archive/"stationary-bounds-v2.json")["empiricalChair"]
+    envelope = pinned(archive/"orientation-envelope-513.json")["envelope"]
+    other = pinned(archive/"rotation-excluded-template-only.json")["rows"][1]
+    _require(other["ordinal"] == 534 and other["typedJoin"]["status"] == "empty-7318",
+             "changed extra Watch placement")
+    rows = [("watch-no-7318", p["placementKey"], [p["sourcePositionXYZ"]]*2, 0.)
+            for p in census["placements"] if p["status"] == "no-7318"]
+    rows.extend(("watch-empirical", p["placementKey"], p["boundsXYZ"], 0.) for p in (chair, envelope))
+    rows.append(("watch-rotation-534", 534, [other["origin"]]*2, 0.))
+    _require(len(rows) == 14, "changed extra Watch inventory")
+    return rows
+
+
+def _sources(root):
+    archive = root/"livecheck-archive-02"
+    model = pins._load(root/"livecheck-connect-02/west-plaza-model.json", pins.MODEL)
+    body, _ = read_mesh(archive/"p0384-body02.obj", pins.MESH)
+    floors = [tuple(map(tuple, f)) for f in model["supports"]]
+    line = model["proposedXYZ"]
+    surface = profile(line, floors, offset=OFFSET, slope_adjusted=True)
+    repeated, ids = support_roles(floors, body, surface, points=line)
+    keys = {tuple(sorted(body[i])) for i in ids}
+    indices = {i for i, f in enumerate(floors) if tuple(sorted(f)) in keys}
+    _require(repeated == ids and len(indices) == len(keys) == 76 and len(floors) == 930,
+             "unverified bridge support partition")
+    index, _ = load(seam.ARCHIVE/"watch-source-body-index-map-bound-20261128-r1.json", MESH_INDEX)
+    meshes = {(r["ordinal"], r["bodyOffset"], r["shapeClass"]): r
+              for r in index["bodies"] if r.get("mesh")}
+    rows = seam._rows(root)+watch._additional(root)+_extra(archive)
+    _require(len(meshes) == 498 and meshes[DECK]["mesh"]["sha256"] == pins.MESH,
+             "changed mesh inventory")
+    obstacles = [f for i, f in enumerate(body) if i not in ids]+model["distinct"]
+    _require(len(obstacles) == 714, "incomplete obstacle inventory")
+    return dict(floors=floors, deck_indices=indices, deck=[body[i] for i in ids],
+                rows=rows, meshes=meshes, obstacles=obstacles, boxes=corridor._bodies(archive, model))
+
+
+def _mesh(key, box, meshes):
+    record = meshes[key]
+    info = record["mesh"]
+    batch = seam.ARCHIVE/"watch-full-portable-replay-20261127-r1"
+    faces, _ = read_mesh(batch/info["path"], info["sha256"])
+    _require(record["boundsXYZ"] == box == watch._bounds_xyz(v for f in faces for v in f)
+             and len(faces) == info["triangles"], "changed obstacle bounds")
+    return faces
+
+
+def _obstacles(line, corners, slope, rows, meshes, obstacles, boxes):
+    """Check a tall capsule anywhere over the full strip, including each ramp."""
+    # The .5 radius planner spine shifted up .20 and extended .200001
+    # each way encloses the measured 2.200000048 tall capsule. Enclose every
+    # off-axis floor height and any permitted slope correction as well.
+    lift = .5*(math.hypot(1., slope)-1)
+    extra = REFERENCE+slope*WIDTH+lift+GUARD
+    arc = [[x, y+OFFSET+.20, z] for x, y, z in line]
+    low = min(p[1] for p in arc)-.200001-extra
+    high = max(p[1] for p in arc)+2.000001+extra
+    xs, zs = zip(*corners)
+    envelope = min(xs), min(zs), max(xs), max(zs)
+    nearest, detail = {}, []
+
+    def box_check(kind, key, box, margin):
+        margin = max(margin, OBSTACLE_SHELL)
+        horizontal = seam._gap(box, margin, envelope, corners)
+        vertical = max(box[0][1]-high, low-box[1][1])-margin-GUARD
+        gap = max(horizontal, vertical)
+        if gap <= MARGIN and kind == "watch-mesh":
+            if tuple(key) != DECK:
+                _require(margin == OBSTACLE_SHELL, "unsupported mesh shell")
+                detail.extend(_mesh(tuple(key), box, meshes))
+            return  # the pinned deck body was already split into floor and obstacles
+        _require(gap > MARGIN, f"unresolved {kind} {key}")
+        if kind not in nearest or gap < nearest[kind]["gap"]:
+            nearest[kind] = dict(id=key, gap=gap)
+
+    for kind, key, box, margin in rows:
+        box_check(kind, key, box, margin)
+    for kind, bounds in boxes.items():
+        for i, box in enumerate(bounds):
+            box_check(kind, i, box, OBSTACLE_SHELL)
+    faces = obstacles+detail
+    sweep = sweep_track(arc, faces, horizontal_error=WIDTH, height_error=.200001+extra,
+                        tracking_error=OBSTACLE_SHELL)
+    _require(sweep["suppliedSurfaceMarginProved"], "unresolved non-support obstacle")
+    return dict(triangles=len(faces), triangleGap=sweep["approximateLowerBound"],
+                minimumBoxGap=min(r["gap"] for r in nearest.values()), nearest=nearest)
+
+
+class _Lane(TerrainFeedback):
+    """Reuse prediction and trace checks strictly in simulation, never a live corridor."""
+    def __init__(self, start, end, sample, slope):
+        self.origin, self.length = start, planar_distance(start, end)
+        self.s, self.c = (end.x-start.x)/self.length, (end.z-start.z)/self.length
+        self.low, self.high = -PADDING, self.length+PADDING
+        self.lateral, self.sample = LATERAL, sample
+        self.forward_limit = slope_pulse_limit(slope)
+        self.model = dict(schema="rr2.simulated-bridge-strip/1", bearing=math.degrees(math.atan2(self.s, self.c)),
+                          **LIMITS)
+        # Top floor height is continuous, lifted height need not be at an edge.
+        self.variation = slope*RADIAL+.50*(math.hypot(1., slope)-1)+GUARD
+
+    def check(self, position):
+        x, y, z = _point(position)
+        along, lateral = self._project(x, z)
+        predicted = self.sample(x, z)
+        bound = abs(y-predicted)+self.variation
+        _require(bound <= REFERENCE, "bridge height outside reference")
+        return dict(along=along, lateral=lateral, heightBound=bound, predictedY=predicted)
+
+
+def _strip(sources, start, end, count):
+    floor = sources["floors"]
+    grade = strip_grade(floor, sources["deck_indices"], start, end,
+                        width=WIDTH+REACH, padding=PAD+REACH)
+    slope = grade["maximumSlope"]
+    x, z = start
+    dx, dz = end[0]-x, end[1]-z
+    length = math.hypot(dx, dz)
+    sx, sz = dx/length, dz/length
+
+    def station(t):
+        return x+sx*t, z+sz*t
+
+    a, b = station(-PAD), station(length+PAD)
+    corners = [(u+sz*v, w-sx*v) for u, w in (a, b) for v in (-WIDTH, WIDTH)]
+    span = [[u, 0., w] for u, w in (a, b)]
+    raw = profile(span, floor, offset=0.)
+    _require(raw["maxJump"] == 0 and raw["maxSlopeDegrees"] <= grade["maximumDegrees"],
+             "unexpected grade or discontinuity")
+    obstacles = _obstacles(raw["pointsXYZ"], corners, slope, sources["rows"], sources["meshes"],
+                           sources["obstacles"], sources["boxes"])
+    # A slope correction can jump at a face change. Enclose the full range
+    # over the raw continuous floor instead of interpolating the larger lift
+    # backward across a flat. Also cover the displaced XZ center's floor.
+    half_lift = .25*(math.hypot(1., slope)-1)
+    centerline = [[u, y+OFFSET+half_lift, w] for u, y, w in raw["pointsXYZ"]]
+    shell = player_support_sweep(centerline, sources["deck"], horizontal_error=RADIAL,
+                                 height_error=REFERENCE+half_lift+slope*RADIAL+GUARD,
+                                 tracking_error=SHELL)
+    selected = [floor[i] for i in grade["terrainFaces"]+grade["deckFaces"]]
+    sample = lru_cache(maxsize=4096)(floor_sampler(selected, offset=OFFSET, slope_adjusted=True))
+
+    def point(u, w):
+        return Position(u, sample(u, w), w)
+
+    positions = [point(*start)]+[point(*station(length*i/count)) for i in range(1, count)]+[point(*end)]
+    legs = []
+    for p, q in zip(positions, positions[1:]):
+        lane = _Lane(p, q, sample, slope)
+        lane.check(p)
+        lane.check(q)
+        legs.append((p, q, lane))
+    return legs, dict(originXZ=start, endXZ=end, distanceXZ=length, stages=count,
+                      bearing=lane.model["bearing"], maximumForwardMs=lane.forward_limit,
+                      maxDiskHeightChange=lane.variation, grade=grade, obstacles=obstacles,
+                      player=contact_bounds(slope, .25), planner=contact_bounds(slope, .50),
+                      stressedCenterlineShellClear=shell["positiveSeparationProved"],
+                      stressedCenterlineShellGap=shell["approximateLowerBound"])
+
+
+def prepare(root):
+    root = Path(root)
+    capsule = player.review(root)["capsule"]
+    _require(capsule["radius"] == .25 and capsule["height"] == 2.200000047683716
+             and capsule["lowerCenterLocalXYZ"] == [0., .25, 0.]
+             and capsule["upperCenterLocalXYZ"] == [0., 1.9500000476837158, 0.],
+             "changed 1182 capsule")
+    sources = _sources(root)
+    first, west = _strip(sources, TIP[::2], TURN, 2)
+    second, east = _strip(sources, TURN, EXIT, 46)
+    _require(first[0][0] == Position(*TIP) and first[-1][1] == second[0][0],
+             "bridge course did not join exactly")
+    return first+second, [west, east]
+
+
+def review(root):
+    legs, strips = prepare(root)
+    results = []
+    for case in (*replay.CASES, *replay.CHALLENGES):
+        trial = replay.approach_trial(legs, 90., case)
+        results.append({k: trial[k] for k in ("name", "completed", "turns", "maximumPulses",
+                                               "stopReason", "stoppedLeg", "maxima", "turnPulses")})
+    return dict(schema="rr2.stopped-bridge-course/1", host="LEGION", **LIMITS,
+                modelSha256=pins.MODEL, playerSha256=player.REPORT, meshSha256=pins.MESH,
+                seamSha256=seam.INDEX, watchSha256=watch.INDEX, meshIndexSha256=MESH_INDEX,
+                strips=strips, stages=len(legs), distanceXZ=sum(s["distanceXZ"] for s in strips),
+                results=results, completeCases=sum(r["completed"] == len(legs) for r in results),
+                liveStopXYZ=TIP, contactResponseVerified=False, anchorExtentsVerified=False,
+                scope="Offline steering on a continuous upper floor. A cone bounds possible geometric "
+                      "contacts only. Unknown anchor sizes, live deck response and control remain unverified.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    try:
+        report = review(parser.parse_args(argv).root)
+        print(json.dumps(report, allow_nan=False))
+        return 0 if report["results"][0]["completed"] == report["stages"] else 1
+    except (ValueError, TypeError, IndexError, KeyError, OSError, ArithmeticError) as exc:
+        print(json.dumps(dict(status="blocked", reason=str(exc), **LIMITS)))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
