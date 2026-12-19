@@ -177,6 +177,38 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(cursor.next_index, 1)
         self.assertEqual(sim.calls, [])
 
+    def test_unverified_settle_never_updates_an_ordinary_checkpoint(self):
+        doc = {"waypoints": [["A", 0, 0], ["B", 1, 0]], "heights": [10, 10]}
+        for receipt in ({}, {"allPulsesReleased": False}, {"releaseSucceeded": True},
+                        {"allPulsesReleased": True, "desktopInputsDown": ["w"]},
+                        {"releaseSucceeded": False, "desktopInputsDown": []},
+                        {"allPulsesReleased": False, "releaseSucceeded": True, "desktopInputsDown": []}):
+            with self.subTest(receipt=receipt):
+                def runner(adapter, points, stop, emit, **options):
+                    options["entry_check"](Position(0, 10, 0))
+                    emit(dict(receipt, status="arrived", name="A", goal=dict(x=0, z=0),
+                              position=dict(x=0, y=10, z=0)))
+                with self.assertRaisesRegex(ProgressError, "release"):
+                    play_route(BoundSim(), doc, threading.Event(), lambda _: None,
+                               runner=runner, checkpoint=self.checkpoint)
+                self.assertEqual(json.loads(self.checkpoint.read_bytes())["nextIndex"], 0)
+
+    def test_repeated_guide_receipt_cannot_skip_coincident_waypoint(self):
+        doc = {"waypoints": [["A", 0, 0], ["A", 0, 0], ["End", 1, 0]]}
+
+        def runner(adapter, points, stop, emit, **options):
+            options["entry_check"](Position(0, 10, 0))
+            for _ in range(2):
+                emit(dict(status="passed", index=0, name="A", goal=dict(x=0, z=0),
+                          position=dict(x=0, y=10, z=0), passageVerified=True,
+                          releaseSucceeded=True, desktopInputsDown=[]))
+
+        with self.assertRaisesRegex(ProgressError, "index"):
+            play_route(BoundSim(), doc, threading.Event(), lambda _: None, runner=runner,
+                       checkpoint=self.checkpoint, pass_through=True)
+        self.assertEqual(json.loads(self.checkpoint.read_bytes())["nextIndex"], 1)
+
+
     def test_arrival_on_wrong_floor_does_not_advance_checkpoint(self):
         document = {"waypoints": [["Start", 0, 0]], "heights": [10]}
         def wrong_floor_runner(adapter, points, stop, emit, *, entry_check, **kwargs):

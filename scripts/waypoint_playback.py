@@ -207,11 +207,18 @@ def play_route(adapter, document, stop, emit, *, runner, checkpoint,
                            or event.get("releaseSucceeded") is not True
                            or event.get("desktopInputsDown") != []):
                 raise ProgressError("Route guide passage is unverified")
+            # Guide indices refer to the current runner invocation. At
+            # coincident waypoints a repeated receipt can match XYZ and label.
+            if passed and "index" in event and (
+                    type(event["index"]) is not int or event["index"] != cursor.next_index - initial_index):
+                raise ProgressError("Passage index does not match the route cursor")
+            if cursor.next_index >= len(cursor.points):
+                raise ProgressError("Unexpected receipt after the final waypoint")
             expected = cursor.remaining_points()[0]
-            goal = event["goal"]
+            goal = _position(event.get("goal"))
             if (event.get("name"), goal["x"], goal["z"]) != expected:
                 raise ProgressError("Runner arrival does not match the route cursor")
-            actual = _position(event["position"])
+            actual = _position(event.get("position"))
             if math.hypot(actual["x"]-expected[1], actual["z"]-expected[2]) > (.50 if passed else .30) + 1e-9:
                 raise ProgressError("Settled position is outside the waypoint arrival radius")
             heights = document.get("heights")
@@ -219,15 +226,17 @@ def play_route(adapter, document, stop, emit, *, runner, checkpoint,
                 original_index = (cursor.next_index if direction == "forward" else
                                   len(cursor.ordered_points)-1-cursor.next_index)
                 y = heights[original_index]
-                if y is not None and abs(actual["y"]-y) > 1:
+                if y is not None and ("y" not in actual or abs(actual["y"]-y) > 1):
                     raise ProgressError("Settled waypoint is on a different height")
+            # Pulse and continuous runners use different receipts. Every
+            # supplied release claim must agree before saving any arrival.
+            pulse = "allPulsesReleased" in event
+            native = "releaseSucceeded" in event or "desktopInputsDown" in event
+            if (not (pulse or native) or (pulse and event["allPulsesReleased"] is not True)
+                    or (native and (event.get("releaseSucceeded") is not True
+                                    or event.get("desktopInputsDown") != []))):
+                raise ProgressError("Waypoint input release is unverified")
             if approach is not None:
-                if "releaseSucceeded" in event or "desktopInputsDown" in event:
-                    released = event.get("releaseSucceeded") is True and event.get("desktopInputsDown") == []
-                else:
-                    released = event.get("allPulsesReleased") is True
-                if not released:
-                    raise ProgressError("Route start approach input release is unverified")
                 if stop.is_set() and not passed:
                     from scripts.physical_waypoints import Stopped
                     raise Stopped("Stopped before route start approach was confirmed")
