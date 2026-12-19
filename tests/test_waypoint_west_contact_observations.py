@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -48,6 +49,27 @@ class WestContactTests(unittest.TestCase):
         self.assertEqual(result["phases"]["settled"]["nonpositiveXYZ"], 0)
         self.assertAlmostEqual(result["maximumShortfallY"], .000001)
         self.assertEqual([r["pulse"] for r in result["adjacentSamples"]], [2])
+        comparison = result["secantComparison"]
+        self.assertEqual(comparison["all"]["distinctXYZ"], 2)
+        self.assertEqual(comparison["settled"]["distinctXYZ"], 1)
+        self.assertEqual((comparison["all"]["better"], comparison["all"]["worse"]), (0, 0))
+        self.assertIsNone(comparison["atLeast8Degrees"])
+
+    def test_secant_comparison_uses_center_face_and_absolute_error_with_ties(self):
+        # The offset sphere can touch the rising face from the flat side.
+        # The secant only follows the upper face at XZ, steeper on ties.
+        mesh = [[(0., 0., -2.), (0., 0., 2.), (2., .5, 0.)],
+                [(0., 0., -2.), (-2., 0., 0.), (0., 0., 2.)]]
+        lift = math.sqrt(1+.25**2)-1
+        points = [(-.001, .060, 0.), (0., .060+.25*lift, 0.), (0., .060+.5*lift, 0.),
+                  (0., .060+.375*lift+4e-10, 0.)]
+        for faces in (mesh, mesh[::-1]):
+            result = west._secants(faces, .25, points, {})
+            self.assertEqual((result["all"]["better"], result["all"]["worse"]), (1, 1))
+            self.assertEqual(result["atLeast8Degrees"]["distinctXYZ"], 3)
+            self.assertAlmostEqual(result["all"]["prior"]["maximumAbsoluteY"], .25*lift)
+            self.assertAlmostEqual(result["all"]["measured"]["maximumAbsoluteY"], .25*lift)
+            self.assertIsNone(result["held"])
 
     def test_slope_and_single_precision_restore(self):
         xyz = west._xyz(dict(x=7135.8145, y=871.057, z=3081.3064))
@@ -107,6 +129,21 @@ class RetainedWestTests(unittest.TestCase):
         self.assertEqual(report["float32Rounding"], dict(finiteFaceXYZ=5, serializedTrialMargin=west.MARGIN,
                                                          insideGuardedShellXYZ=4, insideSerializedTrialXYZ=4))
         self.assertEqual(report["lowest"]["face"], 10443)
+        comparison = report["secantComparison"]
+        self.assertEqual((comparison["offset"], comparison["tolerance"]), (.060, 1e-9))
+        for key, count, better in (("all", 386, 362), ("held", 223, 203), ("settled", 18, 16),
+                                   ("atLeast8Degrees", 16, 16)):
+            group = comparison[key]
+            self.assertEqual((group["distinctXYZ"], group["better"], group["worse"]), (count, better, 0))
+            for column in ("prior", "measured"):
+                self.assertEqual(group[column]["outsideReference"], 0)
+        for column, radius, median, rms, maximum in (("prior", .50, .00569903, .00611513, .01181882),
+                                                     ("measured", .25, .00533718, .00568145, .01017779)):
+            stats = comparison["all"][column]
+            self.assertEqual(stats["radius"], radius)
+            self.assertAlmostEqual(stats["medianAbsoluteY"], median)
+            self.assertAlmostEqual(stats["rmsY"], rms)
+            self.assertAlmostEqual(stats["maximumAbsoluteY"], maximum)
         self.assertTrue(report["STOP"])
         self.assertFalse(report["contactResponseVerified"] or report["movementAuthorized"])
 

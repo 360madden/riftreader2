@@ -11,16 +11,18 @@ from itertools import product
 import json
 import math
 from pathlib import Path
+from statistics import median
 import struct
 
 from scripts import replay_guarded_terrain_course as course, waypoint_player_support_1182 as support
 from scripts.compare_physical_player_context_pair import load
+from scripts.physical_position_terrain import OFFSET, REFERENCE
 from scripts.replay_physical_defense import check
 from scripts.verify_navigation_sweep import _cross, _dot, _sub, read_mesh
 from scripts.waypoint_bridge_contact_calibration import FloorContact
 from scripts.waypoint_bridge_contact_fit import MARGIN
 from scripts.waypoint_bridge_transition import SHELL
-from scripts.waypoint_surface_profile import _point, _span
+from scripts.waypoint_surface_profile import _point, _prepare_floor, _span
 
 AUDIT = "5D09BAAE96190DDB7F5C96521E26305FA9D63D18BAD75D49125BBA120F746489"
 FLAGS = dict(support.FLAGS, movementAuthorized=False, contactResponseVerified=False, liveBridgeObserved=False)
@@ -97,6 +99,40 @@ def _rounding_cell(xyz, radius, triangle):
                 insideSerializedTrial=best**2 < norm2*(F(radius)+F(MARGIN))**2)
 
 
+def _secants(mesh, radius, points, groups):
+    """Compare root Y errors at recorded XZ, independently of sphere tangency."""
+    faces = _prepare_floor(mesh, OFFSET)
+    tolerance = 1e-9
+    errors, steep = {}, []
+    for x, y, z in points:
+        p = _point((x, 0, z))
+        # Match floor_sampler: highest finite face, steeper on an exact tie.
+        base, gradient2 = max((span[2], span[5]) for left, right, near, far, i, face in faces
+                              if left <= x <= right and near <= z <= far
+                              and (span := _span(p, p, face, i)) is not None)
+        secant = math.sqrt(1+gradient2)-1
+        errors[x, y, z] = tuple(abs(y-(float(base+F(OFFSET))+r*secant)) for r in (.50, radius))
+        if math.degrees(math.atan(math.sqrt(gradient2))) >= 8:
+            steep.append((x, y, z))
+
+    def stats(r, values):
+        return dict(radius=r, medianAbsoluteY=median(values), maximumAbsoluteY=max(values),
+                    rmsY=math.sqrt(math.fsum(v*v for v in values)/len(values)),
+                    outsideReference=sum(v > REFERENCE for v in values))
+
+    def compare(keys):
+        if not keys:
+            return None
+        pairs = [errors[key] for key in keys]
+        prior, measured = zip(*pairs)
+        return dict(distinctXYZ=len(pairs), prior=stats(.50, prior), measured=stats(radius, measured),
+                    better=sum(a-b > tolerance for a, b in pairs), worse=sum(b-a > tolerance for a, b in pairs))
+
+    return dict(offset=OFFSET, reference=REFERENCE, tolerance=tolerance, all=compare(errors),
+                held=compare(groups.get("held")), settled=compare(groups.get("settled")),
+                atLeast8Degrees=compare(steep))
+
+
 def _summarize(mesh, radius, points):
     floor = FloorContact(mesh)
     groups, unique, observed = {}, {}, []
@@ -119,6 +155,7 @@ def _summarize(mesh, radius, points):
               and row["stage"] == minimum["stage"] and row["pulse"] == minimum["pulse"]]
     cells = [row["roundingCell"] for row in unique.values() if row.get("roundingCell")]
     return dict(distinctXYZ=len(unique), nonpositiveXYZ=sum(v["minusTangentY"] <= 0 for v in unique.values()),
+                secantComparison=_secants(mesh, radius, unique, groups),
                 float32Rounding=dict(finiteFaceXYZ=len(cells), serializedTrialMargin=MARGIN,
                                      insideGuardedShellXYZ=sum(c["insideGuardedShell"] for c in cells),
                                      insideSerializedTrialXYZ=sum(c["insideSerializedTrial"] for c in cells)),
@@ -147,7 +184,8 @@ def review(patch):
                 **_summarize(mesh, radius, _points(directory, audit["stages"], owner)), **FLAGS,
                 scope="West native W trace phases and settled walking-stage poses. XYZ deduplicated "
                       "independently per phase and overall. Rounding checks only nonpositive XYZ on fixed "
-                      "faces. The serialized Watch margin is a trial on West. Differences to tangency "
+                      "faces. Secant errors compare two radii at recorded XZ only, without disk stress. "
+                      "The serialized Watch margin is a trial on West. Differences to tangency "
                       "are diagnostic only. No synchronous contacts, deck measurements or travel inference.")
 
 
