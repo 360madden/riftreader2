@@ -135,7 +135,7 @@ class ApproachTests(unittest.TestCase):
             terrain.goal.return_value = goal(90)
             pose = guard.wp.Snapshot(ZERO, heading, 1., "mock")
             with patch.object(guard, "MotionGate") as gate, patch.object(guard, "_verify_player"), \
-                    patch.object(guard.wp, "read_stationary", return_value=pose), \
+                    patch.object(guard.wp, "read_stationary_pair", return_value=(pose, pose)), \
                     patch.object(guard.wp, "align_heading", side_effect=AssertionError), \
                     patch.object(guard.wp, "run_leg", side_effect=AssertionError):
                 gate.return_value.observe_during.return_value = {"zoneIdCandidate":"sample"}

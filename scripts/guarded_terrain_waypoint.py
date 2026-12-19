@@ -227,7 +227,7 @@ class GuardedAdapter(wp.PhysicalAdapter):
             _check(wp.spatial_distance(pose.position, self.expected) < .020, "trace-pose-disagreement")
             self.expected = None
         if self.goal is None and self.anchor is not None:
-            _check(wp.spatial_distance(pose.position, self.anchor) < .020, "turn-displacement")
+            _check(wp.spatial_distance(pose.position, self.anchor) < wp.TURN_DRIFT_LIMIT, "turn-displacement")
         self.latest = pose
         path = self.gate.window.root / "poses.jsonl"
         with path.open("a", encoding="utf-8") as out:
@@ -335,7 +335,7 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
                 details["watchInterior"] = dict(luaPosition=asdict(point), luaSequence=frame["sequence"],
                                                 luaSelectedAt=selected_at)
         adapter.attach(gate, terrain)
-        start = wp.read_stationary(adapter, gate)
+        first, start = wp.read_stationary_pair(adapter, gate)
         _verify_player(start, window.last.frame, window.key)
         if watch_interior:
             details["watchInterior"]["nativeProjection"] = gate.watch_entry(start.position)
@@ -352,6 +352,10 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
             else:
                 goal = station
         _goal(adapter, start, goal, angle)
+        if goal is None:
+            # The ordinary stationary tolerance is wider than an in-place turn permits.
+            _check(wp.spatial_distance(first.position, start.position) < wp.TURN_DRIFT_LIMIT,
+                   "turn-preflight-displacement")
         if next_watch_root is not None:
             details["entryHeadingTrim"] = damp_lane and goal is not None and adapter.forward_limit > 100
         _save(window.root / "start.json",

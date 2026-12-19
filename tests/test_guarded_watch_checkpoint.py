@@ -32,7 +32,9 @@ class CheckpointStageTests(unittest.TestCase):
         self.gate.observe_during = Mock(side_effect=lambda f, *a, **kw: f(*a, **kw))
         self.gate.idle = Mock()
         self.window.stream.caught_up.return_value = True
-        self.read = self.enterContext(patch.object(stage.wp, "read_stationary", return_value=self.pose))
+        self.original_pair = stage.wp.read_stationary_pair
+        self.read = self.enterContext(patch.object(stage.wp, "read_stationary_pair",
+                                                   return_value=(self.pose, self.pose)))
         for op in ("align_heading", "run_leg"):
             self.enterContext(patch.object(stage.wp, op, side_effect=AssertionError))
 
@@ -43,7 +45,7 @@ class CheckpointStageTests(unittest.TestCase):
     def midlane(self, z=1.):
         self.window.last.frame.update(sequence=23)
         self.window.last.frame["player"]["coordZ"] = z
-        self.read.return_value = stage.wp.Snapshot(stage.wp.Position(0., 10., z), 0., 2., "mock")
+        self.read.return_value = (stage.wp.Snapshot(stage.wp.Position(0., 10., z), 0., 2., "mock"),)*2
 
     def test_interior_run_requires_explicit_mode_and_rechecks_remaining_lane(self):
         self.midlane()
@@ -69,7 +71,7 @@ class CheckpointStageTests(unittest.TestCase):
             with self.subTest(z=z), self.assertRaises(ValueError):
                 self.run_one(watch_interior=True)
         self.midlane(.32)
-        self.read.return_value = stage.wp.Snapshot(stage.wp.Position(0., 10., .305), 0., 2., "mock")
+        self.read.return_value = (stage.wp.Snapshot(stage.wp.Position(0., 10., .305), 0., 2., "mock"),)*2
         with self.assertRaises(ValueError):
             self.run_one(watch_interior=True)
         self.gate.idle.assert_not_called()
@@ -96,6 +98,29 @@ class CheckpointStageTests(unittest.TestCase):
         data["watchCheckpoint"]["index"] = 2
         with self.assertRaisesRegex(ValueError, "changed Watch checkpoint"):
             replay._checkpoint(self.root, data, self.pose.position, self.lane)
+
+    def test_standalone_turn_requires_tight_xyz_agreement_before_any_pulse(self):
+        self.window.defend = True
+        for xyz in ((.020, 10., 0.), (0., 10.021, 0.), (.012, 10., .017)):
+            first = stage.wp.Snapshot(stage.wp.Position(*xyz), 90., .8, "first")
+            self.read.return_value = first, self.pose
+            with self.subTest(xyz=xyz), self.assertRaisesRegex(stage.DefenseError, "turn-preflight-displacement"):
+                self.run_one()
+        self.assertFalse((self.root/"start.json").exists())
+        self.gate.idle.assert_not_called()
+        self.adapter.pulse.assert_not_called()
+
+    def test_stationary_turn_keeps_two_observations_and_uses_the_second(self):
+        first = stage.wp.Snapshot(stage.wp.Position(.0199, 10., 0.), 90.2, .8, "first")
+        self.adapter.read.side_effect = (first, self.pose)
+        self.gate.is_set = Mock(return_value=False)
+        self.gate.wait = Mock(return_value=False)
+        with patch.object(stage.wp, "read_stationary_pair", self.original_pair):
+            result = self.run_one()
+        self.assertEqual(result["approach"]["action"], "face")
+        self.assertEqual(result["start"]["x"], 0.)
+        self.assertEqual(self.adapter.read.call_count, 2)
+        self.gate.wait.assert_called_once_with(.15)
 
     def test_final_post_idle_attack_is_serviced_before_leaving_stage(self):
         self.window.defend = True
@@ -140,7 +165,7 @@ class CheckpointStageTests(unittest.TestCase):
         with self.assertRaisesRegex(stage.DefenseError, "lua-pose"):
             self.run_one()
         self.window.last.frame["player"]["coordZ"] = .29
-        self.read.return_value = stage.wp.Snapshot(stage.wp.Position(0., 10., .305), 0., 2., "mock")
+        self.read.return_value = (stage.wp.Snapshot(stage.wp.Position(0., 10., .305), 0., 2., "mock"),)*2
         with self.assertRaisesRegex(stage.DefenseError, "unexpected-start"):
             self.run_one()
         self.adapter.pulse.assert_not_called()

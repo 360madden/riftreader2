@@ -463,7 +463,11 @@ def verify_stopped_pose(adapter, *, after="STOP", stop=None):
     return evidence
 
 
-def read_stationary(adapter, stop):
+TURN_DRIFT_LIMIT = .020
+
+
+def read_stationary_pair(adapter, stop):
+    """Keep both existing reads for decisions that depend on measured drift."""
     if stop.is_set():
         raise Stopped("Stopped; no further input")
     first = adapter.read()
@@ -473,7 +477,11 @@ def read_stationary(adapter, stop):
     distance, yaw = pose_drift(first, second)
     if distance > .05 or yaw > .5:
         raise WaypointError("Player is moving or turning; let it settle before starting")
-    return second
+    return first, second
+
+
+def read_stationary(adapter, stop):
+    return read_stationary_pair(adapter, stop)[1]
 
 
 def movement_basis_path(host, basis_path=None):
