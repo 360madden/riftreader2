@@ -15,12 +15,12 @@ import re
 import sys
 
 if __package__:
-    from .verify_navigation_sweep import sweep
+    from .waypoint_terrain_clearance import review, support_roles, sweep_track
     from .waypoint_limits import MAX_ROUTE_DISTANCE, MAX_WAYPOINTS
     from .waypoint_navigation_candidate import _read_document, _xyz, MAX_CANDIDATE_BYTES
     from .waypoint_surface_profile import profile, read_mesh
 else:
-    from verify_navigation_sweep import sweep
+    from waypoint_terrain_clearance import review, support_roles, sweep_track
     from waypoint_limits import MAX_ROUTE_DISTANCE, MAX_WAYPOINTS
     from waypoint_navigation_candidate import _read_document, _xyz, MAX_CANDIDATE_BYTES
     from waypoint_surface_profile import profile, read_mesh
@@ -74,25 +74,44 @@ def assemble(document):
 def compare_surfaces(points, floor, obstacles):
     """Report support faces repeated in obstacle crops without hiding raw hits.
 
-    The same bridge deck can appear in a structure export and in the floor.
-    Only equal triples of parsed XYZ vertices count, in any winding. Keep
-    even deeply buried but distinct faces in the second diagnostic.
+    Exclude only matching floor supports. Keep repeated walls, disconnected
+    lower sheets and other non-support duplicates in the diagnostic.
     """
-    keys = {tuple(sorted(face)) for face in floor}
-    repeated, other = [], []
-    for index, face in enumerate(obstacles):
-        (repeated if tuple(sorted(face)) in keys else other).append(index)
-
-    raw = sweep(points, obstacles)
+    support = profile(points, floor, offset=0)
+    repeated, supports = support_roles(floor, obstacles, support)
+    excluded = set(supports)
+    other = [i for i in range(len(obstacles)) if i not in excluded]
+    raw = sweep_track(points, obstacles)
     distinct = None
     if other:
-        distinct = sweep(points, [obstacles[i] for i in other])
+        distinct = sweep_track(points, [obstacles[i] for i in other])
         # Remap diagnostic indices to the original OBJ for comparison.
         for key in ("firstUnresolved", "weakestBound"):
             if distinct[key] is not None:
                 distinct[key]["face"] = other[distinct[key]["face"]]
         distinct["unresolvedFaceIndices"] = [other[i] for i in distinct["unresolvedFaceIndices"]]
-    return dict(raw=raw, repeatedFloorFaces=repeated, distinctOnlyDiagnostic=distinct)
+    return dict(raw=raw, repeatedFloorFaces=repeated, supportFaces=supports,
+                distinctOnlyDiagnostic=distinct)
+
+
+def substitute(document, detour):
+    """Replace a single modeled section without erasing any recorded leg."""
+    assemble(document)
+    if not isinstance(detour, dict) or detour.get("kind") != "modeled":
+        raise ValueError("expected a modeled detour")
+    parts = list(document["segments"])
+    for i, original in enumerate(parts):
+        if original["name"] != detour.get("name"):
+            continue
+        points = detour.get("pointsXYZ")
+        if (original["kind"] != "modeled" or not isinstance(points, list) or not points
+                or points[0] != original["pointsXYZ"][0] or points[-1] != original["pointsXYZ"][-1]):
+            raise ValueError("detour must preserve both endpoints of a modeled section")
+        parts[i] = detour
+        updated = dict(document, segments=parts)
+        assemble(updated)
+        return updated
+    raise ValueError("unknown detour section")
 
 
 def main(argv=None):
@@ -103,13 +122,25 @@ def main(argv=None):
     parser.add_argument("--offset", type=float, help="model foot height above supplied floor")
     parser.add_argument("--obstacles", type=Path, help="optional obstacle OBJ to compare with the floor")
     parser.add_argument("--obstacle-sha256")
+    parser.add_argument("--detour", type=Path, help="replacement modeled section with identical XYZ endpoints")
+    parser.add_argument("--terrain", type=Path, help="independently exported terrain-only subset of the floor")
+    parser.add_argument("--terrain-sha256")
     args = parser.parse_args(argv)
     try:
         doc, digest = _read_document(args.corridor, MAX_CANDIDATE_BYTES)
+        detour_hash = None
+        if args.detour:
+            detour, detour_hash = _read_document(args.detour, MAX_CANDIDATE_BYTES)
+            doc = substitute(doc, detour)
         result = assemble(doc)
         result["corridorSha256"] = digest
+        if detour_hash:
+            result["detourSha256"] = detour_hash
         opts = (args.floor, args.mesh_sha256, args.offset)
         compare = args.obstacles is not None or args.obstacle_sha256 is not None
+        if args.terrain or args.terrain_sha256 is not None:
+            if not (args.terrain and args.terrain_sha256 and compare):
+                raise ValueError("terrain classification requires pinned terrain and obstacles")
         if compare or any(x is not None for x in opts):
             if any(x is None for x in opts):
                 raise ValueError("supply floor, mesh SHA256 and offset together")
@@ -124,6 +155,13 @@ def main(argv=None):
                     geometrySha256=pin,
                     original=compare_surfaces(result["pointsXYZ"], faces, objects),
                     projected=compare_surfaces(result["floor"]["pointsXYZ"], faces, objects))
+                if args.terrain:
+                    # Classify the supplied heights only. Do not use the floor
+                    # projection to repair an intersecting or uncertain route.
+                    result["terrainReview"] = review(
+                        result["pointsXYZ"], floor=args.floor, floor_sha256=mesh_hash,
+                        obstacles=args.obstacles, obstacle_sha256=pin,
+                        terrain=args.terrain, terrain_sha256=args.terrain_sha256)
     except (OSError, ValueError, RecursionError, OverflowError) as error:
         print(f"Invalid corridor: {error}", file=sys.stderr)
         return 2
