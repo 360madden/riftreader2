@@ -172,6 +172,23 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(self.result()["incoming"], 1)
         self.rejected(self.doc, hazardous=False)
 
+    def test_exact_death_mismatch_rejected_even_in_rehashed_tail(self):
+        self.push(tail=True)
+        row = self.rows[-1]
+        decode = replay.live.decode_frame
+        f = decode(row["wire"].encode(), data.NONCE, data.PLAYER)["frame"]
+        for target in (data.B, data.PLAYER.lower()):
+            f.update(deathScope="exact-unit-death/1",
+                     lastDeath=dict(sequence=3, target=target, clock=f["frameTime"]-.01))
+            raw = data.wire(f).split(b"\0")[0]
+            row.update(wire=raw.decode(), wireSha256=replay.digest(raw),
+                       frameSha256=decode(raw, data.NONCE, data.PLAYER)["frameSha256"])
+            if target == data.B:
+                self.assertEqual(self.result()["unconsumedTail"], 1)
+            else:
+                with self.assertRaisesRegex(ValueError, "unlatched-player-death"):
+                    self.result()
+
     def test_idle_input_tick_change_is_visible_without_movement_claim(self):
         self.receipt(idle=True)["reviewedInputTick"] = 101
         self.push(tail=True)

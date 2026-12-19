@@ -192,6 +192,39 @@ class StreamTests(unittest.TestCase):
             self.assertEqual(self.alerts, [baseline])
             self.assertFalse(self.failures)
 
+    def test_sparse_baseline_with_unlatched_player_death_fails_closed(self):
+        self.enable_sparse()
+        first = sparse()
+        first.update(deathScope="exact-unit-death/1",
+                     lastDeath=dict(sequence=17, target=PLAYER.lower(), clock=9.9))
+        with self.assertRaisesRegex(stream.StreamError, "unlatched-player-death"), self.s:
+            self.read(first)
+        self.assertTrue(self.fatal.wait(1))
+        self.assertFalse(self.alerts)
+
+    def test_advancing_unlatched_death_overrides_full_health_and_missing_flags(self):
+        self.enable_sparse()
+        with self.assertRaisesRegex(stream.StreamError, "unlatched-player-death"), self.s:
+            self.read(sparse())
+            row = self.read(sparse(2))
+            self.s.require_current(row)
+            changed = sparse(3)
+            changed.update(deathScope="exact-unit-death/1",
+                           lastDeath=dict(sequence=1, target=PLAYER, clock=10.04))
+            self.read(changed)
+        self.assertTrue(self.fatal.wait(1))
+        self.assertFalse(self.alerts)
+
+    def test_global_and_player_death_sequences_are_independent(self):
+        self.enable_sparse()
+        first = sparse()
+        first.update(deathScope="exact-unit-death/1", lastDeath=dict(sequence=17, target=PLAYER, clock=9.9))
+        first["combatLatch"].update(deathSequence=1, lastDeathClock=9.9)
+        with self.assertRaisesRegex(stream.StreamError, "survival-stream-dead"), self.s:
+            self.read(first)
+        self.assertTrue(self.fatal.wait(1))
+        self.assertEqual(self.s.records()[0].report["counters"]["deathSequence"], 1)
+
     def test_aged_out_history_alone_does_not_revoke_a_new_window(self):
         with self.s:
             self.read(sample(1, 12.01, attacks=[(A, 10.)]))

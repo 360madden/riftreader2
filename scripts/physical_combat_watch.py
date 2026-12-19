@@ -109,6 +109,12 @@ def _validate(frame, player):
     for k, stamp in CLOCKS.items():
         _check(_number(latch.get(stamp), latch["boundAt"], now)
                if latch[k] else stamp not in latch, "invalid-event-clock")
+    # decode_frame checks the exact-unit event scope and five-second clock.
+    # This listener counts all deaths. Only its target identifies our player,
+    # and its sequence need not equal the separate player-only latch count.
+    death = frame.get("lastDeath")
+    if death is not None and death["target"].casefold() == player.casefold():
+        _check(latch["deathSequence"] > 0, "unlatched-player-death")
     for flag, field, counter in (("playerCombat", "combat", "engagementSequence"),
                                  ("playerDead", "dead", "deadSequence")):
         observed = latch.get(flag+"Observed", False)

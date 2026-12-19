@@ -3,6 +3,7 @@
 No desktop calls, reader process, native action or live game. All packets and
 receipts are invented. Synchronize on the next read, never on wall-clock sleeps.
 """
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -54,7 +55,8 @@ class EncounterTests(unittest.TestCase):
         w.native = SimpleNamespace(tick=37, call=self.native)
         w.lease = Mock(spec=["check"])
         feed.closing = w.stream._closing
-        self.enterContext(w.stream)
+        self.stream_context = self.enterContext(ExitStack())
+        self.stream_context.enter_context(w.stream)
         # Feed synthesizes one final in-flight frame at close, 10 ms later.
         self.addCleanup(lambda: setattr(src, "clock", src.clock+.01))
         feed.requests.get(timeout=1)
@@ -64,7 +66,7 @@ class EncounterTests(unittest.TestCase):
         self.assertEqual(w.observe()["action"], "watch")
         self.assertFalse(w.stop.movement_file.exists())
 
-    def push(self, *, combat=True, incoming=False, hit=False, hp=100, edit=None):
+    def push(self, *, combat=True, incoming=False, hit=False, hp=100, edit=None, fatal=False):
         src = self.src
         src.clock += .2
         src.sequence += 1
@@ -90,7 +92,10 @@ class EncounterTests(unittest.TestCase):
         if edit:
             edit(f)
         self.feed.frames.put(f)
-        self.feed.requests.get(timeout=1)
+        if fatal:
+            self.assertTrue(self.w.stop.wait(1))
+        else:
+            self.feed.requests.get(timeout=1)
 
     def native(self, command):
         if command == "idle 37":
@@ -336,6 +341,30 @@ class EncounterTests(unittest.TestCase):
             self.w.observe()
         self.assertTrue(self.w.stop.stop_file.is_file())
         self.assertEqual(self.commands, ["ready 37 0"])
+
+    def test_exact_player_death_while_ready_pending_blocks_strike(self):
+        def death(frame):
+            frame.update(deathScope="exact-unit-death/1", lastDeath=dict(
+                sequence=7, clock=frame["frameTime"]-.01, target=fixtures.PLAYER.lower()))
+
+        self.push(incoming=True)
+        self.during_ready = lambda: self.push(edit=death, fatal=True)
+        with self.assertRaisesRegex(stream.StreamError, "unlatched-player-death"):
+            self.w.observe()
+        with self.assertRaisesRegex(stream.StreamError, "unlatched-player-death"):
+            self.stream_context.close()
+        self.assertEqual(self.commands, ["ready 37 0"])
+        self.assertTrue(self.w.stop.stop_file.is_file() and self.w.stop.movement_file.is_file())
+        self.assertIsNone(self.w.release)
+
+    def test_other_unit_dying_during_ready_does_not_veto_valid_strike(self):
+        def death(frame):
+            frame.update(deathScope="exact-unit-death/1", lastDeath=dict(
+                sequence=7, clock=frame["frameTime"]-.01, target=fixtures.B, caster=fixtures.PLAYER))
+
+        self.push(incoming=True)
+        self.during_ready = lambda: self.push(edit=death)
+        self.check_strike()
 
     def test_external_stop_file_before_preflight(self):
         self.push(incoming=True)
