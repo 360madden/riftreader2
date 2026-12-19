@@ -206,23 +206,26 @@ def _approach(start, pose, guard, rates):
           or start["laneTurnDamping"] is False), "approach heading")
 
 
-def _interior_lua(folder, claim, doc, review, first_pose_at):
+def _entry_lua(folder, claim, doc, review, first_pose_at, *, interior):
     """Resolve selection against the already verified defense stream and action log."""
-    check(type(claim) is dict and set(claim) == {
-        "luaPosition", "luaSequence", "luaSelectedAt", "nativeProjection"}, "invalid interior claim")
+    kind = "interior" if interior else "anchor"
+    fields = {"luaPosition", "luaSequence", "luaSelectedAt"}
+    if interior:
+        fields.add("nativeProjection")
+    check(type(claim) is dict and set(claim) == fields, f"invalid {kind} claim")
     seq, when = claim["luaSequence"], defense.number(claim["luaSelectedAt"])
-    check(defense.integer(seq) and when < first_pose_at, "invalid interior selection")
+    check(defense.integer(seq) and when < first_pose_at, f"invalid {kind} selection")
     # 'now', 'sampledAt', 'luaSelectedAt' and native acquired time are host
     # monotonic seconds. Neither Lua frameTime nor UTC is in this clock domain.
     decisions = [d for d in doc["actions"] if d["now"] <= when]
     check(decisions and decisions[-1]["sequence"] == seq and decisions[-1]["action"] == "watch",
-          "interior selection was not the latest consumed watch frame")
+          f"{kind} selection was not the latest consumed watch frame")
     path = folder/"observations.jsonl"
-    check(not path.is_symlink(), "invalid interior observations")
+    check(not path.is_symlink(), f"invalid {kind} observations")
     with path.open("rb") as stream:
         raw = stream.read(8*2**20+1)
     check(0 < len(raw) <= 8*2**20 and defense.digest(raw) == review["observationsSha256"],
-          "changed interior observations")
+          f"changed {kind} observations")
     rows = [zone.exact_json(line) for line in raw.splitlines()]
     i = seq-rows[0]["sequence"]
     check(0 < i < len(rows)-review["unconsumedTail"] and rows[i]["sequence"] == seq
@@ -230,7 +233,7 @@ def _interior_lua(folder, claim, doc, review, first_pose_at):
           and rows[i]["sampledAt"] <= decisions[-1]["now"]
           and 0 <= when-rows[i]["sampledAt"] <= defense.source.MAX_SECONDS
           and (i+1 == len(rows) or when < rows[i+1]["sampledAt"]),
-          "stale or ambiguous interior frame")
+          f"stale or ambiguous {kind} frame")
     row = rows[i]
     frame = defense.live.decode_frame(row["wire"].encode(), rows[0]["sessionId"], doc["playerId"])["frame"]
     player = frame["player"]
@@ -238,30 +241,57 @@ def _interior_lua(folder, claim, doc, review, first_pose_at):
     check(frame["sequence"] == seq and player["player"] is True
           and player["id"].casefold() == doc["playerId"].casefold()
           and all(type(x) in (int, float) and math.isfinite(x) for x in values),
-          "invalid interior Lua position")
+          f"invalid {kind} Lua position")
     point = Position(*map(float, values))
-    _same(claim["luaPosition"], asdict(point), "changed interior Lua position")
+    _same(claim["luaPosition"], asdict(point), f"changed {kind} Lua position")
     return point
+
+
+def _watch_claim(start):
+    """The old explicit interior claim is also valid without reacquisition."""
+    inside, anchor = "watchInterior" in start, "watchAnchor" in start
+    if "watchReacquire" in start:
+        check(start["watchReacquire"] is True and inside != anchor
+              and type(start.get("approach")) is dict and type(start.get("watchCheckpoint")) is dict
+              and start.get("positionInterlock") is True, "invalid Watch reacquisition")
+    else:
+        check(not anchor, "Watch anchor requires reacquisition")
+    if inside or anchor:
+        check("watchCheckpoint" in start and "approach" in start, "entry requires Watch approach")
+        return "watchInterior" if inside else "watchAnchor"
+    return None
 
 
 def _checkpoint(root, start, position, guard, *, lua=None, preinput=()):
     """Independently match the stationary native pose to the selected guide."""
     check("approach" in start, "checkpoint requires approach")
+    claim = _watch_claim(start)
     recorded = start["watchCheckpoint"]
     variant = _variant(recorded)
     options = dict(west_bypass=True) if variant == "westBypass" else dict(seam_detour=variant == "seamDetour")
     rows = checkpoint.checkpoints(root, **options)
-    if "watchInterior" in start:
+    if claim:
+        interior = claim == "watchInterior"
         check(lua is not None and len(preinput) >= 2 and preinput[1] == position,
-              "missing interior start evidence")
-        row = checkpoint.locate(rows, lua, interior=True)
+              "missing Watch start evidence")
+        if "watchReacquire" in start:
+            check(len(preinput) == (3 if start["goal"] is None else 4), "missing Watch dispatch position")
+
+        def match(point):
+            if "watchReacquire" in start:
+                guide, inside = checkpoint.reacquire(rows, point)
+                check(inside is interior, "changed Watch entry kind")
+                return guide
+            return checkpoint.locate(rows, point, interior=True)
+
+        row = match(lua)
         guard.check(lua)
         for point in preinput:
-            check(wp.spatial_distance(lua, point) <= .02
-                  and checkpoint.locate(rows, point, interior=True) == row, "interior pose disagreement")
+            check(wp.spatial_distance(lua, point) <= .02 and match(point) == row, "Watch pose disagreement")
             guard.check(point)
-        _same(start["watchInterior"]["nativeProjection"], checkpoint.interior_projection(row, position),
-              "changed interior projection")
+        if interior:
+            _same(start[claim]["nativeProjection"], checkpoint.interior_projection(row, position),
+                  "changed interior projection")
     else:
         row = checkpoint.locate(rows, position)
     selected = checkpoint.confirm(row, guard, **options)
@@ -274,17 +304,22 @@ def _entry(folder, start, poses, guard, doc, review):
     check("seamDetour" not in start and "westBypass" not in start
           and ("entryHeadingTrim" not in start or "watchCheckpoint" in start),
           "missing or misplaced Watch checkpoint")
+    claim = _watch_claim(start)
+    # Walking adds a third native pose before the first dispatch.
+    count = 3 if claim and start["goal"] is not None else 2
+    check(len(poses) >= count, "missing preinput pose")
     anchor = poses[1].position
-    if "watchInterior" in start:
-        check("watchCheckpoint" in start and "approach" in start, "interior requires Watch approach")
-        lua = _interior_lua(folder, start["watchInterior"], doc, review, poses[0].acquired)
-        # Walking adds a third native pose before the first dispatch.
-        count = 2 if start["goal"] is None else 3
+    if claim:
+        lua = _entry_lua(folder, start[claim], doc, review, poses[0].acquired, interior=claim == "watchInterior")
         points = [p.position for p in poses[:count]]
         if "positionInterlock" in start:
-            points.append(Position(**review["movement"]["deliveries"][0]["luaPosition"]))
-        _checkpoint(folder.parent.parent, start, anchor, guard, lua=lua,
-                    preinput=points)
+            movement = review.get("movement") or {}
+            deliveries = movement.get("deliveries")
+            check(start["positionInterlock"] is True and movement.get("positionInterlock") is True
+                  and deliveries and "luaPosition" in deliveries[0],
+                  "missing Watch dispatch position")
+            points.append(Position(**deliveries[0]["luaPosition"]))
+        _checkpoint(folder.parent.parent, start, anchor, guard, lua=lua, preinput=points)
     else:
         check(planar_distance(guard.origin, anchor) <= .30, "initial envelope")
         if "watchCheckpoint" in start:
@@ -483,10 +518,9 @@ def _stage(folder, basis, lane):
         metrics["approach"] = start["approach"]
     if "positionInterlock" in start:
         metrics["positionInterlock"] = True
-    if "watchCheckpoint" in start:
-        metrics["watchCheckpoint"] = start["watchCheckpoint"]
-    if "watchInterior" in start:
-        metrics["watchInterior"] = start["watchInterior"]
+    for field in ("watchCheckpoint", "watchReacquire", "watchAnchor", "watchInterior"):
+        if field in start:
+            metrics[field] = start[field]
     if "directWestSha256" in model:
         metrics["directWestSha256"] = PROJECTION
     if "directSeamSha256" in model:

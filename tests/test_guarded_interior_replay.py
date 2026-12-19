@@ -1,4 +1,4 @@
-"""Offline entry checks for a single Watch interior selection."""
+"""Offline entry checks for one freshly selected Watch anchor or interior."""
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
@@ -47,6 +47,96 @@ class InteriorTests(unittest.TestCase):
 
     def enter(self, **changes):
         audit._entry(self.folder, dict(self.start, **changes), self.poses, self.lane, self.doc, self.review)
+
+    def reacquire(self, z):
+        self.lua = Position(0., 10., z)
+        self.poses = [snapshot(self.lua, 20.+i) for i in range(3)]
+        self.raw[2]["wire"] = sample(3, .6, player=dict(id=PLAYER.lower(), player=True, health=100,
+                                     healthMax=100, coordX=0, coordY=10, coordZ=z)).decode()
+        self.save()
+        self.review["movement"] = dict(positionInterlock=True, deliveries=[dict(luaPosition=asdict(self.lua))])
+        self.start.update(watchReacquire=True, positionInterlock=True)
+        self.start.pop("watchInterior", None)
+        self.start.pop("watchAnchor", None)
+        claim = dict(luaPosition=asdict(self.lua), luaSequence=3, luaSelectedAt=10.7)
+        if z > .31:
+            self.start["watchInterior"] = dict(claim, nativeProjection=cp.interior_projection(ROW, self.lua))
+        else:
+            self.start["watchAnchor"] = claim
+
+    def test_reacquire_checks_the_wire_native_pair_walk_read_and_dispatch_lua(self):
+        for z in (.29, 1.):
+            self.reacquire(z)
+            for goal, count in ((None, 4), (self.start["goal"], 5)):
+                with self.subTest(z=z, goal=goal), patch.object(cp, "reacquire", wraps=cp.reacquire) as classify:
+                    self.lane.check.reset_mock()
+                    self.enter(goal=goal)
+                    self.assertEqual(classify.call_args_list, [call([ROW], self.lua)]*count)
+                    self.assertEqual(self.lane.check.call_args_list, [call(self.lua)]*count)
+
+    def test_reacquire_requires_one_claim_and_an_interlocked_watch_approach(self):
+        self.reacquire(.1)
+        for missing in ("watchReacquire", "watchAnchor", "watchCheckpoint", "positionInterlock", "approach"):
+            with self.subTest(missing=missing), patch.dict(self.start), self.assertRaises(ValueError):
+                del self.start[missing]
+                self.enter()
+        for field in ("watchReacquire", "positionInterlock"):
+            for invalid in (False, 1, "true", None):
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(ValueError):
+                    self.enter(**{field: invalid})
+        for field in ("watchAnchor", "watchCheckpoint", "approach"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.enter(**{field: True})
+        with self.assertRaises(ValueError):
+            self.enter(watchInterior=self.start["watchAnchor"])
+        for edit in (dict(nativeProjection={}), dict(luaPosition=dict(x=.001, y=10., z=.1)),
+                     dict(luaSequence=2), dict(luaSelectedAt=10.81), dict(resume=True)):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                self.enter(watchAnchor=dict(self.start["watchAnchor"], **edit))
+        self.reacquire(1.)
+        with self.assertRaisesRegex(ValueError, "projection"):
+            self.enter(watchInterior=dict(self.start["watchInterior"], nativeProjection={}))
+        claim = self.start.pop("watchInterior")
+        del claim["nativeProjection"]
+        with self.assertRaisesRegex(ValueError, "kind"):
+            self.enter(watchAnchor=claim)
+
+    def test_reacquire_blocks_missing_and_changed_preinput_evidence(self):
+        for z in (.10, 1.):
+            self.reacquire(z)
+            for i in range(3):
+                original = self.poses[i]
+                self.poses[i] = replace(original, position=Position(.015, 10.015, z))
+                with self.subTest(z=z, i=i), self.assertRaisesRegex(ValueError, "pose disagreement"):
+                    self.enter()
+                self.poses[i] = original
+            for edit in (dict(deliveries=[]), dict(deliveries=[{}]), dict(positionInterlock=1)):
+                with patch.dict(self.review["movement"], **edit), self.assertRaises(ValueError):
+                    self.enter()
+            with patch.dict(self.review["movement"]["deliveries"][0], luaPosition=dict(x=.021, y=10., z=z)), \
+                    self.assertRaisesRegex(ValueError, "pose disagreement"):
+                self.enter()
+            self.poses.pop()
+            with self.assertRaises(ValueError):
+                self.enter()
+            self.enter(goal=None)
+
+    def test_reacquire_rejects_ambiguous_and_crossing_evidence_even_within_drift(self):
+        self.reacquire(.29)
+        self.enter()
+        with patch.dict(self.review["movement"]["deliveries"][0], luaPosition=dict(x=0., y=10., z=.291778)):
+            with self.assertRaises(ValueError):
+                self.enter()
+        self.rows.return_value = [ROW, ROW]
+        with self.assertRaises(ValueError):
+            self.enter()
+        self.rows.return_value = [ROW]
+        with patch.object(cp, "reacquire", side_effect=[(ROW, False), (dict(ROW, index=2), False)]), \
+                self.assertRaisesRegex(ValueError, "pose disagreement"):
+            self.enter()
+        with patch.object(cp, "reacquire", side_effect=[(ROW, False), (ROW, True)]), \
+                self.assertRaisesRegex(ValueError, "kind"):
+            self.enter()
 
     def test_one_confirmed_lane_for_the_selected_wire_and_all_preinput_poses(self):
         self.enter()
@@ -244,8 +334,9 @@ class RetainedTests(unittest.TestCase):
         first = json.loads((folder/"poses.jsonl").read_bytes().splitlines()[0])
         claim = dict(luaSequence=18949, luaSelectedAt=64913.50, nativeProjection={},
                      luaPosition=dict(x=7164.1899414062, y=871.76000976562, z=3077.58984375))
-        point = audit._interior_lua(folder, claim, receipts, review, first["acquired"])
+        point = audit._entry_lua(folder, claim, receipts, review, first["acquired"], interior=True)
         self.assertEqual(asdict(point), claim["luaPosition"])
         for seq in (18948, 18950):
             with self.assertRaisesRegex(ValueError, "latest consumed"):
-                audit._interior_lua(folder, dict(claim, luaSequence=seq), receipts, review, first["acquired"])
+                audit._entry_lua(folder, dict(claim, luaSequence=seq), receipts, review, first["acquired"],
+                                 interior=True)
