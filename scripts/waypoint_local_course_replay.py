@@ -237,7 +237,8 @@ class _ApproachModel(CourseModel):
     def read(self):
         pose = super().read()
         if self.stage == "turn":
-            _require(wp.spatial_distance(pose.position, self.anchor) < .020, "turn displacement")
+            _require(wp.spatial_distance(pose.position, self.anchor) < wp.TURN_DRIFT_LIMIT,
+                     "turn displacement")
         return pose
 
     def pulse(self, action, *, focus):
@@ -260,7 +261,7 @@ class _ApproachModel(CourseModel):
         # stationary pair and decision before another turn or translation.
         for attempt in range(3):
             self.stage = "preflight"
-            current = wp.read_stationary(self, self.clock)
+            first, current = wp.read_stationary_pair(self, self.clock)
             self.anchor = current.position
             _require(planar_distance(self.anchor, origin) <= .30, "unexpected start")
             plan = approach_plan(self.anchor, current.bearing, goal, self.turn_rates(),
@@ -270,6 +271,8 @@ class _ApproachModel(CourseModel):
             _require(plan["action"] == "face" and attempt < 2, "standalone turn budget")
             target = plan["heading"]
             _require(abs(heading_error(target, current.bearing)) <= 100, "standalone heading limit")
+            _require(wp.spatial_distance(first.position, current.position) < wp.TURN_DRIFT_LIMIT,
+                     "turn-preflight-displacement")
             budget = self.begin("turn", target)
             wp.align_heading(self, target, current, self.clock, self.clock, budget,
                              lambda _: None, focus=False)

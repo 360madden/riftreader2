@@ -266,8 +266,8 @@ class RetainedTests(unittest.TestCase):
             self.assertLess(r["maxima"]["observedStepY"], .15)
         stress = report["stressResults"]
         self.assertFalse(any(r["finished"] for r in stress))
-        self.assertEqual([(r["stoppedLeg"], r["stopReason"]) for r in stress[:7]],
-                         [(2, "turn displacement")]*7)
+        self.assertEqual([(r["stoppedLeg"], r["stoppedStage"], r["stopReason"], r["turnPulses"])
+                          for r in stress[:7]], [(2, "preflight", "turn-preflight-displacement", 0)]*7)
         self.assertEqual([r["stoppedLeg"] for r in stress[7:]], [4, 2, 1])
         self.assertIn("overshoot", stress[7]["stopReason"])
         self.assertIn("overshoot", stress[8]["stopReason"])

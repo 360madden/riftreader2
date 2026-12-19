@@ -83,11 +83,50 @@ class CourseReplayTests(unittest.TestCase):
         self.assertEqual(result["legs"][1]["turnPulses"], 1)
         self.assertEqual(damp.call_args.args[3], self.legs[1][2].model["bearing"])
 
-    def test_approach_stops_on_first_displaced_turn_or_bad_forward_trace(self):
+    def test_standalone_turn_rechecks_the_stationary_pair_before_each_half_of_reversal(self):
+        self.legs[0][2].forward_limit = 150
+        read_pair = replay.wp.read_stationary_pair
+        for attempt in (1, 2):
+            pairs = []
+
+            def stationary(model, clock):
+                # Each axis shifts only .016, but the full XYZ drift exceeds .020.
+                if len(pairs)+1 == attempt:
+                    model.phase = .8
+                pairs.append(read_pair(model, clock))
+                return pairs[-1]
+
+            with self.subTest(attempt=attempt), patch.object(replay.wp, "read_stationary_pair", stationary):
+                result = replay.approach_trial(self.legs, 178., replay.Stress("preflight"))
+                self.assertEqual(len(pairs), attempt)
+                self.assertEqual(result["stopReason"], "turn-preflight-displacement")
+                self.assertEqual(result["stoppedStage"], "preflight")
+                self.assertEqual(len(result["turns"]), attempt-1)
+                self.assertEqual(len(result["keys"]), sum(t["pulses"] for t in result["turns"]))
+                self.assertEqual(result["completed"], 0)
+                self.assertIsNone(result["finalXYZ"])
+
+    def test_standalone_turn_still_stops_on_displacement_after_first_pulse(self):
+        self.legs[0][2].forward_limit = 150
+        read = replay.CourseModel.read
+
+        def displaced(model):
+            if model.stage == "turn":
+                model.x += .021
+            return read(model)
+
+        with patch.object(replay.CourseModel, "read", displaced):
+            result = replay.approach_trial(self.legs, 178., replay.Stress("post"))
+        self.assertEqual(result["stopReason"], "turn displacement")
+        self.assertEqual(result["stoppedStage"], "turn")
+        self.assertEqual(result["keys"], "d")
+        self.assertEqual(result["maximumPulses"], 1)
+
+    def test_approach_stops_on_inconsistent_pair_or_bad_forward_trace(self):
         for _, _, guard in self.legs:
             guard.forward_limit = 150
         for heading, stress, key, reason in (
-                (178., replay.Stress("alternating", phase=1), "d", "turn displacement"),
+                (178., replay.Stress("alternating", phase=1), "", "turn-preflight-displacement"),
                 (0., replay.Stress("fast", (12., 0., 0.)), "w", "sampled path exceeds modeled travel")):
             with self.subTest(reason=reason):
                 result = replay.approach_trial(self.legs, heading, stress)
@@ -95,7 +134,7 @@ class CourseReplayTests(unittest.TestCase):
                 self.assertEqual(result["stoppedLeg"], 1)
                 self.assertEqual(result["completed"], 0)
                 self.assertEqual(result["keys"], key)
-                self.assertEqual(result["maximumPulses"], 1)
+                self.assertEqual(result["maximumPulses"], len(key))
                 self.assertIsNone(result["finalXYZ"])
 
     def test_approach_requires_connected_legs_and_never_defaults_to_uncapped(self):
