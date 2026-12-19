@@ -104,6 +104,7 @@ class SurvivalStream:
         self._rows = []
         self._count = self._ready = 0
         self._alerted = False
+        self._finish_after = None
         self._release = self._marker = self._ability = None
 
     @property
@@ -189,6 +190,12 @@ class SurvivalStream:
                 with self._condition:
                     self._ready += 1
                     self._condition.notify_all()
+                    # Only a whole read begun after the final idle check can
+                    # end a healthy stream. Keep sampling through an encounter
+                    # so the active owner can still verify a defensive action.
+                    if (self._finish_after is not None and row.started_at > self._finish_after
+                            and not self._alerted):
+                        return
         except BaseException as exc:
             self._fail(str(exc) or type(exc).__name__)
 
@@ -258,6 +265,15 @@ class SurvivalStream:
         with self._guarded():
             self._fresh(row)
             _require(self._count == len(self._rows) and not row.report["baseline"], "not-current")
+
+    def finish_after_idle(self, row):
+        """Request one complete post-idle read. Pending rows still require delivery."""
+        with self._guarded():
+            self._fresh(row)
+            _require(self._finish_after is None and not row.report["baseline"] and self._release is None,
+                     "invalid-finish")
+            self._finish_after = time.monotonic()
+            return self._finish_after
 
     def caught_up(self, row):
         """Atomically check freshness and backlog while draining, before any dispatch."""

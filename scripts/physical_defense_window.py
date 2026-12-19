@@ -271,6 +271,7 @@ class DefenseWindow:
         self.policy = WaypointDefense(target, session_id, self.player_id, maximum, allow_sparse=True)
         self.native = None
         self.last = self.decision = self.release = self.hit = None
+        self.motion_finish = None
         self.log = []
         self._fresh = None
         self._used = False
@@ -327,7 +328,9 @@ class DefenseWindow:
                            defenseEnabled=self.defend, releasedAtMonotonic=self.release,
                            stopped=self.stop.is_set(), hazardous=self.stream.hazardous,
                            failure=self.stream.failure, inputs=self.native.logs if self.native else [],
-                           actions=self.log, hit=self.hit, automaticResume=False), out, indent=2, allow_nan=False)
+                           actions=self.log, hit=self.hit, automaticResume=False,
+                           **({"motionFinish": self.motion_finish} if self.motion_finish else {})),
+                      out, indent=2, allow_nan=False)
         with (self.root / "observations.jsonl").open("x", encoding="utf-8") as out:
             for row in self.stream.records():
                 preserved = {k: v for k, v in row.receipt.items() if k not in ("snapshot", "wire")}
@@ -405,6 +408,7 @@ class DefenseWindow:
 
     def idle_check(self, *, monitoring=False):
         """Also require an independent current idle bracket before each movement."""
+        _check(self.motion_finish is None, "motion-window-finished")
         if (self.observe()["action"] != "watch" or self.stream.hazardous
                 or self.stop.movement_file.exists()):
             if monitoring:
@@ -423,6 +427,23 @@ class DefenseWindow:
                and p["calling"] == "warrior" and not self.last.frame.get("targetId")
                and _ready(self.last.frame, True), "not-ready-for-guarded-motion")
         return native
+
+    def finish_motion(self):
+        """Close healthy motion at a consumed source boundary while standby is still available."""
+        self._guard()
+        _check(self.defend and self.motion_finish is None and self.release is None, "invalid-motion-finish")
+        requested = self.stream.finish_after_idle(self.last)
+        while self.last.started_at <= requested:
+            self._guard()
+            if self.stream.hazardous or self.stop.movement_file.exists():
+                return  # MotionGate.check drains the hazard and handles defense.
+            self._next()
+        self._guard()
+        if self.stream.hazardous or self.stop.movement_file.exists():
+            return
+        self.stream.require_current(self.last)
+        _check(self.decision["action"] == "watch", "unresolved-motion-finish")
+        self.motion_finish = dict(requestedAt=requested, sequence=self.last.report["sequence"])
 
     def monitor(self, seconds):
         _check(0 < seconds <= 24, "invalid-duration")

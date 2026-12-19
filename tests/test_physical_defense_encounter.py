@@ -66,7 +66,8 @@ class EncounterTests(unittest.TestCase):
         self.assertEqual(w.observe()["action"], "watch")
         self.assertFalse(w.stop.movement_file.exists())
 
-    def push(self, *, combat=True, incoming=False, hit=False, hp=100, edit=None, fatal=False):
+    def push(self, *, combat=True, incoming=False, hit=False, hp=100, edit=None, fatal=False,
+             final=False):
         src = self.src
         src.clock += .2
         src.sequence += 1
@@ -94,8 +95,50 @@ class EncounterTests(unittest.TestCase):
         self.feed.frames.put(f)
         if fatal:
             self.assertTrue(self.w.stop.wait(1))
-        else:
+        elif not final:
             self.feed.requests.get(timeout=1)
+
+    def test_motion_finish_consumes_inflight_and_stops_at_first_whole_idle_observation(self):
+        now = self.src.clock
+        original = self.w._next
+        seen = []
+
+        def read():
+            self.push(combat=False, final=bool(seen))
+            original()
+            seen.append(self.w.last)
+
+        with patch.object(self.w, "_next", read):
+            self.w.finish_motion()
+        self.assertEqual(len(seen), 2)
+        self.assertLessEqual(seen[0].started_at, now)
+        self.assertGreater(seen[1].started_at, now)
+        self.assertEqual(self.w.motion_finish, dict(requestedAt=now, sequence=seen[-1].report["sequence"]))
+        self.w.stream._thread.join(timeout=1)
+        self.assertFalse(self.w.stream._thread.is_alive())
+        self.assertEqual(len(self.w.stream.records()), len(self.w.log))
+        self.assertFalse(self.w.stream.hazardous)
+        with self.assertRaises(window.DefenseError):
+            self.w.idle_check()
+        self.assertEqual(self.commands, [])
+
+    def test_damage_on_final_whole_observation_keeps_defense_available(self):
+        original = self.w._next
+        seen = []
+
+        def read():
+            self.push(combat=bool(seen), incoming=bool(seen))
+            original()
+            seen.append(self.w.last)
+
+        with patch.object(self.w, "_next", read):
+            self.w.finish_motion()
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(self.w.stream.hazardous)
+        self.assertIsNone(self.w.motion_finish)
+        self.assertTrue(self.w.stop.movement_file.is_file())
+        self.assertTrue(self.w.stream._thread.is_alive())
+        self.check_strike()
 
     def native(self, command):
         if command == "idle 37":
