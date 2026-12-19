@@ -1,6 +1,6 @@
 """Stopped controller replay from the last flat Watch checkpoint across the bridge.
 
-python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-367 PATH] [--motion-368 PATH]
+python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-root DIR]
     [--detour] [--west-bypass] [--tangent-gap-y N] [--west-responses] [--compare-player-height]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
@@ -35,6 +35,16 @@ MESH_INDEX = "83885E571460CFFB6D5708065765F65CD85693D0A80A7729E746C4631BC3D5F3"
 WEST_STOP = "DFECB7A9BDABE1F2BAB80EA34D4F1EEAAD5DFBE773887D07BF10BA1D24A69518"
 MOTION_367 = "49C20A736B022E5C44CA4683466FF03DA33F5FE79C993D9D137F713ECB5BD4E6"
 MOTION_368 = "600FAE3A79ABDE680A28652139EBFA0558DAEA993DA738874C26619ACF4BFD86"
+# The two placements in each shared asset folder have distinct world-space
+# bounds. 338 and 339 include a separate last-to-first reset box.
+EXIT_TRACKS = {
+    337: ("4560D91EBD0A35AFF6457546CC1532696609442061EA16E5EF7EC01B4BA9A176", 180, 337),
+    338: ("9B65FE4782AA7AC4833BB02E1A0614FE0D519798E7D2741E2ADF55E4045F1FAF", 301, 339),
+    339: ("1F33E78DF31AA16921031A4CFD031E20634EFEA5432080511101FBC0D7059314", 301, 339),
+    340: ("80F5AA4A368BC7FB9D325D38BA5D64DFECBD1AAF34163CD28A565A82A5ECE4BB", 180, 340),
+    341: ("91F2F74EBCD730DF360305F40EF72ADC5A69C4191181ED7558898E0AE401CB05", 180, 340),
+}
+TRACKS = (*EXIT_TRACKS, 367, 368)
 DECK = (384, 31472, "hkpMoppBvTreeShape")
 TURN, EXIT = (7225.45, 3052.56), (7346.45, 3050.89)
 # The first bend passes 367 on the high-Z side. Return across the lane before
@@ -131,8 +141,18 @@ def _mesh(key, box, meshes):
 
 
 def _motion_spec(ordinal):
-    _require(type(ordinal) is int and ordinal in (367, 368), "unsupported Watch motion")
+    _require(type(ordinal) is int and ordinal in TRACKS, "unsupported Watch motion")
+    if ordinal in EXIT_TRACKS:
+        return EXIT_TRACKS[ordinal][:2]
     return (MOTION_367, 296) if ordinal == 367 else (MOTION_368, 332)
+
+
+def _motion_paths(motion_root, motion_367, motion_368):
+    if motion_root is None:
+        return {n: path for n, path in ((367, motion_367), (368, motion_368)) if path is not None}
+    _require(motion_367 is None and motion_368 is None, "cannot mix motion root and individual reports")
+    folders = {n: values[2] for n, values in EXIT_TRACKS.items()}
+    return {n: Path(motion_root)/f"p{folders.get(n, n)}"/f"motion-{n}.json" for n in TRACKS}
 
 
 def _motion_boxes(path, ordinal=367):
@@ -146,6 +166,9 @@ def _motion_boxes(path, ordinal=367):
              and doc.get("executionEligible", False) is False, f"invalid motion {ordinal} identity")
     boxes = doc["boxesXYZ"]
     _require(type(boxes) is list and len(boxes) == count, f"incomplete motion {ordinal} intervals")
+    if ordinal in (338, 339):
+        _require(doc.get("keyIntervals") == doc.get("resetBoxIndex") == count-1,
+                 f"missing reset box for motion {ordinal}")
     for box in boxes:
         _require(type(box) is list and len(box) == 2
                  and all(type(p) is list and len(p) == 3 and
@@ -308,7 +331,7 @@ def _strip(sources, start, end, count):
              "unexpected grade or discontinuity")
     obstacles = _obstacles(raw["pointsXYZ"], corners, slope, sources["rows"], sources["meshes"],
                            sources["obstacles"], sources["boxes"])
-    motions = [name for name in ("motion367", "motion368") if name in sources]
+    motions = [f"motion{n}" for n in TRACKS if f"motion{n}" in sources]
     if motions:
         cross = _transverse(floor, grade, start, end)
         for name in motions:
@@ -345,12 +368,12 @@ def _strip(sources, start, end, count):
                       stressedCenterlineShellGap=shell["approximateLowerBound"])
 
 
-def prepare(root, *, motion_367=None, motion_368=None, detour=False):
+def prepare(root, *, motion_367=None, motion_368=None, detour=False, motion_root=None):
     root = Path(root)
-    _require(type(detour) is bool and (not detour or (motion_367 is not None and motion_368 is not None)),
+    paths = _motion_paths(motion_root, motion_367, motion_368)
+    _require(type(detour) is bool and (not detour or (367 in paths and 368 in paths)),
              "detour requires both motion 367 and 368")
-    motions = {f"motion{n}": _motion_boxes(path, n)
-               for n, path in ((367, motion_367), (368, motion_368)) if path is not None}
+    motions = {f"motion{n}": _motion_boxes(path, n) for n, path in paths.items()}
     capsule = player.review(root)["capsule"]
     _require(capsule["radius"] == .25 and capsule["height"] == 2.200000047683716
              and capsule["lowerCenterLocalXYZ"] == [0., .25, 0.]
@@ -505,21 +528,20 @@ def _compare_player(legs, heading, cases, controls, height, root, groups):
 
 
 def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False,
-           west_responses=False, compare_player_height=False, west_bypass=False):
+           west_responses=False, compare_player_height=False, west_bypass=False, motion_root=None):
     _require(type(west_bypass) is bool and (not west_bypass or (from_west is True and detour is True)),
              "western bypass requires --from-west and --detour")
     _require(type(compare_player_height) is bool and (not compare_player_height or (from_west and detour)),
              "player height comparison requires the complete West detour")
     height = None if tangent_gap_y is None else _tangent_feedback(tangent_gap_y)
-    legs, strips = prepare(root, motion_367=motion_367, motion_368=motion_368, detour=detour)
+    paths = _motion_paths(motion_root, motion_367, motion_368)
+    legs, strips = prepare(root, motion_367=motion_367, motion_368=motion_368, detour=detour, motion_root=motion_root)
     heading = 90.
     cases = replay.CASES + replay.CHALLENGES
     distance = sum(s["distanceXZ"] for s in strips)
-    extra = dict(detour=detour, westBypass=west_bypass)
+    extra = dict(detour=detour, westBypass=west_bypass, motionOrdinals=list(paths))
     unresolved = []
-    for ordinal, path in ((367, motion_367), (368, motion_368)):
-        if path is None:
-            continue
+    for ordinal in paths:
         name = f"motion{ordinal}"
         digest, count = _motion_spec(ordinal)
         bounds = [s["obstacles"][name] for s in strips]
@@ -544,7 +566,7 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
             else:
                 from scripts.waypoint_seam_detour import replace_seam
             prefix, extra["seamDetour"] = replace_seam(root, prefix)
-            _require(len(prefix) == (37 if west_bypass else 32), "invalid detour stage count")
+            _require(len(prefix) == (36 if west_bypass else 32), "invalid detour stage count")
             start["approachStages"] = len(prefix)
             for _, _, guard in prefix:
                 guard.split_long_turns = True
@@ -594,11 +616,14 @@ def main(argv=None):
                         help="prepend the stopped approach and run separate full-drift controls")
     parser.add_argument("--motion-367", type=Path, help="test the pinned Watch 367 motion envelope")
     parser.add_argument("--motion-368", type=Path, help="test the pinned Watch 368 motion envelope")
+    parser.add_argument("--motion-root", type=Path,
+                        help="test all seven butterfly placements from RiftWorld's bridge-assets-01 directory. "
+                             "Omit individual motion paths.")
     parser.add_argument("--detour", action="store_true",
                         help="test two bends around the tracks and, with --from-west, skirt the steep seam. "
-                             "Requires --motion-367 and --motion-368.")
+                             "Requires --motion-root or both --motion-367 and --motion-368.")
     parser.add_argument("--west-bypass", action="store_true",
-                        help="take 37 approach legs west of boulder 106 instead of 32. "
+                        help="take 36 approach legs west of boulder 106 instead of 32. "
                              "Requires --from-west and --detour.")
     parser.add_argument("--tangent-gap-y", type=float,
                         help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
@@ -612,7 +637,7 @@ def main(argv=None):
         report = review(args.root, from_west=args.from_west, motion_367=args.motion_367,
                         motion_368=args.motion_368, tangent_gap_y=args.tangent_gap_y, detour=args.detour,
                         west_responses=args.west_responses, compare_player_height=args.compare_player_height,
-                        west_bypass=args.west_bypass)
+                        west_bypass=args.west_bypass, motion_root=args.motion_root)
         print(json.dumps(report, allow_nan=False))
         if report.get("status") == "blocked":
             return 2

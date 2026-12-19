@@ -15,6 +15,7 @@ from scripts.waypoint_grade_pulse import grade_pulse_limit, slope_pulse_limit
 
 
 ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
+TRACK_ROOT = course.seam.ARCHIVE/"post-update-20261219-legion/bridge-assets-01"
 
 
 class MotionTests(unittest.TestCase):
@@ -78,6 +79,47 @@ class MotionTests(unittest.TestCase):
             self.assertAlmostEqual(row["minimumGap"], .30+offset-course.GUARD)
             self.assertEqual(row["comparisons"], 296*row["pieces"])
 
+    def test_whole_directory_binds_distinct_placements_and_requires_the_reset_box(self):
+        paths = course._motion_paths(self.file.parent, None, None)
+        self.assertEqual(list(paths), [337, 338, 339, 340, 341, 367, 368])
+        self.assertEqual(sum(course._motion_spec(i)[1] for i in paths), 1770)
+        self.assertEqual(paths[338].parent, paths[339].parent)
+        self.assertEqual(paths[340].parent, paths[341].parent)
+        self.assertEqual(len(set(paths.values())), 7)
+        with patch.object(course.player, "review", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "source-unavailable"):
+                course.prepare(ROOT, motion_root=self.file.parent, detour=True)
+            with self.assertRaisesRegex(ValueError, "cannot mix"):
+                course.prepare(ROOT, motion_root=self.file.parent, motion_367=self.file)
+        for n in (338, 339):
+            doc = dict(self.doc, ordinal=n, schema=f"riftworld.watch-motion-{n}/1",
+                       placementKey=f"world_7168_2816.cdr|{n}", boxesXYZ=[self.box]*301,
+                       keyIntervals=300, resetBoxIndex=300)
+            with patch.dict(course.EXIT_TRACKS, {n: (self.save(doc), 301, 339)}):
+                self.assertEqual(course._motion_boxes(self.file, n), doc["boxesXYZ"])
+                with self.assertRaisesRegex(ValueError, "sha-mismatch"):
+                    course._motion_boxes(self.file, 677-n)
+            for edit in (dict(resetBoxIndex=299), dict(keyIntervals=301), dict(ordinal=677-n)):
+                pin = self.save(dict(doc, **edit))
+                with patch.dict(course.EXIT_TRACKS, {n: (pin, 301, 339)}), self.assertRaises(ValueError):
+                    course._motion_boxes(self.file, n)
+
+    def test_exit_track_veto_stops_before_steering_despite_clear_ramp_tracks(self):
+        def bounds(i, n):
+            gap = .30 if i == 2 and n == 338 else .60
+            return dict(minimumGap=gap, marginProved=gap > .30)
+        strips = [dict(distanceXZ=4., obstacles={f"motion{n}": bounds(i, n) for n in course.TRACKS})
+                  for i in range(3)]
+        with patch.object(course, "prepare", return_value=([], strips)), \
+                patch.object(course, "_west", side_effect=AssertionError), \
+                patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+            self.assertEqual(course.main([".", "--motion-root", "assets", "--detour", "--from-west"]), 2)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["reason"], "unresolved motion 338")
+        self.assertTrue(result["STOP"] and result["motion367"]["marginProved"] and result["motion368"]["marginProved"])
+        self.assertFalse(result["motion338"]["marginProved"] or result["executionEligible"])
+        self.assertNotIn("results", result)
+
     def test_local_floor_height_protects_upper_body_and_lift_at_grade(self):
         line = [[0., 0., 0.], [10., 1., 0.], [30., 3., 0.]]
         # A global min/max would lose separation near x=0. Conversely an
@@ -112,7 +154,7 @@ class MotionTests(unittest.TestCase):
                 patch.object(course, "_west", side_effect=AssertionError), \
                 patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
             self.assertEqual(course.main([".", "--from-west", "--motion-367", str(self.file)]), 2)
-        prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=None, detour=False)
+        prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=None, detour=False, motion_root=None)
         result = json.loads(out.getvalue())
         self.assertEqual(result["status"], "blocked")
         self.assertTrue(result["STOP"])
@@ -135,7 +177,8 @@ class MotionTests(unittest.TestCase):
                     patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
                 self.assertEqual(course.main([".", "--from-west", "--motion-368", str(other),
                                               "--motion-367", str(self.file)]), 2)
-                prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=other, detour=False)
+                prepare.assert_called_once_with(Path("."), motion_367=self.file, motion_368=other,
+                                                detour=False, motion_root=None)
                 result = json.loads(out.getvalue())
                 self.assertTrue(result["STOP"])
                 self.assertEqual(result["strips"], strips)
@@ -165,7 +208,8 @@ class MotionTests(unittest.TestCase):
                 patch.object(course, "_results", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
             self.assertEqual(course.main([".", "--detour", "--from-west", "--motion-367", "a",
                                           "--motion-368", "b"]), 2)
-        prepare.assert_called_once_with(Path("."), motion_367=Path("a"), motion_368=Path("b"), detour=True)
+        prepare.assert_called_once_with(Path("."), motion_367=Path("a"), motion_368=Path("b"),
+                                        detour=True, motion_root=None)
         report = json.loads(out.getvalue())
         self.assertTrue(report["STOP"] and report["detour"])
         self.assertEqual(report["reason"], "unresolved motion 368")
@@ -189,7 +233,8 @@ class MotionTests(unittest.TestCase):
         tip = Position(*course.TIP)
         bridge = [(tip, tip, None)]*48
         from types import SimpleNamespace
-        for length, finish, message in ((32, tip, "stage count"), (37, Position(0., 1., 2.), "handoff")):
+        for length, finish, message in ((32, tip, "stage count"), (37, tip, "stage count"),
+                                        (36, Position(0., 1., 2.), "handoff")):
             prefix = [(tip, finish, SimpleNamespace()) for _ in range(length)]
             with patch.object(course, "prepare", return_value=(bridge, [])), \
                     patch.object(course, "_west", return_value=([], 77., {})), \
@@ -409,24 +454,31 @@ class GeometryTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/course.player.OWNER/"report.json").is_file(), "LEGION archive unavailable")
 class RetainedTests(unittest.TestCase):
-    @unittest.skipUnless(all((ROOT/f"bridge-variant/motion-{n}-01.json").is_file() for n in (367, 368))
+    @unittest.skipUnless(all(p.is_file() for p in course._motion_paths(TRACK_ROOT, None, None).values())
                          and (ROOT/"navigation-live-02/stage-leg22/settled.json").is_file()
                          and (ROOT/"seam-wide-01/terrain.obj").is_file(), "western bypass archive unavailable")
     def test_west_bypass_preserves_the_bridge_vetoes_and_turn_budget(self):
-        a, b = (ROOT/f"bridge-variant/motion-{n}-01.json" for n in (367, 368))
-        r = course.review(ROOT, motion_367=a, motion_368=b, from_west=True, detour=True,
-                          west_bypass=True, tangent_gap_y=0.)
+        r = course.review(ROOT, motion_root=TRACK_ROOT, from_west=True, detour=True, west_bypass=True, tangent_gap_y=0.)
         self.assertTrue(r["westBypass"] and r["detour"] and r["STOP"] and r["simulationOnly"])
         self.assertFalse(r["inputSent"] or r["executionEligible"] or r["contactResponseVerified"]
                          or r["anchorExtentsVerified"] or r["worldCollisionVerified"])
-        self.assertEqual((r["start"]["approachStages"], r["stages"]), (37, 85))
+        self.assertEqual((r["start"]["approachStages"], r["stages"]), (36, 84))
         self.assertEqual(len(r["seamDetour"]["guides"]), 16)
         self.assertEqual(r["liveStopXYZ"], course.TIP)
         self.assertEqual([s["stages"] for s in r["strips"]], [4, 4, 40])
         self.assertTrue(all(not s["stressedCenterlineShellClear"] for s in r["strips"]))
-        self.assertTrue(r["motion367"]["marginProved"] and r["motion368"]["marginProved"])
+        self.assertEqual(r["motionOrdinals"], [337, 338, 339, 340, 341, 367, 368])
+        for n in r["motionOrdinals"]:
+            name = f"motion{n}"
+            self.assertTrue(r[name]["marginProved"])
+            self.assertFalse(r[name]["physicsExtentVerified"])
+            for strip, count in zip(r["strips"], (297, 273, 2226), strict=True):
+                obs = strip["obstacles"][name]
+                for bound in (obs, obs["fullSlopeBound"]):
+                    self.assertEqual(bound["comparisons"], count*r[name]["boxes"])
+                    self.assertGreater(bound["minimumGap"], .30)
         self.assertEqual((r["completeCases"], r["stressStoppedCases"]), (12, 10))
-        self.assertTrue(all(t["completed"] == 85 and t["maximumPulses"] <= 5 for t in r["results"]))
+        self.assertTrue(all(t["completed"] == 84 and t["maximumPulses"] <= 5 for t in r["results"]))
 
     @unittest.skipUnless(all((ROOT/f"bridge-variant/motion-{n}-01.json").is_file() for n in (367, 368))
                          and (ROOT/"navigation-live-02/stage-leg22/settled.json").is_file(),

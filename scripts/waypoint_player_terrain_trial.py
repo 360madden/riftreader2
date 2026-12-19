@@ -45,6 +45,6 @@ class PlayerTerrainTrial(TerrainFeedback):
 
 
 def terrain_trial(legs):
-    if len(legs) not in (80, 85):
+    if len(legs) not in (80, 84):
         raise ValueError("expected complete stopped terrain and bridge course")
     return [(p, q, PlayerTerrainTrial(guard)) for p, q, guard in legs[:-48]] + legs[-48:]

@@ -56,7 +56,7 @@ class PlayerTerrainTests(unittest.TestCase):
     def test_bridge_guards_and_source_legs_are_untouched(self):
         leg = self.planner.origin, self.planner.goal(2.), self.planner
         tail = [(None, None, object()) for _ in range(48)]
-        for count in (32, 37):
+        for count in (32, 36):
             original = [leg]*count+tail
             comparison = trial.terrain_trial(original)
             self.assertEqual(comparison[-48:], tail)
