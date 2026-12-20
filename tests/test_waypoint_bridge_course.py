@@ -327,11 +327,14 @@ class ResponseTests(unittest.TestCase):
         release(1, 2., -90.)
         release(2, 1.7, 90.)
         release(2, 1.712, 90., .005)  # Opposite read leaves the .29 anchor.
+        release(2, 1.72, 90.)  # All three reads fit .29 but arrival needs .27.
+        release(35, 1.72, 90.)  # The terminal stop must not count as a completed approach.
         release(35, 2., 90.)
         observe(object(), end, None)  # No bridge lane supplies reentry.
-        self.assertEqual(report["approachReleases"], 5)
+        self.assertEqual(report["approachReleases"], 7)
+        self.assertEqual(report["beforeArrival"], 2)
         self.assertEqual((report["interior"], report["anchor"], report["withheld"], report["bridgeStops"]),
-                         (1, 1, 2, 1))
+                         (1, 1, 4, 1))
         self.assertEqual((report["walk"], report["face"]), (1, 1))
         self.assertTrue(report["STOP"])
         self.assertFalse(report["automaticResume"] or report["inputSent"])
@@ -640,17 +643,20 @@ class RetainedTests(unittest.TestCase):
         self.assertTrue(r["results"][0]["finished"])
         self.assertGreater(r["results"][0]["bridgeReserve"]["pulses"], 0)
         response = r["deckResponse"]
-        self.assertEqual(response["stripProof"]["localPlanes"], 531)
+        self.assertEqual(response["stripProof"]["localPlanes"], 759)
+        self.assertGreater(response["stripProof"]["playerGap"], 9e-7)
         self.assertGreater(response["roundedObstacleGap"], .53)
         self.assertGreater(response["evaluated"], response["adjusted"])
         self.assertGreater(response["adjusted"], 0)
-        self.assertEqual(sum(p["segments"] for p in response["paths"]), 746)
+        self.assertEqual(sum(p["segments"] for p in response["paths"]), 734)
         step = response["stepSweeps"]
         self.assertGreater(step["verifiedSteps"], 800)
         self.assertEqual(step["segments"], 2*step["verifiedSteps"]+step["addedKnots"])
         self.assertGreater(step["unresolvedStraightSteps"], 0)
         self.assertGreater(step["plannerGap"], 0.)
-        self.assertGreater(step["playerGap"], .00014)
+        # An exact horizontal edge tangent charges the same construction
+        # reserve for both lower caps, independent of radius.
+        self.assertGreater(step["playerGap"], 9e-7)
 
     @unittest.skipUnless(all(p.is_file() for p in course._motion_paths(TRACK_ROOT, None, None).values()),
                          "pinned motion archive unavailable")

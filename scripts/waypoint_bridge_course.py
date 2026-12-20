@@ -598,10 +598,12 @@ def _interruption_check(root, legs):
     def locate(point):
         return checkpoints.reacquire(rows, point)
 
-    result = dict(approachReleases=0, anchor=0, interior=0, face=0, walk=0, withheld=0, bridgeStops=0,
+    approach = checkpoints.ARRIVAL - replay.sim.BOUNDS.horizontal_error - replay.sim.BOUNDS.approach_reserve
+    result = dict(approachReleases=0, anchor=0, interior=0, face=0, walk=0, withheld=0, beforeArrival=0, bridgeStops=0,
                   **LIMITS, automaticResume=False,
                   scope="Hypothetical new reviews after W on the approach only. Check the simulated root, "
-                        "observed point and opposite read error. No combat, session or live recovery inferred.")
+                        "observed point and opposite read error. Withhold matches before approach arrival. "
+                        "No combat, session or live recovery inferred.")
 
     def observe(guard, actual, pose):
         if guard not in indices:
@@ -610,23 +612,40 @@ def _interruption_check(root, legs):
         result["approachReleases"] += 1
         obs = pose.position
         opposite = Position(2*actual.x-obs.x, 2*actual.y-obs.y, 2*actual.z-obs.z)
-        at_end = planar_distance(obs, Position(*TIP)) <= checkpoints.ARRIVAL+RADIAL
+        points = obs, actual, opposite
+        tip = Position(*TIP)
+        at_end = planar_distance(obs, tip) <= checkpoints.ARRIVAL+RADIAL
+        if at_end:
+            _require(i == len(rows)-1, "reentry would skip a guide")
+            if any(replay.wp.spatial_distance(obs, p) > .02 or
+                   planar_distance(p, tip) > checkpoints.ARRIVAL+RADIAL for p in points):
+                result["withheld"] += 1
+            elif planar_distance(obs, tip) > approach:
+                result["beforeArrival"] += 1
+                result["withheld"] += 1
+            else:
+                result["bridgeStops"] += 1
+            return
         try:
             row, inside = locate(obs)
         except ValueError:
-            result["bridgeStops" if at_end else "withheld"] += 1
+            result["withheld"] += 1
             return
         # An intervention may leave us partway through this guide or at
         # the next anchor. Any other successful selection is a replay fault.
         j = i if inside else i+1
-        _require(not at_end and j < len(rows) and row == rows[j], "reentry would skip or repeat a guide")
+        _require(j < len(rows) and row == rows[j], "reentry would skip or repeat a guide")
         _, target, selected = legs[j]
         try:
-            for point in (obs, actual, opposite):
+            for point in points:
                 if replay.wp.spatial_distance(obs, point) > .02 or locate(point) != (row, inside):
                     result["withheld"] += 1
                     return
                 selected.check(point)
+            if not inside and planar_distance(obs, legs[i][1]) > approach:
+                result["beforeArrival"] += 1
+                result["withheld"] += 1
+                return
             plan = replay.approach_plan(obs, pose.bearing, target, replay.sim.TURN_SEEDS,
                                         forward_limit=selected.forward_limit, split_long_turns=True)
         except ValueError:

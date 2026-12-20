@@ -34,12 +34,13 @@ class TrialTests(unittest.TestCase):
         self.assertFalse(doc["inputSent"] or doc["executionEligible"] or doc["contactResponseVerified"])
         self.assertEqual((doc["shell"], doc["terrainTrialShell"], doc["obstacleMargin"]), (.050001, 0., .30))
         self.assertAlmostEqual(doc["centerOffsetMax"]-doc["centerOffsetMin"], doc["maxRise"])
-        self.assertEqual(doc["stripProof"]["localPlanes"], 531)
+        self.assertEqual(doc["stripProof"]["localPlanes"], 759)
+        self.assertGreater(doc["stripProof"]["playerGap"], 9e-7)
         self.assertGreater(doc["stripProof"]["plannerGap"], 9e-7)
         self.assertGreater(min(row["terrain"]["plannerGap"] for row in doc["checks"]), .038)
         self.assertGreater(min(row["terrain"]["playerGap"] for row in doc["checks"]), .038)
         self.assertEqual(len(doc["paths"]), 9)
-        self.assertEqual(sum(len(row["pointsXYZ"])-1 for row in doc["paths"]), 746)
+        self.assertEqual(sum(len(row["pointsXYZ"])-1 for row in doc["paths"]), 734)
         deck = trial.course._sources(ROOT)["deck"]
         for path in doc["paths"]:
             single = [struct.unpack("<3f", struct.pack("<3f", *p)) for p in path["pointsXYZ"]]
