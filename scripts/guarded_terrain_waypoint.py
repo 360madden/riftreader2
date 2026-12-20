@@ -171,11 +171,14 @@ class MotionGate:
                "--expect-input-tick", str(before), "--owner-pid", str(w.native.owner[0]),
                "--owner-start-ticks", str(w.native.owner[1]), "--expect-player-key", str(w.key),
                "--max-health", str(w.maximum), "--expect-xyz", ",".join(repr(float(v)) for v in expected)]
+        # Reading the desktop tick can overlap publication of a hit or
+        # a new passive frame. Compare the exact idle approval afterwards.
+        w._guard()
         selected_at = time.monotonic()
         self.require_reviewed_row()
-        # An external owner can revoke input during the final stream check.
-        # The native interlock covers revocation after this point.
-        w._guard()
+        # STOP may have arrived during the comparison. Native admission
+        # rechecks both the input tick and the motion stop through release.
+        w._authority()
         _check(0 <= time.monotonic()-pose.acquired < 2 and w.remaining() >= 3.5,
                "pose-or-review-expired")
         self.pulses += 1

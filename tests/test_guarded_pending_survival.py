@@ -111,6 +111,37 @@ class PendingSurvivalTests(unittest.TestCase):
             self.w.idle_check.assert_called_once()
             self.check_interruption()
 
+    def at_final_input_tick(self, attacked):
+        def final_tick():
+            if not self.w.stream.pending() and self.w.last.report["sequence"] == 2:
+                self.queue(attacked)
+            return 7
+
+        def arm(_):
+            self.enterContext(patch.object(defense, "last_input", side_effect=final_tick))
+
+        self.gate.watch_entry = arm
+        self.gate.pool.submit.side_effect = AssertionError("motion request after new survival frame")
+
+    def test_attack_during_final_foreground_check_preempts_turn_dispatch(self):
+        with self.w.stream:
+            self.baseline()
+            self.at_final_input_tick(True)
+            with self.assertRaisesRegex(stage.wp.Stopped, "Encounter"):
+                self.move("d")
+            self.check_interruption()
+
+    def test_passive_row_during_final_foreground_check_vetoes_forward_dispatch(self):
+        with self.w.stream:
+            self.baseline()
+            self.at_final_input_tick(False)
+            with self.assertRaisesRegex(stage.wp.Stopped, "Observation changed"):
+                self.move()
+            self.assertEqual(self.w.last.report["sequence"], 4)
+            self.assertEqual(self.gate.pulses, 0)
+            self.gate.pool.submit.assert_not_called()
+            self.w.monitor.assert_not_called()
+
     def test_attack_before_checkpoint_never_builds_lane(self):
         with self.w.stream, patch.object(stage, "MotionGate", return_value=self.gate), \
                 patch.object(stage.checkpoint, "select") as select:
