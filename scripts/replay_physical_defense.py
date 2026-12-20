@@ -307,6 +307,35 @@ def _dispatch_position(record, pose, rows, observed, doc, idle, admission, offse
                 luaSelectedAt=when, possibleEnqueueOverlap=overlap)
 
 
+def _arrival_positions(doc, rows, observed, poses, settled, offset):
+    """Recheck the Lua position on every watch and close row against the settled native pose."""
+    check(isinstance(doc["motionFinish"], dict), "invalid-motion-finish")
+    marker = doc["motionFinish"].get("postArrivalWatch")
+    check(isinstance(marker, dict) and integer(marker.get("startSequence")) and integer(marker.get("startedTicks")),
+          "invalid-motion-finish")
+    i = marker["startSequence"]-rows[0]["sequence"]
+    begin = marker["startedTicks"]
+    started = number(marker.get("startedAt"))
+    actions = doc["actions"]
+    check(0 < i < len(rows) and i < len(actions) and actions[i]["sequence"] == marker["startSequence"]
+          and abs(offset+round(started*T)-begin) <= SLACK
+          and 0 <= started-number(rows[i]["sampledAt"]) <= source.MAX_SECONDS
+          and number(actions[i]["now"]) <= started
+          and (i+1 == len(actions) or number(actions[i+1]["now"]) > started),
+          "invalid-arrival-watch-start")
+    samples = settled.get("samples")
+    check(isinstance(samples, list) and len(samples) == 2 and len(poses) >= 2 and all(
+        _json(p["position"]) == _json(s["position"]) and p["acquired"] == s["acquired"]
+        for p, s in zip(poses[-2:], samples)) and number(poses[-2]["acquired"]) < number(poses[-1]["acquired"])
+        and offset+round(poses[-1]["acquired"]*T) < begin, "invalid-arrival-watch-anchor")
+    anchor = [poses[-1]["position"][axis] for axis in "xyz"]
+    for _, frame in observed[i:]:
+        player = frame["player"]
+        position = [player.get("coord"+axis) for axis in "XYZ"]
+        check(player.get("player") is True and all(type(v) in (int, float) and math.isfinite(v)
+              for v in anchor+position) and math.dist(position, anchor) <= .020, "arrival-watch-position-drift")
+
+
 def movement(directory, read, doc, rows, hazards, maximum, observed, offset):
     """Replay the stage's native idle -> delivery -> next native observation chain.
 
@@ -359,6 +388,7 @@ def movement(directory, read, doc, rows, hazards, maximum, observed, offset):
                   and integer(result["movementPulses"], 1, 5)
                   and result["movementPulses"] == sum(a["keys"] == ["w"] for a in result["actions"]),
                   "unsettled-arrival-watch")
+            _arrival_positions(doc, rows, observed, poses, settled, offset)
         position_info["postArrivalWatchSeconds"] = seconds
     logs = [log["receipt"] for log in doc["inputs"]]
     first = logs[0]
@@ -595,7 +625,8 @@ def _uncredited_damage(doc, rows, observed, consumed, combat):
 
 def _arrival_watch(marker, seconds, logs, base, requested):
     """Only a settled walk may add idle checks, inside its original review."""
-    check(type(marker) is dict and set(marker) == {"seconds", "startedTicks", "endedTicks", "nativeChecks"}
+    check(type(marker) is dict and set(marker) == {"seconds", "startedTicks", "endedTicks", "nativeChecks",
+                                                   "startSequence", "startedAt"}
           and integer(marker["seconds"], 0, window.MAX_MONITOR)
           and integer(marker["nativeChecks"], 0, 64) and len(logs) >= base,
           "invalid-arrival-watch")

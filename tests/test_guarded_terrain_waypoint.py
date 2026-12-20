@@ -32,19 +32,29 @@ class GuardedTerrainTests(unittest.TestCase):
                 patch.object(guarded, "verified_review"), patch.object(guarded, "_watch_veto"), \
                 patch.object(guarded.physical_rift, "_native_reader_path", return_value=root/"reader"), \
                 patch.object(guarded, "DefenseWindow") as window, \
-                patch.object(guarded, "run_stage", return_value={}), redirect_stdout(StringIO()):
+                patch.object(guarded, "run_stage", return_value={}) as run, redirect_stdout(StringIO()):
             window.return_value.__enter__.return_value.stream.hazardous = False
             self.assertEqual(guarded.main(args), 0)
             defaults = window.call_args.kwargs
             self.assertNotIn("ring", defaults)
             self.assertFalse(defaults["defend"])
             self.assertTrue(defaults["local_1182"])
+            self.assertEqual(run.call_args.kwargs["post_arrival_watch_seconds"], 0)
             self.assertEqual(guarded.main(args+["--publisher-ring"]), 0)
             self.assertEqual(window.call_args.kwargs, dict(defaults, ring=True))
             for flags in (["--compact-coverage"], ["--packed-coverage"], ["--coverage-sha256", "A"*64]):
                 with self.subTest(flags=flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                     guarded.main(args+["--publisher-ring"]+flags)
             self.assertEqual(window.call_count, 2)
+            armed = [*args, "--execute", "--defend"]
+            flag = "--post-arrival-watch-seconds"
+            for config, seconds in ((args, "1"), (armed, "-1"), (armed, "25"), (armed, "nan"), (armed, "1.5")):
+                with self.subTest(seconds=seconds), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    guarded.main([*config, flag, seconds])
+            self.assertEqual(window.call_count, 2)
+            self.assertEqual(guarded.main([*armed, flag, "24"]), 0)
+            self.assertEqual(run.call_args.kwargs["post_arrival_watch_seconds"], 24)
+            self.assertTrue(window.call_args.kwargs["defend"])
 
     def test_lane_adjustment_only_changes_first_turn_and_rechecks_feedback(self):
         for lane, expected in [(None, 35), (100., 27)]:

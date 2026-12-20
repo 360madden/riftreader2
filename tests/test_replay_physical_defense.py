@@ -391,7 +391,15 @@ class ReplayTests(unittest.TestCase):
         for name, fields in (("start", dict(postArrivalWatchSeconds=24)), ("result", dict(movementPulses=1))):
             path = self.root/f"{name}.json"
             path.write_text(json.dumps(dict(json.loads(path.read_bytes()), **fields)))
-        (self.root/"settled.json").write_text(json.dumps(dict(status="pass")))
+        for _ in range(3):
+            self.push()
+        self.doc["inputs"][-1]["receipt"]["sampledAtUtc"] = self.source.utc(-.04).isoformat()
+        samples = [dict(position=dict(zip("xyz", self.lua_xyz)), acquired=self.source.clock-delay)
+                   for delay in (.40, .10)]
+        with (self.root/"poses.jsonl").open("a") as out:
+            out.write("".join("\n"+json.dumps(s) for s in samples))
+        (self.root/"settled.json").write_text(json.dumps(dict(status="pass", samples=samples)))
+        first, started = self.source.sequence, self.source.clock
         begin = replay.ticks(self.source.utc(0).isoformat())
         original = begin-round((27.5 if skipped else 25.75)*replay.T)
         for log in self.doc["inputs"]:
@@ -405,7 +413,7 @@ class ReplayTests(unittest.TestCase):
                 self.push()
         else:
             self.push()
-        marker = dict(seconds=0 if skipped else 1, startedTicks=begin,
+        marker = dict(seconds=0 if skipped else 1, startedTicks=begin, startedAt=started, startSequence=first,
                       endedTicks=begin if skipped else begin+replay.T, nativeChecks=0 if skipped else 2)
         self.finish()["postArrivalWatch"] = marker
         return marker
@@ -414,12 +422,24 @@ class ReplayTests(unittest.TestCase):
         marker = self.arrival_watch()
         self.assertEqual(self.result()["motionFinish"]["postArrivalWatch"], marker)
         self.rejected(marker, seconds=2, startedTicks=True, endedTicks=marker["endedTicks"]-replay.T//3,
-                      nativeChecks=1)
+                      nativeChecks=1, startSequence=marker["startSequence"]-1)
         self.rejected(self.doc["inputs"][-2]["receipt"], sampledAtUtc=self.source.utc(-.6).isoformat())
         self.rejected(self.doc["inputs"][-1]["receipt"], sampledAtUtc=self.source.utc(-.3).isoformat())
         self.rejected(self.doc["motionFinish"], postArrivalWatch=dict(marker, other=1))
         (self.root/"settled.json").write_text(json.dumps(dict(status="unavailable")))
         with self.assertRaisesRegex(ValueError, "unsettled-arrival-watch"):
+            self.result()
+
+    def test_rehashed_position_drift_during_arrival_watch_revokes_success(self):
+        self.arrival_watch()
+        row = self.rows[-3]
+        decode = replay.live.decode_frame
+        frame = decode(row["wire"].encode(), data.NONCE, data.PLAYER)["frame"]
+        frame["player"]["coordZ"] += .03
+        raw = data.wire(frame).split(b"\0")[0]
+        row.update(wire=raw.decode(), wireSha256=replay.digest(raw),
+                   frameSha256=decode(raw, data.NONCE, data.PLAYER)["frameSha256"])
+        with self.assertRaisesRegex(ValueError, "arrival-watch-position-drift"):
             self.result()
 
     def test_insufficient_review_keeps_original_close_count_and_cannot_claim_watch(self):

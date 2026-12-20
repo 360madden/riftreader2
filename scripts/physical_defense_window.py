@@ -286,6 +286,7 @@ class DefenseWindow:
         self.native = None
         self.last = self.decision = self.release = self.hit = None
         self.motion_finish = None
+        self._arrival_verify = None
         self.log = []
         self._fresh = None
         self._used = False
@@ -374,6 +375,8 @@ class DefenseWindow:
 
     def _next(self, *, pending=False):
         self.last = self.stream.next()
+        if self._arrival_verify is not None:
+            self._arrival_verify(self.last.frame)
         hit = self.stream.hits(self.last) if self.release is not None and self.hit is None else None
         awaiting = bool(not pending and self.decision and self.decision["action"] == "release-motion")
         decision = self.policy.update(self.last.report, self.last.frame, started_at=self.last.started_at,
@@ -469,6 +472,37 @@ class DefenseWindow:
         _check(self.decision["action"] == "watch", "unresolved-motion-finish")
         self.motion_finish = dict(requestedAt=requested, sequence=self.last.report["sequence"])
 
+    def finish_after_arrival(self, seconds, verify_position):
+        """Keep this owner through one optional stationary watch and the normal close."""
+        self._guard()
+        _check(self.defend and self.motion_finish is None and self.release is None
+               and self._arrival_verify is None and callable(verify_position), "invalid-arrival-watch")
+        self._arrival_verify = verify_position
+        try:
+            verify_position(self.last.frame)
+            started, begin = time.monotonic(), utc_ticks()
+            allowed = arrival_budget(seconds, self.review["reviewTicks"], begin)
+            marker = dict(seconds=allowed, startedTicks=begin, endedTicks=begin, nativeChecks=0,
+                          startedAt=started, startSequence=self.last.report["sequence"])
+            if allowed:
+                summary = self.monitor(allowed)
+                marker.update(endedTicks=utc_ticks(), nativeChecks=summary["nativeChecks"])
+                _check(not summary["hazardous"] and summary["action"] == "watch"
+                       and not summary["release"], "post-arrival-hazard")
+                _check(summary["seconds"] >= allowed, "post-arrival-watch-cut-short")
+                # One independent final idle. A late hazard revokes success,
+                # but must not start a second monitor or a late preflight.
+                self.idle_check(deadline=0.)
+            self.finish_motion()
+            _check(self.motion_finish is not None, "post-arrival-hazard-at-close")
+            self.motion_finish["postArrivalWatch"] = marker
+            status = ("insufficient-review-time" if not allowed else
+                      "clipped" if allowed < seconds else "completed")
+            return dict(status=status, requestedSeconds=seconds, **marker)
+        except BaseException:
+            self.stop.set()
+            raise
+
     def monitor(self, seconds):
         _check(0 < seconds <= MAX_MONITOR, "invalid-duration")
         start = time.monotonic()
@@ -497,10 +531,14 @@ class DefenseWindow:
                     hazardous=hazard,
                     seconds=time.monotonic()-start)
 
-    def closed_monitor_result(self, result):
-        """Reconcile a standalone summary after the sampler has joined. No more calls to the owner."""
+    def check_closed(self):
+        """Reject a late STOP, failed join or expired review without sending another command."""
         _check(not self.stream.failure and not self.stop.is_set() and not self.stop.stop_file.exists()
                and 0 < self.remaining() <= MAX_REVIEW, "expired-or-stopped-at-close")
+
+    def closed_monitor_result(self, result):
+        """Reconcile a standalone summary after the sampler has joined. No more calls to the owner."""
+        self.check_closed()
         rows = self.stream.records()
         alert = result["hazardous"] or self.stream.hazardous or self.stop.movement_file.exists()
         summary = dict(result, samples=len(rows), hazardous=alert)

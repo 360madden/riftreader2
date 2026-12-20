@@ -278,6 +278,86 @@ class CheckpointStageTests(unittest.TestCase):
         self.window.finish_motion.assert_called_once_with()
         self.window.monitor.assert_called_once_with(6.)
 
+    def prepare_arrival(self):
+        self.midlane()
+        self.window.defend = True
+        self.window.finish_motion = Mock()
+        self.window.finish_after_arrival = Mock()
+        self.gate.check = Mock()
+        self.gate.walk_releases = self.gate.pulses = 1
+        final = stage.wp.Position(0., 10., 2.)
+        self.adapter.latest = stage.wp.Snapshot(final, 0., 2., "end")
+        result = dict(status="arrived", pulses=1, movementPulses=1, allPulsesReleased=True,
+                      position=dict(x=0., y=10., z=2.))
+
+        def walk(*_, **options):
+            self.window.last.frame["player"]["coordZ"] = 2.
+            return result
+
+        self.enterContext(patch.object(stage.wp, "run_leg", side_effect=walk))
+        settled = self.enterContext(patch.object(stage.wp, "verify_stopped_pose", return_value={"status": "pass"}))
+        return result, settled
+
+    def test_arrival_watch_follows_settling_and_never_submits_another_key(self):
+        self.prepare_arrival()
+
+        def watch(seconds, verify):
+            self.assertEqual(self.gate.idle.call_count, 2)
+            self.assertTrue(self.gate.travel_closed)
+            self.assertEqual(json.loads((self.root/"settled.json").read_bytes())["status"], "pass")
+            self.assertEqual(json.loads((self.root/"result.json").read_bytes())["status"], "arrived")
+            verify(self.window.last.frame)
+            self.window.last.frame["player"]["coordZ"] = 2.1
+            with self.assertRaisesRegex(stage.DefenseError, "lua-pose-disagreement"):
+                verify(self.window.last.frame)
+            return dict(status="completed", seconds=seconds)
+
+        self.window.finish_after_arrival.side_effect = watch
+        with redirect_stderr(StringIO()) as progress:
+            report = self.run_one(watch_reacquire=True, post_arrival_watch_seconds=5)
+        self.assertFalse(json.loads(progress.getvalue())["final"])
+        self.assertEqual(report["postArrivalWatch"], dict(status="completed", seconds=5))
+        self.assertEqual(json.loads((self.root/"start.json").read_bytes())["postArrivalWatchSeconds"], 5)
+        self.window.finish_motion.assert_not_called()
+        with self.assertRaisesRegex(stage.DefenseError, "motion-budget"):
+            self.gate.move(Mock(), [], Mock(), self.pose)
+        self.gate.pool.submit.assert_not_called()
+
+    def test_unreleased_pulse_cannot_start_arrival_watch(self):
+        result, _ = self.prepare_arrival()
+        result["allPulsesReleased"] = False
+        with self.assertRaisesRegex(stage.DefenseError, "unverified-stop"):
+            self.run_one(watch_reacquire=True, post_arrival_watch_seconds=5)
+        self.window.finish_after_arrival.assert_not_called()
+
+    def test_missing_walk_handoff_cannot_start_arrival_watch(self):
+        self.prepare_arrival()
+        self.gate.walk_releases = 0
+        with self.assertRaisesRegex(stage.DefenseError, "unverified-walking-arrival"):
+            self.run_one(watch_reacquire=True, post_arrival_watch_seconds=5)
+        self.window.finish_after_arrival.assert_not_called()
+
+    def test_failed_settle_cannot_start_arrival_watch(self):
+        _, settled = self.prepare_arrival()
+        settled.return_value = {"status": "movement-detected"}
+        with self.assertRaisesRegex(stage.DefenseError, "unverified-stop"):
+            self.run_one(watch_reacquire=True, post_arrival_watch_seconds=5)
+        self.window.finish_after_arrival.assert_not_called()
+
+    def test_post_arrival_watch_is_skipped_on_turn_only_approach(self):
+        self.window.defend = True
+        self.window.finish_motion, self.window.finish_after_arrival = Mock(), Mock()
+        self.adapter.latest = self.pose
+        self.gate.pulses = 1
+        self.gate.check = Mock()
+        with patch.object(stage.wp, "align_heading", return_value=(self.pose, [{}])), \
+                patch.object(stage.wp, "verify_stopped_pose", return_value={"status": "pass"}):
+            report = self.run_one(post_arrival_watch_seconds=8)
+        self.assertEqual(report["postArrivalWatch"]["status"], "skipped-turn")
+        self.window.finish_motion.assert_called_once_with()
+        self.window.finish_after_arrival.assert_not_called()
+        self.assertNotIn("postArrivalWatchSeconds", json.loads((self.root/"start.json").read_bytes()))
+
     def test_wrong_zone_or_player_or_missing_telemetry_never_select(self):
         self.zone.return_value = dict(zoneIdCandidate="changed")
         with self.assertRaisesRegex(stage.DefenseError, "zone-changed"):

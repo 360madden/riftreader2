@@ -159,6 +159,103 @@ class MonitorBoundaryTests(unittest.TestCase):
         self.feed.setUp()
         self.w, self.src = self.feed.w, self.feed.src
 
+    def arrival(self, seconds, *, age=5., packet=None, verify=None):
+        start = self.src.clock
+        original = self.w.stream.next
+
+        def utc():
+            return self.w.review["reviewTicks"]+round((age+self.src.clock-start)*window.TICKS_PER_SECOND)
+
+        def standby(message):
+            if message == "idle 37":
+                self.feed.commands.append(message)
+                return self.src.native(operation="idle-check", combat=False)
+            return self.feed.native(message)
+
+        def read():
+            request = self.w.stream._finish_after
+            final = request is not None and self.src.clock > request
+            options = packet(self.src.sequence+1, final) if packet else {}
+            self.feed.push(**{"combat": False, "final": final, **options})
+            return original()
+
+        self.enterContext(patch.object(window, "utc_ticks", side_effect=utc))
+        self.enterContext(patch.object(self.w.native, "call", side_effect=standby))
+        self.enterContext(patch.object(self.w.stream, "next", side_effect=read))
+        return self.w.finish_after_arrival(seconds, verify or (lambda frame: None))
+
+    def test_arrival_watch_clips_to_original_review_and_consumes_terminal_read(self):
+        seen = []
+        result = self.arrival(24, age=25.5, verify=lambda f: seen.append(f["sequence"]))
+        self.assertEqual((result["status"], result["seconds"], result["nativeChecks"]), ("clipped", 1, 2))
+        self.assertEqual(self.feed.commands, ["idle 37"]*3)  # two during the watch and one before close
+        self.assertEqual(seen, list(range(2, self.w.motion_finish["sequence"]+1)))
+        self.assertEqual(seen[-1], self.w.stream.records()[-1].report["sequence"])
+        self.w.stream._thread.join(timeout=1)
+        self.assertFalse(self.w.stream._thread.is_alive())
+        self.assertGreater(self.w.remaining(), 0)
+        with self.assertRaisesRegex(window.DefenseError, "invalid-arrival-watch"):
+            self.w.finish_after_arrival(1, lambda _: None)
+        self.assertEqual(len(self.feed.commands), 3)
+
+    def test_insufficient_time_preserves_close_without_extra_native_calls(self):
+        result = self.arrival(5, age=26.01)
+        self.assertEqual((result["status"], result["seconds"]), ("insufficient-review-time", 0))
+        self.assertEqual(self.feed.commands, [])
+        self.assertEqual(self.w.motion_finish["postArrivalWatch"]["nativeChecks"], 0)
+        self.assertEqual(self.w.motion_finish["sequence"], 4)
+
+    def test_late_stop_revokes_completed_watch_after_sampler_shutdown(self):
+        result = self.arrival(1)
+        self.assertEqual(result["status"], "completed")
+        self.feed.stream_context.close()
+        self.w.check_closed()
+        self.w.stop.stop_file.touch()
+        with self.assertRaisesRegex(window.DefenseError, "expired-or-stopped-at-close"):
+            self.w.check_closed()
+        self.assertEqual(self.feed.commands, ["idle 37"]*3)
+
+    def test_arrival_watch_delayed_damage_allows_one_defense_and_no_clean_close(self):
+        def packet(seq, _):
+            return dict(incoming=seq == 4, combat=seq >= 5, hp=96 if seq >= 4 else 100, hit=seq == 8)
+
+        with self.assertRaisesRegex(window.DefenseError, "post-arrival-hazard"):
+            self.arrival(5, packet=packet)
+        self.assertEqual([m.split()[0] for m in self.feed.commands], ["idle", "ready", "strike"])
+        self.assertTrue(self.w.hit["candidate"] and self.w.stop.is_set())
+        self.assertIsNone(self.w.motion_finish)
+        self.assertEqual(self.w.policy.attempts, 1)
+        self.assertFalse(any(d["automaticResume"] for d in self.w.log))
+
+    def test_hit_on_whole_close_row_never_restarts_expired_watch(self):
+        with self.assertRaisesRegex(window.DefenseError, "post-arrival-hazard-at-close"):
+            self.arrival(1, packet=lambda _, final: dict(incoming=final, combat=final))
+        self.assertTrue(self.w.policy.directed_attack and self.w.stop.is_set())
+        self.assertIsNone(self.w.motion_finish)
+        self.assertEqual(self.feed.commands, ["idle 37"]*3)
+
+    def test_position_loss_blocks_arrival_watch(self):
+        def verify(frame):
+            if frame["sequence"] == 3:
+                raise window.DefenseError("lua-pose-disagreement")
+
+        with self.assertRaisesRegex(window.DefenseError, "lua-pose-disagreement"):
+            self.arrival(2, verify=verify)
+        self.assertTrue(self.w.stop.is_set())
+        self.assertEqual(self.feed.commands, ["idle 37"])
+        self.assertIsNone(self.w.motion_finish)
+
+    def test_operator_stop_during_arrival_watch_stays_latched(self):
+        def packet(*_):
+            self.w.stop.set()
+            return dict(incoming=True, combat=True)
+
+        with self.assertRaisesRegex(window.DefenseError, "operator-stop"):
+            self.arrival(3, packet=packet)
+        self.assertTrue(self.w.stop.is_set() and self.w.stop.stop_file.is_file())
+        self.assertEqual(self.feed.commands, ["idle 37"])
+        self.assertIsNone(self.w.release)
+
     def single_read(self, incoming):
         # One read crosses the requested 100 ms deadline at +200 ms.
         receive = self.w.stream.next
