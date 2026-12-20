@@ -3,6 +3,7 @@
 $env:RR2_TEST_WATCH_REACQUIRE = "1"
 python -B -m unittest tests.test_waypoint_watch_reacquire_retained
 """
+from collections import Counter
 from dataclasses import replace
 from functools import lru_cache
 from itertools import count
@@ -125,6 +126,79 @@ class RetainedTests(unittest.TestCase):
                             self.assertEqual(cp.reacquire(rows, end), (rows[i+1], False))
                             completed += 1
         self.assertEqual(completed, 6048)
+
+    @unittest.skipUnless((ROOT/"navigation-live-02/audit-fence01.json").is_file(), "West timing archive unavailable")
+    def test_shortened_watch_release_restarts_with_a_fresh_heading_after_preview(self):
+        from scripts import waypoint_west_responses as west
+
+        rows = cp.checkpoints(ROOT, west_bypass=True)
+        # Leg 13's preview needs its two aligned successors. A new one-leg
+        # review after a release has neither successor and cannot reuse it.
+        legs = [self._guide(row) for row in rows[:15]]
+        stop, _ = course.load(ROOT/"navigation-live-02/stage-leg22/settled.json", course.WEST_STOP)
+        last = stop["samples"][-1]
+        legs[0] = (Position(**last["position"]), *legs[0][1:])
+        _, goal, guard = legs[12]
+        height = course._tangent_feedback(0)
+        original = west.response_groups(ROOT)
+        groups = original | west.held_out_groups(ROOT)
+        case = course.replay.Stress("held-out-5-0.45", phase=.45, y_bias=.01176)
+
+        def response(key, ms):
+            group = west.group_key(key, ms)
+            pool = groups[group]
+            _, delay, rate, side = pool[(5+cursor[group]) % len(pool)]
+            cursor[group] += 1
+            requests.append((key, ms))
+            return rate, delay, side
+
+        def capture(lane, actual, pose):
+            if lane is guard and 100 < requests[-1][1] < guard.forward_limit:
+                releases.append((actual, pose, requests[-1], cursor.copy()))
+
+        for preview, hold, correction in ((False, 148, ("d", 20)), (True, 145, ("a", 101))):
+            with self.subTest(preview=preview):
+                requests, releases, cursor = [], [], Counter()
+                options = dict(turn_preview=original) if preview else dict(turn_audit=True)
+                prefix = course.replay.approach_trial(
+                    legs, last["bearing"], case, foot_height=height, responses=response,
+                    on_release=capture, reacquire=True, **options)
+                self.assertIsNone(prefix["stopReason"])
+                self.assertEqual([c["requestedMs"] for c in prefix["turnPreview"]["changes"]
+                                  if c["leg"] == 13], [149] if preview else [])
+                (start, pose, released, saved), = releases
+                self.assertEqual(released, ("w", hold))
+                self.assertEqual(guard.forward_limit, 150)
+                # Undo the release reading's yaw error. Continue its alternating
+                # read phase and the per-key response cursors at the interruption.
+                phase = math.copysign(case.phase, start.y-pose.position.y)
+                bearing = heading_error(pose.bearing+.1*phase, 0.)
+                other = Position(start.x+.01*phase, start.y+case.y_bias*phase, start.z)
+                for point in (start, pose.position, other):
+                    self.assertEqual(cp.reacquire(rows, point), (rows[12], True))
+                    guard.check(point)
+                reviewed, refreshed = aim(pose.position, goal), aim(other, goal)
+                if not preview:
+                    self.assertLess(abs(heading_error(reviewed, pose.bearing)), 3.5)
+                    self.assertGreater(abs(heading_error(refreshed, bearing+.1*phase)), 3.5)
+
+                def verify_w(lane, actual, observed):
+                    self.assertIs(lane, guard)
+                    signed_phase = (observed.position.y-actual.y)/case.y_bias
+                    for target in (reviewed, refreshed):
+                        self.assertLessEqual(abs(heading_error(target, observed.bearing-.2*signed_phase)), 4.)
+
+                requests, cursor = [], saved
+                fresh = course.replay.approach_trial(
+                    [(start, goal, guard)], bearing, replace(case, phase=phase), foot_height=height,
+                    responses=response, on_release=verify_w, reacquire=True, **options)
+                self.assertIsNone(fresh["stopReason"])
+                self.assertEqual(fresh["turnPreview"]["changes"], [])
+                self.assertEqual(requests, [correction, ("w", 80)])
+                self.assertEqual(len(fresh["turns"]), int(preview))
+                self.assertLessEqual(fresh["maximumPulses"], 5)
+                self.assertEqual(cp.reacquire(rows, Position(*fresh["finalXYZ"])), (rows[13], False))
+                self.assertTrue(all(fresh[k] is v for k, v in course.replay.LIMITS.items()))
 
     @unittest.skipUnless((ROOT/"navigation-live-02/stage-leg22/settled.json").is_file(), "West stop unavailable")
     def test_guarded_stages_follow_settled_feedback_until_the_bridge_stop(self):
