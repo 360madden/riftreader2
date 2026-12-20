@@ -117,7 +117,7 @@ def sweep(points, triangles, *, horizontal_error=0, height_error=0, tracking_err
     Sweep a horizontal disk for radial XZ uncertainty (not per-axis error).
     Extend the vertical spine in both directions for height uncertainty.
     Enlarge the radius for additional tracking error in any direction.
-    refine_disk tries additional separation axes at unresolved shell contacts.
+    refine_disk tries additional separation axes at or near shell contact.
     """
     return _sweep(points, triangles, horizontal_error, height_error, tracking_error, player_1182=False,
                   refine_disk=refine_disk)
@@ -173,6 +173,9 @@ def _sweep(points, triangles, horizontal_error, height_error, tracking_error, *,
     mesh = [[integer_point(v) for v in face] for face in triangles]
     caps = [end_caps(v) for v in points]
     contact = radius + scale//100_000_000 + drift
+    # Also refine tiny positive gaps. This only changes which axes are
+    # proposed. The strict contact and navigation tests below are unchanged.
+    refine_at = contact + scale//10_000_000 if refine_disk else 0
     threshold = contact + 3*scale//10
     # Axis intervals are invariant across segments for a fixed mesh. Preserve
     # the largest axis gap even for distant pairs so bounds are reproducible.
@@ -188,7 +191,7 @@ def _sweep(points, triangles, horizontal_error, height_error, tracking_error, *,
         for j, (left, right, bottom, top, near, far) in enumerate(boxes):
             horizontal = max(x0-right, left-x1, z0-far, near-z1) - radial
             gap = max(0, horizontal, y0-top, bottom-y1)
-            n, d = _bound(spine, mesh[j], scale, gap, radial, refine_at=contact if refine_disk else 0)
+            n, d = _bound(spine, mesh[j], scale, gap, radial, refine_at=refine_at)
             if weakest is None or n*weakest[1] < weakest[0]*d:
                 weakest = n, d, i, j
             if n <= threshold**2*d:

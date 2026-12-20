@@ -31,6 +31,12 @@ class SweepTests(unittest.TestCase):
                 self.assertGreater(row["approximateLowerBound"], 1.7e-6)
                 self.assertLessEqual(row["approximateLowerBound"], 1.819e-6)
                 self.assertFalse(row["suppliedSurfaceMarginProved"])
+        # An initially positive but sub-guard projection can still conceal
+        # almost all of the actual separation at the same vertex.
+        barely = [(x, y+4e-7, z) for x, y, z in path]
+        first = sweep(barely, [face], **errors)["approximateLowerBound"]
+        self.assertTrue(0 < first < 1e-7)
+        self.assertGreater(sweep(barely, [face], **errors, refine_disk=True)["approximateLowerBound"], 2e-6)
         lower = [(x, y-.000002, z) for x, y, z in path]
         self.assertFalse(sweep(lower, [face], **errors, refine_disk=True)["positiveSeparationProved"])
         with self.assertRaises(ValueError):
@@ -42,6 +48,7 @@ class SweepTests(unittest.TestCase):
                         tracking_error=.05, refine_disk=True)
             self.assertIs(row["positiveSeparationProved"], separate)
             self.assertFalse(row["suppliedSurfaceMarginProved"])
+
     def test_1182_height_is_not_the_short_planner_spine(self):
         path = [(0., 0., 0.)]*2
         def ceiling(y):

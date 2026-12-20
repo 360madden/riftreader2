@@ -91,6 +91,20 @@ class ResponseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             step.resolve([a, (.1, math.nan, 0.)])
 
+    def test_step_proof_covers_the_full_sample_comparison_tolerance(self):
+        faces = floor(-2., 2., 0., 0.)
+        model = DeckResponse(faces, [0.], reach=.551)
+        raw = [(.1, 0., 0.), (.2, 0., 0.)]
+        simple = model.verify(model.envelope(raw))
+        points = [(x, model.offset-9e-10, z) for x, _, z in raw]
+        resolved, proof = DeckStep(model, faces).resolve(points)
+        self.assertEqual(resolved, points)
+        for key in ("plannerGap", "playerGap"):
+            self.assertGreater(proof[key], 0.)
+            self.assertGreater(simple[key]-proof[key], 9e-10)
+        with self.assertRaisesRegex(ValueError, "sample"):
+            DeckStep(model, faces).resolve([(x, y-3e-10, z) for x, y, z in points])
+
     def test_single_precision_rounding_after_resolution_preserves_both_budgets(self):
         faces = floor(7220., 7228., 871.7, 872.86)
         model = DeckResponse(faces, [.145001], reach=.551)

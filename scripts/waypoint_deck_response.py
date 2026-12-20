@@ -18,6 +18,7 @@ from scripts.waypoint_surface_profile import _point, profile
 # for floating construction, the integer sweep and the FCL contact band.
 RADIUS = .50
 RESERVE = .000001
+SAMPLE_TOLERANCE = 1e-9
 REACH = RADIUS + SHELL + RESERVE
 # Root XYZ is stored as binary32. In the Watch coordinate ranges these
 # are half ULPs, including negative values in the same exponent bins.
@@ -104,11 +105,14 @@ class DeckResponse:
             path.append(knot(b))
         return path
 
-    def verify(self, path, *, all_floors=None):
+    def verify(self, path, *, all_floors=None, sampled=False):
         if any(abs(v) >= limit for p in path for v, limit in zip(p, LIMIT_XYZ, strict=True)):
             raise ValueError("path outside Watch rounding range")
         faces = self.deck if all_floors is None else all_floors
-        errors = dict(horizontal_error=self.radial, height_error=self.vertical, tracking_error=SHELL, refine_disk=True)
+        # Each accepted sample may straddle a band edge by the comparison
+        # tolerance. Enclose that independently of the binary32 rounding.
+        vertical = math.nextafter(self.vertical+SAMPLE_TOLERANCE, math.inf) if sampled else self.vertical
+        errors = dict(horizontal_error=self.radial, height_error=vertical, tracking_error=SHELL, refine_disk=True)
         planner = sweep(path, faces, **errors)
         player = player_support_sweep(path, faces, **errors)
         if not (planner["positiveSeparationProved"] and player["positiveSeparationProved"]):
@@ -154,7 +158,7 @@ class DeckStep:
                 raise ValueError("discontinuous or steep step")
             knots = self.model.envelope(raw["pointsXYZ"])
             for sample, knot in ((a, knots[0]), (b, knots[-1])):
-                if tuple(sample[::2]) != tuple(knot[::2]) or abs(sample[1]-knot[1]) > half+1e-9:
+                if tuple(sample[::2]) != tuple(knot[::2]) or abs(sample[1]-knot[1]) > half+SAMPLE_TOLERANCE:
                     raise ValueError("sample outside resolved support band")
             band.extend(knots[1:] if band else knots)
             for knot in knots[1:-1]:
@@ -172,7 +176,7 @@ class DeckStep:
             expanded.append(b)
         # All original samples are unchanged. The affine pieces between
         # knots lie inside the swept band by convex interpolation.
-        result = self.model.verify(band, all_floors=deck)
+        result = self.model.verify(band, all_floors=deck, sampled=True)
         result["plannerGap"] = min(far-.5, result["plannerGap"])
         result["playerGap"] = min(far-.25, result["playerGap"])
         result["rise"] = rise
