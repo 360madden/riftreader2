@@ -2,7 +2,8 @@
 
 python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-root DIR]
     [--detour] [--west-bypass] [--tangent-gap-y N] [--west-responses] [--held-out-responses]
-    [--compare-player-height] [--resolve-deck | --finite-deck | --stress-banks] [--bridge-reserve] [--turn-preview]
+    [--compare-player-height] [--resolve-deck | --finite-deck | --stress-banks | --held-drift]
+    [--bridge-reserve] [--turn-preview]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -297,6 +298,7 @@ class _Lane(TerrainFeedback):
         self.lateral, self.sample = LATERAL, sample
         self.faces, self.disk = faces, disk
         self.support_step = None
+        self.held_drift_y = 0.
         self.forward_limit = slope_pulse_limit(slope)
         self.model = dict(schema="rr2.simulated-bridge-strip/1", bearing=math.degrees(math.atan2(self.s, self.c)),
                           **LIMITS)
@@ -315,7 +317,7 @@ class _Lane(TerrainFeedback):
         _require(0 <= low <= high and 0 <= slope and
                  base+low-GUARD <= predicted <= base+high+GUARD, "inconsistent bridge disk")
         local = max(abs(y-(base+low)), abs(y-(base+high)))+slope*RADIAL+GUARD
-        bound = min(abs(y-predicted)+self.variation, local)
+        bound = min(abs(y-predicted)+self.variation, local)+self.held_drift_y
         _require(bound <= REFERENCE, "bridge height outside reference")
         return dict(along=along, lateral=lateral, heightBound=bound, predictedY=predicted)
 
@@ -501,7 +503,7 @@ def _response_lines(legs, strips):
     _require(start == len(legs), "incomplete deck sweep")
 
 
-def _rounded_obstacles(strips):
+def _rounded_obstacles(strips, *, held_drift_y=0.):
     """A rounded point can lose at most the 3D rounding radius in distance."""
     minimum = math.inf
     for row in strips:
@@ -512,14 +514,14 @@ def _rounded_obstacles(strips):
         gaps = (bounds["triangleGap"], bounds["minimumBoxGap"],
                 *(bounds[f"motion{n}"]["minimumGap"] for n in TRACKS))
         for gap in gaps:
-            bound = math.nextafter(gap-ROUNDING_DISTANCE, -math.inf)
+            bound = math.nextafter(gap-ROUNDING_DISTANCE-held_drift_y, -math.inf)
             _require(math.isfinite(bound) and bound > MARGIN, "rounded bridge obstacle margin")
             minimum = min(minimum, bound)
     _require(math.isfinite(minimum), "missing bridge obstacle bounds")
     return minimum
 
 
-def _deck_model(deck, strips, floors, *, finite, stress_banks):
+def _deck_model(deck, strips, floors, *, finite, stress_banks, held_drift=False):
     """Optionally charge the unmeasured deck margin on both banks as a control."""
     terrain = []
     if stress_banks:
@@ -527,16 +529,18 @@ def _deck_model(deck, strips, floors, *, finite, stress_banks):
         _require(finite and visible, "missing finite bank support")
         terrain = [floors[i] for i in sorted(visible)]
     slopes = [s["grade"]["maximumSlope"] for s in strips]
-    response = DeckResponse(deck, slopes, reach=REACH, finite=finite, terrain=terrain)
+    _require(not held_drift or stress_banks, "held drift requires both banks")
+    response = DeckResponse(deck, slopes, reach=REACH, finite=finite, terrain=terrain, held_drift=held_drift)
     return response, certify(response, floors, strips, width=WIDTH, padding=PAD)
 
 
-def _resolve_deck(root, legs, strips, free_height, *, finite=False, stress_banks=False):
+def _resolve_deck(root, legs, strips, free_height, *, finite=False, stress_banks=False, held_drift=False):
     """Resolve only simulated proposals. All read errors are applied later."""
     _require(legs, "missing bridge course")
     deck = legs[0][2].deck
     floors = pins._load(Path(root)/"livecheck-connect-02/west-plaza-model.json", pins.MODEL)["supports"]
-    response, proof = _deck_model(deck, strips, floors, finite=finite, stress_banks=stress_banks)
+    response, proof = _deck_model(deck, strips, floors, finite=finite, stress_banks=stress_banks,
+                                  held_drift=held_drift)
     paths = []
     for i, lateral, raw in _response_lines(legs, strips):
         band = response.envelope(raw)
@@ -544,14 +548,17 @@ def _resolve_deck(root, legs, strips, free_height, *, finite=False, stress_banks
     summary = dict(deckFaces=len(deck), stripProof=proof, paths=paths, horizontalError=RADIAL, heightError=REFERENCE,
                    sweptHalfBand=response.half_band, shell=SHELL, constructionReserve=RESERVE,
                    roundingXYZ=ROUNDING_XYZ, effectiveRadial=response.radial, effectiveHeightError=response.vertical,
-                   roundedObstacleGap=_rounded_obstacles(strips),
+                   roundedObstacleGap=_rounded_obstacles(strips, held_drift_y=response.held_drift_y),
                    maximumRise=response.maximum_rise, evaluated=0, adjusted=0, largestRise=0.,
                    scope="Unilateral deck support on simulated feet before read errors. "
                          "The original unconstrained stress failures and live stop remain in force.")
+    if held_drift:
+        summary["heldDriftY"] = response.held_drift_y
     summary["stepSweeps"] = steps = dict(verifiedSteps=0, segments=0, addedKnots=0,
                                          maximumInteriorRise=0., playerGap=None, plannerGap=None,
                                          unresolvedStraightSteps=0, worstStraightGap=0.)
     for _, _, guard in legs:
+        guard.held_drift_y = response.held_drift_y
         guard.support_step = DeckStep(response, guard.faces), steps
 
     def height(guard, x, z):
@@ -775,10 +782,12 @@ def _compare_player(legs, heading, cases, controls, height, root, groups, *, wes
 def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False,
            west_responses=False, compare_player_height=False, west_bypass=False, motion_root=None,
            held_out_responses=False, resolve_deck=False, bridge_reserve=False, finite_deck=False, stress_banks=False,
-           turn_preview=False):
+           turn_preview=False, held_drift=False):
     _require(type(turn_preview) is bool and (not turn_preview or west_bypass is True),
              "turn preview requires --west-bypass")
-    _require(all(type(v) is bool for v in (resolve_deck, finite_deck, stress_banks)), "invalid deck response choice")
+    _require(all(type(v) is bool for v in (resolve_deck, finite_deck, stress_banks, held_drift)),
+             "invalid deck response choice")
+    stress_banks = stress_banks or held_drift
     finite_deck = finite_deck or stress_banks
     resolve_deck = resolve_deck or finite_deck
     _require(type(bridge_reserve) is bool and (not bridge_reserve or resolve_deck),
@@ -820,7 +829,7 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
                     liveStopXYZ=TIP, anchorExtentsVerified=False, **LIMITS, **extra)
     if resolve_deck:
         height, extra["deckResponse"] = _resolve_deck(root, legs, strips, height, finite=finite_deck,
-                                                      stress_banks=stress_banks)
+                                                      stress_banks=stress_banks, held_drift=held_drift)
         extra["finiteDeck"] = finite_deck
         extra["bankSensitivity"] = stress_banks
         extra["bridgeReserveEnabled"] = bridge_reserve
@@ -916,6 +925,9 @@ def main(argv=None):
                              "Implies --resolve-deck, retaining both capsule checks.")
     parser.add_argument("--stress-banks", action="store_true",
                         help="also simulate the deck margin on the terrain at both ends. Implies --finite-deck.")
+    parser.add_argument("--held-drift", action="store_true",
+                        help="stress the simulated support with four extra binary32 Y steps after contact, "
+                             "covering the archived West shortfall. Implies --stress-banks.")
     parser.add_argument("--bridge-reserve", action="store_true",
                         help="test shorter forward presses near simulated bridge checkpoints. "
                              "Requires --resolve-deck or --finite-deck. No change to physical controls.")

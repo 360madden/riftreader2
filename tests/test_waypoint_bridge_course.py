@@ -465,6 +465,10 @@ class GeometryTests(unittest.TestCase):
                       **{f"motion{n}": dict(minimumGap=.65) for n in course.TRACKS})
         row = dict(originXZ=(7222., 3050.), endXZ=(7234., 3051.), obstacles=bounds)
         self.assertAlmostEqual(course._rounded_obstacles([row]), .65-.000274658203125)
+        with patch.dict(bounds["motion368"], {"minimumGap": .3004}):
+            self.assertGreater(course._rounded_obstacles([row]), .30)
+            with self.assertRaisesRegex(ValueError, "rounded bridge obstacle"):
+                course._rounded_obstacles([row], held_drift_y=2**-12)
         for target, key in [(bounds, "triangleGap"), (bounds, "minimumBoxGap"),
                             (bounds["motion367"], "minimumGap")]:
             with self.subTest(key=key), patch.dict(target, {key: .30027}), self.assertRaisesRegex(
@@ -485,6 +489,16 @@ class GeometryTests(unittest.TestCase):
                               (True, .25), (.1, .1), (1., .25)):
             with self.subTest(slope=slope), self.assertRaises(ValueError):
                 course.contact_bounds(slope, radius)
+
+    def test_held_drift_can_veto_a_height_even_after_floor_resolution(self):
+        start = Position(0., 10., 0.)
+        lane = course._Lane(start, Position(2., 10., 0.), lambda x, z: 10., 0.,
+                            faces=[], disk=lambda x, z: (10.-course.OFFSET, 0., 0., 0.))
+        edge = Position(1., 10.-course.REFERENCE+.0001, 0.)
+        self.assertLess(lane.check(edge)["heightBound"], course.REFERENCE)
+        lane.held_drift_y = 2**-12
+        with self.assertRaisesRegex(ValueError, "height outside reference"):
+            lane.check(edge)
 
     def test_lane_checks_height_edge_and_pulse_scope(self):
         start = Position(0., 10., 0.)
@@ -586,6 +600,10 @@ class GeometryTests(unittest.TestCase):
             course.review(ROOT, resolve_deck=1, detour=True, motion_root=TRACK_ROOT)
         with self.assertRaises(ValueError):
             course.review(ROOT, finite_deck=1, detour=True, motion_root=TRACK_ROOT)
+        with self.assertRaises(ValueError):
+            course.review(ROOT, held_drift=1, detour=True, motion_root=TRACK_ROOT)
+        with self.assertRaisesRegex(ValueError, "unbiased"):
+            course.review(ROOT, held_drift=True, detour=True, motion_root=TRACK_ROOT, tangent_gap_y=.01)
         with self.assertRaisesRegex(ValueError, "unbiased"):
             course.review(ROOT, finite_deck=True, detour=True, motion_root=TRACK_ROOT, tangent_gap_y=.01)
 

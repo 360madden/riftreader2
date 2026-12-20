@@ -16,9 +16,10 @@ from scripts import waypoint_bridge_course as course
 from scripts.waypoint_deck_response import ROUNDING_XYZ
 
 
-def review(root, motion_root, *, finite_deck=False, stress_banks=False):
-    if type(finite_deck) is not bool or type(stress_banks) is not bool:
+def review(root, motion_root, *, finite_deck=False, stress_banks=False, held_drift=False):
+    if not all(type(v) is bool for v in (finite_deck, stress_banks, held_drift)):
         raise ValueError("invalid deck response choice")
+    stress_banks = stress_banks or held_drift
     finite_deck = finite_deck or stress_banks
     legs, strips = course.prepare(root, detour=True, motion_root=motion_root)
     if len(legs) != 48 or len(strips) != 3 or not all(
@@ -28,7 +29,8 @@ def review(root, motion_root, *, finite_deck=False, stress_banks=False):
     deck = legs[0][2].deck
     if len(floors) != 930 or len(deck) != 76:
         raise ValueError("unexpected support partition")
-    response, proof = course._deck_model(deck, strips, floors, finite=finite_deck, stress_banks=stress_banks)
+    response, proof = course._deck_model(deck, strips, floors, finite=finite_deck, stress_banks=stress_banks,
+                                        held_drift=held_drift)
     extra = {}
     if finite_deck:
         extra = dict(centerOffsetMin=response.low+response.half_band, centerOffsetMax=response.offset+response.half_band,
@@ -56,12 +58,17 @@ def review(root, motion_root, *, finite_deck=False, stress_banks=False):
         checks.append(check)
         paths.append(dict(startXZ=strips[i]["originXZ"], endXZ=strips[i]["endXZ"],
                           lateral=lateral, pointsXYZ=band))
-    return dict(host="LEGION", schema=f"rr2.stopped-support-test/{3 if finite_deck else 2}", **course.LIMITS, **extra,
+    version = 3 if finite_deck else 2
+    if held_drift:
+        version = 4
+        extra["heldDriftY"] = response.held_drift_y
+    return dict(host="LEGION", schema=f"rr2.stopped-support-test/{version}", **course.LIMITS, **extra,
                 sources=[course.pins.MODEL, course.pins.MESH], supportFaces=len(floors),
                 contactResponseVerified=False, maxSlope=response.slope, maxRise=response.maximum_rise,
                 radial=course.RADIAL, height_error=response.half_band, roundingXYZ=ROUNDING_XYZ, shell=course.SHELL,
-                terrainTrialShell=0. if finite_deck else course.SHELL, obstacleShell=course.OBSTACLE_SHELL,
-                obstacleMargin=course.MARGIN, roundedObstacleGap=course._rounded_obstacles(strips),
+                terrainTrialShell=0. if version == 3 else course.SHELL, obstacleShell=course.OBSTACLE_SHELL,
+                obstacleMargin=course.MARGIN,
+                roundedObstacleGap=course._rounded_obstacles(strips, held_drift_y=response.held_drift_y),
                 paths=paths, checks=checks)
 
 
@@ -90,9 +97,12 @@ def main(argv=None):
                         help="export the simulated finite deck response with a separate bare terrain check")
     parser.add_argument("--stress-banks", action="store_true",
                         help="also charge the trial deck shell on both banks. Implies --finite-deck.")
+    parser.add_argument("--held-drift", action="store_true",
+                        help="cover four extra binary32 Y steps after support and the trial shell on all terrain")
     args = parser.parse_args(argv)
     try:
-        report = review(args.root, args.motion_root, finite_deck=args.finite_deck, stress_banks=args.stress_banks)
+        report = review(args.root, args.motion_root, finite_deck=args.finite_deck,
+                        stress_banks=args.stress_banks, held_drift=args.held_drift)
         data = json.dumps(report, allow_nan=False).encode("utf-8")
         with args.out.open("xb") as output:
             output.write(data)

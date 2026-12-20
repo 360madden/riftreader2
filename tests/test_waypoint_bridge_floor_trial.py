@@ -18,6 +18,31 @@ TRACKS = trial.course.seam.ARCHIVE/"post-update-20261219-legion/bridge-assets-01
 
 
 class TrialTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT/"navigation-live-02/audit-fence01.json").is_file() and
+                         (ROOT/"livecheck-archive-02/p0384-body02.obj").is_file() and
+                         all(p.is_file() for p in trial.course._motion_paths(TRACKS, None, None).values()),
+                         "pinned LEGION West audit, terrain or tracks unavailable")
+    def test_held_drift_covers_measured_west_shortfall_and_both_banks(self):
+        from scripts import waypoint_west_contact_observations as west
+        shortfall = west.review(ROOT)["maximumShortfallY"]
+        doc = trial.review(ROOT, TRACKS, held_drift=True)
+        self.assertEqual(doc["schema"], "rr2.stopped-support-test/4")
+        self.assertEqual(doc["heldDriftY"], 4*2**-14)
+        self.assertLess(doc["heldDriftY"]-2**-14, shortfall)
+        self.assertGreater(doc["heldDriftY"], shortfall)
+        self.assertTrue(doc["STOP"] and doc["simulationOnly"])
+        self.assertFalse(doc["stripProof"]["terrainShellVerified"] or doc["contactResponseVerified"])
+        self.assertEqual(doc["terrainTrialShell"], .050001)
+        self.assertEqual(doc["height_error"], .024422659909025497)
+        self.assertLess(doc["maxRise"], .020327)
+        self.assertAlmostEqual(doc["centerOffsetMax"]-doc["centerOffsetMin"], doc["maxRise"])
+        self.assertAlmostEqual(doc["roundedObstacleGap"], .5333148375811947-doc["heldDriftY"])
+        self.assertEqual(len(doc["checks"]), 9)
+        for row in doc["checks"]:
+            for key in ("plannerGap", "playerGap"):
+                self.assertGreater(row[key], 9e-7)
+                self.assertGreater(row["bankSensitivity"][key], 9e-7)
+
     @unittest.skipUnless((ROOT/"livecheck-archive-02/p0384-body02.obj").is_file() and
                          all(p.is_file() for p in trial.course._motion_paths(TRACKS, None, None).values()),
                          "pinned LEGION terrain and tracks unavailable")
