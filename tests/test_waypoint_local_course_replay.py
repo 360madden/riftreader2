@@ -234,6 +234,141 @@ class CourseReplayTests(unittest.TestCase):
                 self.assertEqual(hold == 150, count == 1)
                 self.assertLessEqual(result["legs"][0]["actualError"], .27)
 
+    def _turn_preview(self, last=0.):
+        legs = self.legs[:1]
+        for bearing in (0., last):
+            p = legs[-1][1]
+            g = replay.TerrainFeedback(self.grid.floor, [self.grid.reference()], p, bearing, 2.4)
+            legs.append((p, g.goal(g.length), g))
+        for _, _, g in legs:
+            g.forward_limit, g.split_long_turns = 150, True
+        groups = {("a", True): ((150, 17., .1767, 0.),)*3,
+                  ("d", True): ((150, 10., -.155, 0.),)*3}
+        return legs, groups
+
+    def test_turn_preview_changes_only_corrections_on_three_aligned_stopped_guides(self):
+        legs, groups = self._turn_preview()
+
+        def simulate(preview):
+            holds = []
+
+            def response(key, ms):
+                holds.append((key, ms))
+                if key == "w":
+                    return replay.FAST
+                _, delay, rate, _ = groups[key, True][0]
+                return rate, delay, 0.
+
+            result = replay.approach_trial(legs, -80., replay.Stress("turn"), responses=response,
+                                           reacquire=True, turn_preview=preview)
+            self.assertIsNone(result["stopReason"])
+            self.assertEqual(result["completed"], 3)
+            self.assertLessEqual(result["maximumPulses"], 5)
+            self.assertEqual(result["turns"][0]["target"], 0.)
+            self.assertTrue(all(result[k] is v for k, v in replay.LIMITS.items()))
+            return result, holds
+
+        base, before = simulate(None)
+        self.assertNotIn("turnPreview", base)
+        trial, after = simulate(groups)
+        self.assertEqual(after[:2], before[:2])
+        self.assertLess(after[2][1], before[2][1])
+        self.assertEqual(trial["turnPreview"]["changes"], [
+            dict(leg=1, key="a", originalMs=before[2][1], requestedMs=after[2][1])])
+        self.assertIn("aaad", base["keys"])
+        self.assertNotIn("aaad", trial["keys"])
+        self.assertEqual(trial["turnPreview"]["reversalLegs"], [])
+        self.assertLess(trial["turnPulses"], base["turnPulses"])
+
+        legs, groups = self._turn_preview(last=2.)
+        base, before = simulate(None)
+        trial, after = simulate(groups)
+        self.assertEqual(trial["turnPreview"]["changes"], [])
+        self.assertEqual(trial["turnPreview"]["reversalLegs"], [1])
+        self.assertEqual(trial["turnPreview"]["fourTurnLegs"], [1])
+        trial.pop("turnPreview")
+        self.assertEqual((trial, after), (base, before))
+
+    def test_turn_preview_keeps_turn_veto_and_restores_original_choice_on_failure(self):
+        legs, groups = self._turn_preview()
+        args = legs, -80., replay.Stress("preview")
+        with self.assertRaisesRegex(ValueError, "turn preview"):
+            replay.approach_trial(*args, turn_preview=groups)
+        for bad in (True, {}, {**groups, ("d", True): ((150, 3., .16, 0.),)*3},
+                    {**groups, ("a", True): ((150, float("nan"), .16, 0.),)*3}):
+            with self.assertRaisesRegex(ValueError, "turn preview"):
+                replay.approach_trial(*args, reacquire=True, turn_preview=bad)
+        for key, value in (("STOP", False), ("executionEligible", True), ("inputSent", True)):
+            with patch.dict(legs[2][2].model, {key: value}), self.assertRaisesRegex(ValueError, "stopped"):
+                replay.approach_trial(*args, reacquire=True, turn_preview=groups)
+        clock, choose = replay.wp.time, replay.wp.choose_turn
+        count = []
+
+        def interrupt(key, duration):
+            count.append(key)
+            if len(count) == 3:
+                raise RuntimeError("turn interrupted")
+            return .1767, 17., 0.
+
+        with self.assertRaisesRegex(RuntimeError, "turn interrupted"):
+            replay.approach_trial(*args, reacquire=True, turn_preview=groups, responses=interrupt)
+        self.assertIs(replay.wp.choose_turn, choose)
+        self.assertIs(replay.wp.time, clock)
+        stop = replay.approach_trial(legs, -80., replay.Stress("drift", phase=.8),
+                                      reacquire=True, turn_preview=groups)
+        self.assertEqual((stop["stopReason"], stop["keys"]), ("turn-preflight-displacement", ""))
+
+        read = replay.CourseModel.read
+
+        def drift(model):
+            if model.stage == "turn" and len(model.keys) == 3:
+                model.x += .021
+            return read(model)
+
+        with patch.object(replay.CourseModel, "read", drift):
+            stop = replay.approach_trial(*args, reacquire=True, turn_preview=groups)
+        self.assertEqual((stop["stopReason"], stop["keys"]), ("turn displacement", "aaa"))
+        self.assertEqual(len(stop["turnPreview"]["changes"]), 1)
+        self.assertIs(replay.wp.choose_turn, choose)
+
+    def test_turn_audit_preserves_original_turns_and_reports_no_proposals(self):
+        legs, groups = self._turn_preview()
+        args = legs, 80., replay.Stress("audit")
+        base = replay.approach_trial(*args, reacquire=True)
+        with patch.object(replay._TurnPreview, "correction", side_effect=AssertionError("hooked")):
+            audit = replay.approach_trial(*args, reacquire=True, turn_audit=True)
+        self.assertEqual(audit.pop("turnPreview")["changes"], [])
+        self.assertEqual(audit, base)
+        for options in (dict(turn_audit=True), dict(reacquire=True, turn_audit=1),
+                        dict(reacquire=True, turn_audit=True, turn_preview=groups)):
+            with self.assertRaisesRegex(ValueError, "turn audit"):
+                replay.approach_trial(*args, **options)
+        trial = replay.approach_trial(*args, reacquire=True, turn_preview=groups)
+        self.assertIsNone(trial["stopReason"])
+        change, = trial["turnPreview"]["changes"]
+        self.assertEqual(change["key"], "d")
+        self.assertLess(change["originalMs"], change["requestedMs"])
+        self.assertLessEqual(change["requestedMs"], 150)
+        self.assertLessEqual((change["requestedMs"]-change["originalMs"])*abs(replay.sim.TURN_SEEDS["d"]), 4)
+        # No overlap of the first target's +/-3.5 degree intervals.
+        groups["d", True] = ((150, 0., -.08, 0.), (150, 0., -.3, 0.), (150, 0., -.17, 0.))
+        trial = replay.approach_trial(*args, reacquire=True, turn_preview=groups)
+        self.assertEqual(trial.pop("turnPreview")["changes"], [])
+        self.assertEqual(trial, base)
+
+    def test_turn_preview_never_extends_the_lookahead_onto_a_bridge(self):
+        legs, groups = self._turn_preview()
+        args = legs, -80., replay.Stress("mixed")
+        last = legs[-1][2]
+        last.forward_limit = 125
+        last.model = dict(schema="rr2.simulated-bridge-strip/1", bearing=0., **replay.LIMITS)
+        base = replay.approach_trial(*args, reacquire=True, bridge_reserve=True)
+        trial = replay.approach_trial(*args, reacquire=True, bridge_reserve=True, turn_preview=groups)
+        self.assertIsNone(trial["stopReason"])
+        self.assertEqual(trial.pop("turnPreview")["changes"], [])
+        self.assertEqual(trial, base)
+        self.assertIn("bridgeReserve", trial)
+
     def _bridge_leg(self, cap):
         start, goal, guard = self.legs[0]
         guard.forward_limit = cap

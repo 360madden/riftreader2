@@ -11,7 +11,7 @@ import argparse
 from collections import Counter
 from contextlib import nullcontext
 from copy import copy
-from dataclasses import astuple, dataclass
+from dataclasses import astuple, dataclass, replace
 from functools import lru_cache
 import json
 import math
@@ -330,6 +330,100 @@ def bridge_interruption_check(legs):
     return report, observe
 
 
+class _TurnPreview:
+    """Preview a correction along three aligned Watch lanes in the standalone simulator."""
+
+    @staticmethod
+    def _responses(groups, key):
+        rows = groups.get((key, True))
+        _require(isinstance(rows, tuple) and len(rows) == 3, "missing long turn preview group")
+        pairs = [(abs(sim.TURN_RATES[key]), sim.TURN_DELAYS[key])]
+        for row in rows:
+            _require(isinstance(row, tuple) and len(row) == 4
+                     and all(type(v) in (int, float) and math.isfinite(v) for v in row)
+                     and type(row[0]) is int and 40 < row[0] <= 150 and 0 <= row[1] <= 50
+                     and .05 <= row[2]*(1 if key == "a" else -1) <= .5 and row[3] == 0,
+                     "invalid long turn preview response")
+            pairs.append((abs(row[2]), row[1]))
+        return pairs
+
+    def __init__(self, legs, groups):
+        self.pairs = {} if groups is None else {k: self._responses(groups, k) for k in ("a", "d")}
+        self.lanes, self.future = {}, {}
+        self.report = dict(changes=[], reversalLegs=[], adjacentReversalLegs=[], fourTurnLegs=[])
+        self.previous = ""
+        for i, (origin, goal, guard) in enumerate(legs, 1):
+            if _simulated_bridge(guard):
+                continue
+            model = guard.model
+            _require(model.get("schema") == "rr2.local-corridor/1" and model.get("modelPassed") is True
+                     and all(model.get(k) is v for k, v in LIMITS.items() if k != "hostileClearanceVerified")
+                     and model.get("hostileClearanceVerified", False) is False
+                     and getattr(guard, "split_long_turns", False) is True,
+                     "turn preview requires stopped approach lanes")
+            lane = model.get("bearing")
+            _require(type(lane) in (int, float) and -180 <= lane <= 180 and guard.length > 0
+                     and (i == 1 or planar_distance(origin, guard.origin) < 1e-8)
+                     and math.hypot(goal.x-guard.origin.x-guard.length*math.sin(math.radians(lane)),
+                                    goal.z-guard.origin.z-guard.length*math.cos(math.radians(lane))) < 1e-8,
+                     "mismatched turn preview lane")
+            self.lanes[i] = lane
+            if all(j in self.lanes and abs(heading_error(self.lanes[j], lane)) <= 1e-6 for j in (i-2, i-1)):
+                self.future[i-2] = goal
+        _require(self.lanes, "no approach for turn preview")
+
+    def record(self, index, keys):
+        if index not in self.lanes:
+            return
+        turns = "".join(k for k in keys if k != "w")
+        if len(set(turns)) > 1:
+            self.report["reversalLegs"].append(index)
+        if len(turns) >= 4:
+            self.report["fourTurnLegs"].append(index)
+        if (turns and self.previous and turns[0] != self.previous and index-1 in self.lanes
+                and abs(heading_error(self.lanes[index], self.lanes[index-1])) <= 1e-6):
+            self.report["adjacentReversalLegs"].append(index)
+        self.previous = turns[-1:]
+
+    def correction(self, model, index):
+        if index not in self.future:
+            return nullcontext()
+        endpoint = self.future[index]
+        ray = _heading(endpoint.x-model.anchor.x, endpoint.z-model.anchor.z)
+        ordinary = wp.choose_turn
+
+        def choose(current, target, rates, *, trim=False):
+            _require(wp.time is model.clock and model.stage == "turn" and model.reacquire
+                     and target == model.target and current == model.latest.bearing,
+                     "unexpected turn preview context")
+            action = ordinary(current, target, rates, trim=trim)
+            if (action is None or trim or len(model.keys) == model.initial or action.hold_ms < 80
+                    or abs(heading_error(self.lanes[index], target)) > 4):
+                return action
+            # Keep the original first waypoint and heading gates. Predict
+            # only the duration, using paired rate and delay observations.
+            key, original = action.key, action.hold_ms
+            pairs = self.pairs[key]
+            goal = abs(action.error_degrees)
+            span = math.floor(4 / abs(rates[key]))
+            low = max(80, original-span, math.ceil(max((goal-3.5)/r-d for r, d in pairs)))
+            high = min(150, original+span, math.floor(min((goal+3.5)/r-d for r, d in pairs)))
+            if low > high:
+                return action  # No request keeps every modeled response within the trim threshold.
+            desired = heading_error(ray, current)*(1 if key == "a" else -1)
+            # Nearest midpoint of the highest and lowest predicted yaw.
+            # Solve max_i v_i(t) + min_j v_j(t) = 2*desired for increasing
+            # v_i(t) = rate_i * (t + delay_i), then clamp to the modeled interval.
+            duration = max(min((2*desired-r*d-s*e)/(r+s) for s, e in pairs) for r, d in pairs)
+            proposed = min(high, max(low, round(duration)))
+            if proposed == original:
+                return action
+            self.report["changes"].append(dict(leg=index, key=key, originalMs=original, requestedMs=proposed))
+            return replace(action, hold_ms=proposed)
+
+        return patch.object(wp, "choose_turn", choose)
+
+
 class _ApproachModel(CourseModel):
     def __init__(self, origin, heading, stress, *, foot_height=None, responses=None, on_release=None, reacquire=False):
         super().__init__(origin, heading, stress)
@@ -410,7 +504,7 @@ class _ApproachModel(CourseModel):
             # Count the pulse even when its subsequent feedback fails.
             self.maximum_pulses = max(self.maximum_pulses, len(self.keys)-self.initial)
 
-    def approach(self, origin, goal, index, turns):
+    def approach(self, origin, goal, index, turns, preview=None):
         self.stage = "preflight"
         self.forward_limit = getattr(self.guard, "forward_limit", None)
         lane = self.guard.model.get("bearing")
@@ -434,14 +528,15 @@ class _ApproachModel(CourseModel):
             _require(wp.spatial_distance(first.position, current.position) < wp.TURN_DRIFT_LIMIT,
                      "turn-preflight-displacement")
             budget = self.begin("turn", target)
-            wp.align_heading(self, target, current, self.clock, self.clock, budget,
-                             lambda _: None, focus=False)
+            with preview.correction(self, index) if preview and preview.pairs else nullcontext():
+                wp.align_heading(self, target, current, self.clock, self.clock, budget,
+                                 lambda _: None, focus=False)
             self.settle()
             turns.append(dict(leg=index, target=target, pulses=budget.pulses))
 
 
 def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, on_release=None,
-                   reacquire=False, bridge_reserve=False):
+                   reacquire=False, bridge_reserve=False, turn_preview=None, turn_audit=False):
     """Simulate supplied guarded legs once, with no return or automatic recovery.
 
     The caller supplies a checked guard and explicit grade-derived forward_limit
@@ -454,6 +549,9 @@ def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, o
     reacquire uses the two entry headings from a fresh review. The caller
     must verify the starting checkpoint or interior before simulating.
     bridge_reserve tests shorter full-cap requests only on simulated bridge strips.
+    turn_preview takes archived West response groups to preview standalone turn
+    corrections on straight approach runs. Unmeasured holds are extrapolations.
+    turn_audit reports the same approach metrics with the original turn choices.
     The original goal and guard still evaluate all observed positions and traces.
     """
     _require(bool(legs) and all(a[1] == b[0] for a, b in zip(legs, legs[1:])), "broken course")
@@ -463,6 +561,10 @@ def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, o
     _require(on_release is None or callable(on_release), "invalid release observer")
     _require(type(reacquire) is bool, "invalid reentry choice")
     _require(type(bridge_reserve) is bool and (not bridge_reserve or reacquire), "invalid bridge reserve choice")
+    _require(turn_preview is None or (reacquire and type(turn_preview) is dict), "invalid turn preview")
+    _require(type(turn_audit) is bool and (not turn_audit or (reacquire and turn_preview is None)),
+             "invalid turn audit")
+    preview = _TurnPreview(legs, turn_preview) if turn_preview is not None or turn_audit else None
     eligible = {g for _, _, g in legs if _simulated_bridge(g)} if bridge_reserve else set()
     _require(not bridge_reserve or eligible, "no simulated bridge for reserve")
     stops, turns = [], []
@@ -472,16 +574,22 @@ def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, o
                                on_release=on_release, reacquire=reacquire)
         for index, (origin, goal, guard) in enumerate(legs, 1):
             model.guard = guard
+            first = len(model.keys)
             try:
                 choice = (patch.object(wp, "_watch_forward_limit", model.bridge_limit)
                           if bridge_reserve and guard in eligible else nullcontext())
                 with choice:
-                    stops.append(model.approach(origin, goal, index, turns))
+                    stops.append(model.approach(origin, goal, index, turns, preview))
             except (wp.WaypointError, MovementHalted, MovementError, ValueError) as exc:
                 reason = str(exc) or type(exc).__name__
                 break
+            finally:
+                if preview:
+                    preview.record(index, model.keys[first:])
         keys = "".join(model.keys)
         extra = {}
+        if preview:
+            extra["turnPreview"] = preview.report
         if bridge_reserve:
             extra["bridgeReserve"] = dict(pulses=sum(model.reserve_holds.values()), holdsMs=dict(model.reserve_holds))
         return dict(name=stress.name, completed=len(stops), legs=stops, turns=turns, **extra,
