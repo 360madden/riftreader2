@@ -55,6 +55,16 @@ class GuardedTerrainTests(unittest.TestCase):
             self.assertEqual(guarded.main([*armed, flag, "24"]), 0)
             self.assertEqual(run.call_args.kwargs["post_arrival_watch_seconds"], 24)
             self.assertTrue(window.call_args.kwargs["defend"])
+            stage = "--post-stage-watch-seconds"
+            for invalid in ([*args, stage, "1"], [*armed, flag, "3", stage, "1"],
+                            [*armed, stage, "-1"], [*armed, stage, "25"]):
+                with self.subTest(flags=invalid[-4:]), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                    guarded.main(invalid)
+            run.return_value = dict(postTurnWatchSeconds=5)
+            self.assertEqual(guarded.main([*armed, stage, "5"]), 0)
+            self.assertEqual(run.call_args.kwargs["post_stage_watch_seconds"], 5)
+            self.assertEqual(run.call_args.kwargs["post_arrival_watch_seconds"], 0)
+            window.return_value.__enter__.return_value.check_closed.assert_called_once_with()
 
     def test_lane_adjustment_only_changes_first_turn_and_rechecks_feedback(self):
         for lane, expected in [(None, 35), (100., 27)]:
@@ -141,7 +151,8 @@ class GuardedTerrainTests(unittest.TestCase):
                                                          coordX=0., coordY=80., coordZ=0.))
         window.stream.hazardous = False
         window.root = Path(".")
-        pool.submit.return_value.result.return_value = NS(stdout='{"status":"synthetic"}', returncode=0)
+        pool.submit.return_value.result.return_value = NS(
+            stdout='{"status":"synthetic","windowsInputInserted":true,"keys":["d"]}', returncode=0)
         gate = guarded.MotionGate(window, pool)
         with patch.object(gate, "check"), patch.object(guarded, "_save"), \
                 patch.object(guarded, "validate_release", return_value=5) as release, \
@@ -149,6 +160,7 @@ class GuardedTerrainTests(unittest.TestCase):
             gate.move(Mock(), ["native", "move-key", "--no-focus", "--execute"], NS(key="d", hold_ms=100), pose())
             self.assertEqual(window.native.tick, 5)
             self.assertEqual(gate.pulses, 1)
+            self.assertEqual((gate.turn_releases, gate.walk_releases), (1, 0))
             self.assertEqual(release.call_args.kwargs["input_tick"], 1)
             self.assertEqual(release.call_args.kwargs["expected_position"], (0, 80, 0))
             self.assertFalse(release.call_args.kwargs["hazard"])

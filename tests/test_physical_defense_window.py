@@ -179,7 +179,7 @@ class MonitorBoundaryTests(unittest.TestCase):
         self.feed.setUp()
         self.w, self.src = self.feed.w, self.feed.src
 
-    def arrival(self, seconds, *, age=5., packet=None, verify=None):
+    def arrival(self, seconds, *, age=5., packet=None, verify=None, turn=False):
         start = self.src.clock
         original = self.w.stream.next
 
@@ -202,7 +202,25 @@ class MonitorBoundaryTests(unittest.TestCase):
         self.enterContext(patch.object(window, "utc_ticks", side_effect=utc))
         self.enterContext(patch.object(self.w.native, "call", side_effect=standby))
         self.enterContext(patch.object(self.w.stream, "next", side_effect=read))
-        return self.w.finish_after_arrival(seconds, verify or (lambda frame: None))
+        return self.w.finish_after_arrival(seconds, verify or (lambda frame: None), turn=turn)
+
+    def test_settled_turn_uses_same_owner_and_only_one_close_marker(self):
+        result = self.arrival(15, age=25.5, turn=True)
+        self.assertEqual((result["status"], result["seconds"], result["nativeChecks"]), ("clipped", 1, 2))
+        self.assertEqual(self.feed.commands, ["idle 37"]*3)
+        self.assertEqual(self.w.motion_finish["postTurnWatch"]["seconds"], 1)
+        self.assertNotIn("postArrivalWatch", self.w.motion_finish)
+
+    def test_attack_after_turn_cannot_be_a_clean_turn_completion(self):
+        def packet(seq, _):
+            return dict(incoming=seq == 4, combat=seq >= 5, hp=96 if seq >= 4 else 100, hit=seq == 8)
+
+        with self.assertRaisesRegex(window.DefenseError, "post-turn-hazard"):
+            self.arrival(3, packet=packet, turn=True)
+        self.assertEqual([m.split()[0] for m in self.feed.commands], ["idle", "ready", "strike"])
+        self.assertTrue(self.w.stop.is_set())
+        self.assertIsNone(self.w.motion_finish)
+        self.assertEqual(self.w.policy.attempts, 1)
 
     def test_arrival_watch_clips_to_original_review_and_consumes_terminal_read(self):
         seen = []

@@ -358,6 +358,76 @@ class CheckpointStageTests(unittest.TestCase):
         self.window.finish_after_arrival.assert_not_called()
         self.assertNotIn("postArrivalWatchSeconds", json.loads((self.root/"start.json").read_bytes()))
 
+    def prepare_turn_watch(self):
+        self.window.defend = True
+        self.window.finish_motion, self.window.finish_after_arrival = Mock(), Mock()
+        self.gate.pulses = self.gate.turn_releases = 1
+        self.gate.check = Mock()
+        latest = self.adapter.latest = stage.wp.Snapshot(self.pose.position, 0., 3., "settled-2")
+        final = stage.wp.Snapshot(self.pose.position, 0., 1.8, "turn")
+        actions = [dict(keys=["d"], windowsInputInserted=True)]
+        samples = [dict(position=dict(x=0., y=10., z=0.), bearing=0., acquired=t, source=f"settled-{n}")
+                   for n, t in enumerate((2., latest.acquired), 1)]
+        self.enterContext(patch.object(stage.wp, "align_heading", return_value=(final, actions)))
+        self.enterContext(patch.object(stage.wp, "verify_stopped_pose",
+                                       return_value=dict(status="pass", samples=samples)))
+        return actions, samples
+
+    def test_stage_option_holds_owner_after_verified_turn_and_pins_settled_player(self):
+        self.prepare_turn_watch()
+
+        def watch(seconds, verify, *, turn):
+            self.assertTrue(turn and self.gate.travel_closed)
+            self.assertEqual(self.gate.idle.call_count, 2)
+            verify(self.window.last.frame)
+            self.window.last.frame["player"]["coordX"] = .03
+            with self.assertRaisesRegex(stage.DefenseError, "lua-pose-disagreement"):
+                verify(self.window.last.frame)
+            return dict(status="completed", seconds=seconds)
+
+        self.window.finish_after_arrival.side_effect = watch
+        with redirect_stderr(StringIO()):
+            report = self.run_one(post_stage_watch_seconds=5)
+        self.assertEqual(report["postTurnWatch"]["seconds"], 5)
+        start = json.loads((self.root/"start.json").read_bytes())
+        self.assertEqual(start["postTurnWatchSeconds"], 5)
+        self.assertNotIn("postArrivalWatchSeconds", start)
+        self.window.finish_motion.assert_not_called()
+        self.adapter.pulse.assert_not_called()
+
+    def test_stage_option_keeps_existing_walk_marker(self):
+        self.prepare_arrival()
+        self.window.finish_after_arrival.return_value = dict(status="completed", seconds=3)
+        with redirect_stderr(StringIO()):
+            report = self.run_one(watch_reacquire=True, post_stage_watch_seconds=3)
+        self.assertEqual(report["postArrivalWatch"]["seconds"], 3)
+        self.assertNotIn("postTurnWatchSeconds", report)
+
+    def test_missing_verified_turn_release_cannot_start_a_stationary_watch(self):
+        self.prepare_turn_watch()
+        self.gate.turn_releases = 0
+        with self.assertRaisesRegex(stage.DefenseError, "unverified-turn"):
+            self.run_one(post_stage_watch_seconds=4)
+        self.window.finish_after_arrival.assert_not_called()
+
+    def test_turn_watch_rejects_a_settled_pose_outside_the_selected_heading(self):
+        _, samples = self.prepare_turn_watch()
+        samples[0]["bearing"] = 4.01
+        with self.assertRaisesRegex(stage.DefenseError, "unverified-turn"):
+            self.run_one(post_stage_watch_seconds=4)
+        self.window.finish_after_arrival.assert_not_called()
+
+    def test_stage_watch_requires_defended_approach_and_no_conflicting_watch(self):
+        for value in (True, 1, 2.5, -1, 25):
+            with self.subTest(value=value), self.assertRaisesRegex(stage.DefenseError, "invalid-stage-watch"):
+                self.run_one(post_stage_watch_seconds=value)
+        self.window.defend = True
+        with self.assertRaisesRegex(stage.DefenseError, "invalid-stage-watch"):
+            self.run_one(post_arrival_watch_seconds=3, post_stage_watch_seconds=3)
+        with self.assertRaisesRegex(stage.DefenseError, "invalid-stage-watch"):
+            stage.run_stage(self.adapter, self.window, self.lane, cp.ZONE, angle=35., post_stage_watch_seconds=1)
+        self.gate.idle.assert_not_called()
+
     def test_wrong_zone_or_player_or_missing_telemetry_never_select(self):
         self.zone.return_value = dict(zoneIdCandidate="changed")
         with self.assertRaisesRegex(stage.DefenseError, "zone-changed"):

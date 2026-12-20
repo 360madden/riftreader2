@@ -70,6 +70,7 @@ class MotionGate:
         self.travel_closed = False
         self.pulses = 0
         self.walk_releases = 0
+        self.turn_releases = 0
         self.watch_entry = None
 
     def check(self):
@@ -238,8 +239,11 @@ class MotionGate:
             raise wp.Stopped("Player left idle before movement. Travel remains stopped.")
         w.native.tick = tick
         self.check()
-        if action.key == "w" and receipt["windowsInputInserted"] is True:
-            self.walk_releases += 1
+        if receipt["windowsInputInserted"] is True:
+            if action.key == "w":
+                self.walk_releases += 1
+            else:
+                self.turn_releases += 1
         return completed
 
 
@@ -350,14 +354,32 @@ def _watch_entry(rows, point, terrain, selected, *, interior, reacquire, **varia
     return verify
 
 
+def _verify_turn_watch(gate, start, angle, result, settled, latest):
+    """Only a released, stationary A/D stage can enter a turn watch."""
+    samples = settled.get("samples")
+    _check(result["status"] == "facing" and result["allPulsesReleased"] is True
+           and 1 <= gate.turn_releases == gate.pulses <= 5 and gate.walk_releases == 0
+           and all(a.get("keys") in (["a"], ["d"]) and a.get("windowsInputInserted") is True
+                   for a in result["actions"])
+           and isinstance(samples, list) and len(samples) == 2
+           and samples[0]["acquired"] < samples[1]["acquired"] == latest.acquired
+           and samples[1]["position"] == asdict(latest.position) and samples[1]["bearing"] == latest.bearing
+           and all(wp.spatial_distance(start.position, _point(s["position"])) < wp.TURN_DRIFT_LIMIT
+                   and abs(wp.heading_error(angle, s["bearing"])) <= 4 for s in (result, *samples)),
+           "unverified-turn-watch")
+
+
 def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lane=False, approach=False,
               next_watch_root=None, watch_interior=False, seam_detour=False, west_bypass=False,
-              watch_reacquire=False, post_arrival_watch_seconds=0):
+              watch_reacquire=False, post_arrival_watch_seconds=0, post_stage_watch_seconds=0):
     """Run one stage under a current authorization. Arrival never starts another."""
     _check(type(approach) is bool and (not approach or (goal is None and angle is None)), "mixed-approach")
     _check(type(post_arrival_watch_seconds) is int and 0 <= post_arrival_watch_seconds <= MAX_MONITOR
            and (not post_arrival_watch_seconds or window.defend is True and angle is None),
            "invalid-arrival-watch")
+    _check(type(post_stage_watch_seconds) is int and 0 <= post_stage_watch_seconds <= MAX_MONITOR
+           and (not post_stage_watch_seconds or approach and window.defend is True and not post_arrival_watch_seconds),
+           "invalid-stage-watch")
     _check(type(damp_lane) is bool and (not damp_lane or goal is not None or approach), "lane-requires-station")
     _check(type(watch_interior) is bool and (not watch_interior or next_watch_root is not None),
            "invalid-watch-interior")
@@ -431,8 +453,10 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
                    "turn-preflight-displacement")
         if next_watch_root is not None:
             details["entryHeadingTrim"] = damp_lane and goal is not None and adapter.forward_limit > 100
-        if post_arrival_watch_seconds and goal is not None:
-            details["postArrivalWatchSeconds"] = post_arrival_watch_seconds
+        watch_seconds = post_stage_watch_seconds or (post_arrival_watch_seconds if goal is not None else 0)
+        watch_name = "postTurnWatch" if goal is None else "postArrivalWatch"
+        if watch_seconds:
+            details[watch_name+"Seconds"] = watch_seconds
         _save(window.root / "start.json",
               dict(start=asdict(start), goal=asdict(goal) if goal is not None else None,
                    heading=adapter.desired, zone=zone_read, binding=adapter.binding, laneTurnDamping=damp_lane,
@@ -465,17 +489,21 @@ def run_stage(adapter, window, terrain, zone, *, goal=None, angle=None, damp_lan
         gate.check()
         _verify_player(adapter.latest, window.last.frame, window.key)
         gate.idle()
-        if post_arrival_watch_seconds and goal is not None:
-            _check(result["status"] == "arrived" and result["allPulsesReleased"] is True
-                   and type(result["movementPulses"]) is int
-                   and 1 <= result["movementPulses"] == gate.walk_releases <= gate.pulses,
-                   "unverified-walking-arrival")
+        if watch_seconds:
+            if goal is None:
+                _verify_turn_watch(gate, start, angle, result, settled, adapter.latest)
+            else:
+                _check(result["status"] == "arrived" and result["allPulsesReleased"] is True
+                       and type(result["movementPulses"]) is int
+                       and 1 <= result["movementPulses"] == gate.walk_releases <= gate.pulses,
+                       "unverified-walking-arrival")
             gate.travel_closed = True
             settled_pose = adapter.latest
             print(json.dumps(dict(status="settled", final=False, position=result["position"],
                                   outputDir=str(window.root), automaticResume=False)), file=sys.stderr, flush=True)
-            details["postArrivalWatch"] = window.finish_after_arrival(
-                post_arrival_watch_seconds, lambda frame: _verify_player(settled_pose, frame, window.key))
+            details[watch_name] = window.finish_after_arrival(
+                watch_seconds, lambda frame: _verify_player(settled_pose, frame, window.key),
+                **({"turn": True} if goal is None else {}))
         else:
             if post_arrival_watch_seconds:  # An approach may require a standalone turn.
                 details["postArrivalWatch"] = dict(status="skipped-turn", requestedSeconds=post_arrival_watch_seconds)
@@ -540,12 +568,18 @@ def main(argv=None):
                         help="Shorten a small first correction across the surveyed lane by up to 8 ms")
     parser.add_argument("--execute", action="store_true", help="Execute this single reviewed movement stage")
     parser.add_argument("--defend", action="store_true", help="Confirm top-row 4 is the authorized Sweeping Strike")
-    parser.add_argument("--post-arrival-watch-seconds", type=int, default=0, metavar="N",
-                        help="After a settled walk, keep this same defense owner for up to N whole seconds "
-                             "(1-24, default off). Uses only the original review. Never resumes movement.")
+    watch = parser.add_mutually_exclusive_group()
+    watch.add_argument("--post-arrival-watch-seconds", type=int, default=0, metavar="N",
+                       help="After a settled walk, keep this same defense owner for up to N whole seconds "
+                            "(1-24, default off). Uses only the original review. Never resumes movement.")
+    watch.add_argument("--post-stage-watch-seconds", type=int, default=0, metavar="N", choices=range(1, MAX_MONITOR+1),
+                       help="With --approach, keep the same bounded defense watch after a verified turn or walk "
+                            "(1-24 seconds, default off). Never renews the review or resumes movement.")
     args = parser.parse_args(argv)
     if args.execute != args.defend:
         parser.error("Supply both --execute and --defend or neither for a read-only preflight")
+    if args.post_stage_watch_seconds and not (args.defend and args.approach):
+        parser.error("--post-stage-watch-seconds needs --approach, --execute and --defend")
     if not 0 <= args.post_arrival_watch_seconds <= MAX_MONITOR or (
             args.post_arrival_watch_seconds and (not args.defend or args.turn_to is not None)):
         parser.error("--post-arrival-watch-seconds needs 1-24, --execute, --defend and a walking destination")
@@ -593,8 +627,9 @@ def main(argv=None):
                                next_watch_root=args.next_watch_root, watch_interior=args.watch_interior,
                                seam_detour=args.seam_detour, west_bypass=args.west_bypass,
                                watch_reacquire=args.watch_reacquire,
-                               post_arrival_watch_seconds=args.post_arrival_watch_seconds)
-        if "postArrivalWatchSeconds" in result:
+                               post_arrival_watch_seconds=args.post_arrival_watch_seconds,
+                               post_stage_watch_seconds=args.post_stage_watch_seconds)
+        if "postArrivalWatchSeconds" in result or "postTurnWatchSeconds" in result:
             window.check_closed()
         _check(not window.stream.hazardous, "post-action-hazard")
         print(json.dumps(dict(result, STOP=True, automaticResume=False, navigationQualified=False)))

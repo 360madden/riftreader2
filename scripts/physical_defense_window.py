@@ -490,11 +490,13 @@ class DefenseWindow:
         _check(self.decision["action"] == "watch", "unresolved-motion-finish")
         self.motion_finish = dict(requestedAt=requested, sequence=self.last.report["sequence"])
 
-    def finish_after_arrival(self, seconds, verify_position):
-        """Keep this owner through one optional stationary watch and the normal close."""
+    def finish_after_arrival(self, seconds, verify_position, *, turn=False):
+        """Retain this owner after a verified walking arrival or a settled approach turn."""
         self._guard()
         _check(self.defend and self.motion_finish is None and self.release is None
-               and self._arrival_verify is None and callable(verify_position), "invalid-arrival-watch")
+               and self._arrival_verify is None and callable(verify_position) and type(turn) is bool,
+               "invalid-arrival-watch")
+        stage = "turn" if turn else "arrival"
         self._arrival_verify = verify_position
         try:
             verify_position(self.last.frame)
@@ -506,14 +508,14 @@ class DefenseWindow:
                 summary = self.monitor(allowed)
                 marker.update(endedTicks=utc_ticks(), nativeChecks=summary["nativeChecks"])
                 _check(not summary["hazardous"] and summary["action"] == "watch"
-                       and not summary["release"], "post-arrival-hazard")
-                _check(summary["seconds"] >= allowed, "post-arrival-watch-cut-short")
+                       and not summary["release"], f"post-{stage}-hazard")
+                _check(summary["seconds"] >= allowed, f"post-{stage}-watch-cut-short")
                 # One independent final idle. A late hazard revokes success,
                 # but must not start a second monitor or a late preflight.
                 self.idle_check(deadline=0.)
             self.finish_motion()
-            _check(self.motion_finish is not None, "post-arrival-hazard-at-close")
-            self.motion_finish["postArrivalWatch"] = marker
+            _check(self.motion_finish is not None, f"post-{stage}-hazard-at-close")
+            self.motion_finish["postTurnWatch" if turn else "postArrivalWatch"] = marker
             status = ("insufficient-review-time" if not allowed else
                       "clipped" if allowed < seconds else "completed")
             return dict(status=status, requestedSeconds=seconds, **marker)
