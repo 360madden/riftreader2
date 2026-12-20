@@ -110,6 +110,62 @@ class ObservationTests(unittest.TestCase):
 ROOT = Path(__file__).resolve().parents[1]/"artifacts"/"patch-recovery"/"patch-20261219-01"
 
 
+@unittest.skipUnless(all((ROOT/p).is_file() for p in ("historical-support/recorded-02.json",
+                                                       "livecheck-archive-02/p0384-body02.obj",
+                                                       "livecheck-connect-02/west-plaza-model.json")),
+                     "optional LEGION deck observations and geometry")
+class ArchivedHeldDrift(unittest.TestCase):
+    def test_unchanged_in_strip_heights_fit_the_held_drift_bank_trial(self):
+        saved = obs._read(ROOT/"historical-support/recorded-02.json", obs.ROOTS)
+        model = obs._read(ROOT/"livecheck-connect-02/west-plaza-model.json", obs.pins.MODEL)
+        body, _ = obs.read_mesh(ROOT/"livecheck-archive-02/p0384-body02.obj", obs.pins.MESH)
+        floor = [tuple(map(tuple, f)) for f in model["supports"]]
+        keys = {tuple(sorted(f)) for f in body}
+        indices = {i for i, f in enumerate(floor) if tuple(sorted(f)) in keys}
+        course = obs.course
+        grades = [obs.strip_grade(floor, indices, a, b, width=course.WIDTH+course.REACH,
+                                  padding=course.PAD+course.REACH) for a, b in obs.STRIPS]
+        banks = {i for g in grades for i in g["terrainFaces"] if i not in g["hidden"]}
+        response = obs.DeckResponse([floor[i] for i in sorted(indices)], [g["maximumSlope"] for g in grades],
+                                    reach=course.REACH, finite=True, terrain=[floor[i] for i in sorted(banks)],
+                                    held_drift=True)
+        proof = obs.certify(response, floor, [dict(originXZ=a, endXZ=b) for a, b in obs.STRIPS],
+                            width=course.WIDTH, padding=course.PAD)
+        self.assertEqual((proof["deckFaces"], proof["terrainFaces"], proof["localPlanes"]), (76, 44, 1073))
+        self.assertTrue(proof["STOP"] and proof["simulationOnly"])
+        self.assertFalse(proof["terrainShellVerified"])
+        self.assertEqual(response.held_drift_y, 2**-12)
+
+        # Only resolve the two limits. Preserve every original XYZ, including
+        # halted legs, and join consecutive indices sharing a padded strip.
+        sample = obs.floor_sampler(floor, offset=0.)
+        prepared = obs.recorded._prepare_floor(floor, 0.)
+        rows = []
+        for name, leg in saved["results"].items():
+            for point in leg["samples"]:
+                x, y, z = point["xyz"]
+                strips = tuple(obs._strips(x, z))
+                if strips:
+                    row = obs.Root(name, point["index"], (x, y, z), point["supportFace"], strips, "",
+                                   sample(x, z), None, None, None)
+                    rows.append(obs._resolved(row, response))
+                    self.assertEqual(rows[-1].xyz, tuple(point["xyz"]))
+        lines = [(obs._finite_line(a, b, response, floor, prepared), a, b) for a, b in obs._chords(rows, True)]
+        self.assertEqual((len(rows), len(lines)), (283, 268))
+        self.assertEqual([sum(line[k] for line, _, _ in lines) for k in ("rawInterior", "addedInterior")], [55, 140])
+        self.assertTrue(all(p.low <= p.xyz[1] <= p.high for p in rows))
+        self.assertTrue(all(line["low"][0] >= 0 >= line["high"][0] for line, _, _ in lines))
+        slack, name, index = min((p.xyz[1]-p.low, p.leg, p.index) for p in rows)
+        self.assertEqual((name, index), ("3d92909c-1", 55))
+        self.assertAlmostEqual(slack, .000565566915725, places=10)
+        self.assertAlmostEqual(min(p.high-p.xyz[1] for p in rows), .012411162376338, places=10)
+        low, a, b = min(lines, key=lambda item: item[0]["low"][0])
+        self.assertEqual((a.leg, a.index, b.index), ("219f21dc-3", 12, 13))
+        self.assertAlmostEqual(low["low"][1], .120233540376)
+        self.assertAlmostEqual(low["low"][0], .000064228324277, places=10)
+        self.assertAlmostEqual(min(-line["high"][0] for line, _, _ in lines), .012411162376338, places=10)
+
+
 @unittest.skipUnless((ROOT/"historical-support/recorded-02.json").is_file()
                      and (ROOT/obs.player.OWNER/"report.json").is_file(), "optional LEGION archive")
 class ArchivedObservations(unittest.TestCase):
