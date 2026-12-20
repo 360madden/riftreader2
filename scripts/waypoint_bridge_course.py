@@ -2,7 +2,7 @@
 
 python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-root DIR]
     [--detour] [--west-bypass] [--tangent-gap-y N] [--west-responses] [--held-out-responses]
-    [--compare-player-height] [--resolve-deck]
+    [--compare-player-height] [--resolve-deck] [--bridge-reserve]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -561,11 +561,19 @@ def _trial_row(trial, phase, stages):
                                  "stoppedLeg", "stoppedStage", "maxima", "turnPulses")}
     row.update(phase=phase, finished=trial["completed"] == stages
                and trial["stopReason"] is None and trial["stoppedLeg"] is None)
+    if "bridgeReserve" in trial:
+        row["bridgeReserve"] = trial["bridgeReserve"]
     return row
 
 
-def _results(legs, heading, cases, *, foot_height=None, west_bypass=False):
-    options = {"reacquire": True} if west_bypass else {}
+def _trial_options(west_bypass, bridge_reserve):
+    if bridge_reserve:
+        return dict(reacquire=True, bridge_reserve=True)
+    return {"reacquire": True} if west_bypass else {}
+
+
+def _results(legs, heading, cases, *, foot_height=None, west_bypass=False, bridge_reserve=False):
+    options = _trial_options(west_bypass, bridge_reserve)
     return [_trial_row(replay.approach_trial(legs, heading, case, foot_height=foot_height, **options),
                        case.phase, len(legs)) for case in cases]
 
@@ -626,17 +634,25 @@ def _interruption_check(root, legs):
     return result, observe
 
 
-def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=False, held_out=False):
+def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=False, held_out=False,
+                    bridge_checks=False, bridge_reserve=False):
     """Keep the timing and displacement of each archived pulse paired."""
     from scripts.waypoint_west_responses import AUDIT, group_key, response_groups
     if groups is None:
         groups = response_groups(root)
-    extra, options = {}, {}
+    extra, options = {}, _trial_options(west_bypass, bridge_reserve)
+    observers = []
     if west_bypass:
-        # Match the reviewed and refreshed heading checks from the first
-        # decision. The interruption observer still has no input authority.
-        options["reacquire"] = True
-        extra["interruptions"], options["on_release"] = _interruption_check(root, legs)
+        extra["interruptions"], west = _interruption_check(root, legs)
+        observers.append(west)
+    if bridge_checks:
+        extra["bridgeInterruptions"], bridge = replay.bridge_interruption_check(legs)
+        observers.append(bridge)
+    if observers:
+        def observe(guard, actual, pose):
+            for check in observers:
+                check(guard, actual, pose)
+        options["on_release"] = observe
     if held_out:
         from scripts.waypoint_west_responses import HELD_OUT_AUDIT, HELD_OUT_STAGES, held_out_groups
         # Replace whole response groups. Keep the original turn groups when
@@ -691,10 +707,13 @@ def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=Fal
                       "Vertical errors and reuse on new terrain are hypothetical.")
 
 
-def _compare_player(legs, heading, cases, controls, height, root, groups, *, west_bypass=False):
+def _compare_player(legs, heading, cases, controls, height, root, groups, *, west_bypass=False,
+                    bridge_checks=False, bridge_reserve=False):
     from scripts.waypoint_player_terrain_trial import terrain_trial
     alternative = terrain_trial(legs)
     options = {"west_bypass": True} if west_bypass else {}
+    if bridge_reserve:
+        options["bridge_reserve"] = True
     results = _results(alternative, heading, cases, foot_height=height, **options)
     stress = _results(alternative, heading, controls, foot_height=height, **options)
     comparison = dict(**LIMITS, liftRadius=.25, footOffset=OFFSET, diskRadius=RADIAL,
@@ -706,14 +725,18 @@ def _compare_player(legs, heading, cases, controls, height, root, groups, *, wes
                       scope="Separate terrain height comparison before the ramp. Same planned XYZ, "
                             "obstacle margins and bridge model. The original stops still apply.")
     if groups is not None:
+        if bridge_checks:
+            options["bridge_checks"] = True
         comparison["westResponses"] = _west_responses(root, alternative, heading, height, groups=groups, **options)
     return comparison
 
 
 def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False,
            west_responses=False, compare_player_height=False, west_bypass=False, motion_root=None,
-           held_out_responses=False, resolve_deck=False):
+           held_out_responses=False, resolve_deck=False, bridge_reserve=False):
     _require(type(resolve_deck) is bool, "invalid deck response choice")
+    _require(type(bridge_reserve) is bool and (not bridge_reserve or resolve_deck),
+             "bridge reserve requires --resolve-deck")
     if resolve_deck:
         _require(detour is True and motion_root is not None, "deck response requires --detour and --motion-root")
         _require(tangent_gap_y is None or (type(tangent_gap_y) in (float, int) and tangent_gap_y == 0),
@@ -751,6 +774,8 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
                     liveStopXYZ=TIP, anchorExtentsVerified=False, **LIMITS, **extra)
     if resolve_deck:
         height, extra["deckResponse"] = _resolve_deck(legs, strips, height)
+        extra["bridgeReserveEnabled"] = bridge_reserve
+    options = dict(west_bypass=west_bypass, bridge_reserve=bridge_reserve)
     if from_west:
         prefix, heading, start = _west(Path(root))
         if detour:
@@ -775,7 +800,7 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
         if height is not None:
             p, _, guard = legs[0]
             start["simulatedStartY"] = height(guard, p.x, p.z)
-        stress = _results(legs, heading, controls, foot_height=height, west_bypass=west_bypass)
+        stress = _results(legs, heading, controls, foot_height=height, **options)
         count = sum(r["finished"] for r in stress)
         extra.update(start=start, phaseScale=.45, stressResults=stress, stressCompleteCases=count,
                      stressStoppedCases=len(stress)-count,
@@ -785,19 +810,19 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
         extra["tangentModel"] = dict(radius=.25, margin=CONTACT_MARGIN, gapY=tangent_gap_y,
                                      scope="Simulated vertical gap above finite floor tangency before "
                                            "read errors. No measured response or clearance inferred.")
-    results = _results(legs, heading, cases, foot_height=height, west_bypass=west_bypass)
+    results = _results(legs, heading, cases, foot_height=height, **options)
+    options["bridge_checks"] = resolve_deck
     groups = None
     if west_responses or held_out_responses:
         from scripts.waypoint_west_responses import response_groups
         groups = response_groups(root)
     if west_responses:
-        extra["westResponses"] = _west_responses(root, legs, heading, height, groups=groups, west_bypass=west_bypass)
+        extra["westResponses"] = _west_responses(root, legs, heading, height, groups=groups, **options)
     if held_out_responses:
-        extra["heldOutResponses"] = _west_responses(root, legs, heading, height, groups=groups,
-                                                   west_bypass=west_bypass, held_out=True)
+        extra["heldOutResponses"] = _west_responses(root, legs, heading, height, groups=groups, held_out=True, **options)
     if compare_player_height:
         extra["playerTerrainTrial"] = _compare_player(legs, heading, cases, controls, height, root,
-                                                      groups if west_responses else None, west_bypass=west_bypass)
+                                                      groups if west_responses else None, **options)
     count = sum(r["finished"] for r in results)
     return dict(schema="rr2.stopped-bridge-course/1", host="LEGION", **LIMITS, **extra,
                 modelSha256=pins.MODEL, playerSha256=player.REPORT, meshSha256=pins.MESH,
@@ -830,6 +855,9 @@ def main(argv=None):
     parser.add_argument("--resolve-deck", action="store_true",
                         help="apply unilateral deck support in simulation before observation errors, starting "
                              "from zero-gap .25 tangency. Requires --detour and --motion-root.")
+    parser.add_argument("--bridge-reserve", action="store_true",
+                        help="test shorter forward presses near simulated bridge checkpoints. "
+                             "Requires --resolve-deck. No change to physical controls.")
     parser.add_argument("--west-responses", action="store_true",
                         help="cycle the 68 archived West responses with three pose-error profiles. With "
                              "--west-bypass also check independent reentry after each approach W.")

@@ -245,6 +245,48 @@ class MotionTests(unittest.TestCase):
 
 
 class ResponseTests(unittest.TestCase):
+    def test_stopped_bridge_reserve_keeps_both_observers_and_compares_the_same_trials(self):
+        from unittest.mock import Mock
+        west, deck = Mock(), Mock()
+        groups = {("w", True): ((125, 8., 6., 0.),)}
+        shortened = dict(pulses=1, holdsMs={"92": 1})
+
+        def simulate(legs, heading, trial, *, foot_height, reacquire, on_release=None,
+                     bridge_reserve=False, **kwargs):
+            self.assertIs(reacquire, True)
+            if on_release:
+                on_release(1, 2, 3)
+            result = dict(name=trial.name, completed=1, turns=[], maximumPulses=4, stopReason=None,
+                          stoppedLeg=None, stoppedStage=None, maxima={}, turnPulses=0)
+            if bridge_reserve:
+                result["bridgeReserve"] = shortened
+            return result
+
+        with patch.object(course, "_interruption_check", return_value=({"approachReleases": 3}, west)), \
+                patch.object(course.replay, "bridge_interruption_check", return_value=({"bridgeReleases": 3}, deck)), \
+                patch.object(course.replay, "approach_trial", side_effect=simulate):
+            for use in (False, True):
+                rows = course._results([None], 90., [course.replay.CASES[0]], west_bypass=True, bridge_reserve=use)
+                report = course._west_responses(ROOT, [None], 90., None, groups=groups, west_bypass=True,
+                                                bridge_checks=True, bridge_reserve=use)
+                self.assertEqual(report["interruptions"], {"approachReleases": 3})
+                self.assertEqual(report["bridgeInterruptions"], {"bridgeReleases": 3})
+                for row in rows+report["results"]:
+                    self.assertEqual(row.get("bridgeReserve"), shortened if use else None)
+            course._west_responses(ROOT, [None], 90., None, groups=groups, bridge_checks=True, bridge_reserve=True)
+        self.assertEqual((west.call_count, deck.call_count), (6, 9))
+        west.assert_called_with(1, 2, 3)
+        deck.assert_called_with(1, 2, 3)
+
+    def test_bridge_reserve_does_not_run_without_resolved_support(self):
+        with patch.object(course, "prepare", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+            self.assertEqual(course.main([".", "--bridge-reserve"]), 2)
+        blocked = json.loads(out.getvalue())
+        self.assertIn("--resolve-deck", blocked["reason"])
+        self.assertTrue(blocked["STOP"])
+        with self.assertRaises(ValueError):
+            course.review(ROOT, bridge_reserve=1, resolve_deck=True, detour=True, motion_root=TRACK_ROOT)
+
     def test_western_bypass_uses_both_headings_in_controls_and_paired_trials(self):
         case = course.replay.CASES[0]
         groups = {("w", True): ((150, 8., 6., 0.),)}
