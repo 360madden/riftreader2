@@ -452,6 +452,10 @@ class EncounterTests(unittest.TestCase):
         self.w.observe()
         self.assertIsNotNone(self.w.hit)
         self.assertEqual(len(self.commands), 2)
+        state = window.terminal_feedback(self.w)["survival"]
+        self.assertTrue(state["hitCandidate"])
+        self.assertEqual((state["incomingEvents"], state["incomingAfterReleaseBarrier"]), (2, 1))
+        self.assertEqual(state["lastObservedHealth"], 92)
 
     def test_late_combat_after_expiry_never_spends_ready(self):
         self.push(incoming=True, combat=False, hp=96)

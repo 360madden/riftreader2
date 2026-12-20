@@ -24,7 +24,8 @@ if str(ROOT) not in sys.path:
 from scripts import physical_rift, physical_waypoints as wp, waypoint_watch_checkpoint as checkpoint
 from scripts.capture_physical_telemetry_zone import native_zone
 from scripts.physical_defense_window import (
-    MAX_MONITOR, DefenseWindow, DefenseError, MotionInterrupted, _check, _load, last_input, verified_review,
+    MAX_MONITOR, DefenseWindow, DefenseError, MotionInterrupted, _check, _load, last_input, terminal_feedback,
+    verified_review,
 )
 from scripts.survival_live import _strict_object
 from scripts.waypoint_grade_pulse import grade_pulse_limit
@@ -602,6 +603,7 @@ def main(argv=None):
             parser.error("Provide --floor, --reference, --origin, --lane-bearing and --lane-length")
     elif not args.approach or args.zone_id != checkpoint.ZONE or any(v is not None for v in lane):
         parser.error("--next-watch-root requires --approach in Sanctum Watch without manual lane arguments")
+    window = None
     try:
         terrain = None
         if args.next_watch_root is None:
@@ -620,12 +622,14 @@ def main(argv=None):
         adapter = GuardedAdapter(target["hostName"], target["processId"], local_1182=args.local_identity_1182)
         _check(adapter.target == target and adapter.basis_sha == args.basis_sha256.upper()
                and adapter.unit_key == str(args.unit_key), "changed-calibration-or-target")
-        with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
-                           physical_rift._native_reader_path().absolute(), review, defend=args.defend,
-                           coverage_sha256=args.coverage_sha256, local_1182=args.local_identity_1182,
-                           compact=args.compact_coverage, packed=args.packed_coverage,
-                           **({"ring": True} if args.publisher_ring else {})) as window:
-            result = run_stage(adapter, window, terrain, args.zone_id, goal=goal, angle=args.turn_to,
+        window = DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
+                               physical_rift._native_reader_path().absolute(), review, defend=args.defend,
+                               coverage_sha256=args.coverage_sha256, local_1182=args.local_identity_1182,
+                               compact=args.compact_coverage, packed=args.packed_coverage,
+                               **({"ring": True} if args.publisher_ring else {}))
+        with window as active:
+            window = active
+            result = run_stage(adapter, active, terrain, args.zone_id, goal=goal, angle=args.turn_to,
                                damp_lane=args.damp_lane_turn, approach=args.approach,
                                next_watch_root=args.next_watch_root, watch_interior=args.watch_interior,
                                seam_detour=args.seam_detour, west_bypass=args.west_bypass,
@@ -635,10 +639,10 @@ def main(argv=None):
         if "postArrivalWatchSeconds" in result or "postTurnWatchSeconds" in result:
             window.check_closed()
         _check(not window.stream.hazardous, "post-action-hazard")
-        print(json.dumps(dict(result, STOP=True, automaticResume=False, navigationQualified=False)))
+        print(json.dumps(dict(result, **terminal_feedback(window), navigationQualified=False)))
         return 0
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, AttributeError, OverflowError) as exc:
-        print(json.dumps(dict(status="halted", reason=str(exc)[:200], STOP=True, automaticResume=False)))
+        print(json.dumps(dict(status="halted", reason=str(exc)[:200], **terminal_feedback(window))))
         return 2
 
 

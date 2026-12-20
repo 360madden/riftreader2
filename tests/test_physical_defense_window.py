@@ -353,7 +353,7 @@ class MonitorBoundaryTests(unittest.TestCase):
             self.w.monitor(24.)
         self.assertFalse(self.feed.commands)
 
-    def run_cli(self, *, late_attack=False, stale=False, expired=False, failed=False):
+    def run_cli(self, *, late_attack=False, stale=False, expired=False, failed=False, death=False):
         self.single_read(False)
         binding = self.w.root/"binding"
         binding.write_text(NONCE, encoding="ascii")
@@ -367,7 +367,9 @@ class MonitorBoundaryTests(unittest.TestCase):
             yield self.w
             # After monitor() returns, a final in-flight row can still be accepted.
             if late_attack:
-                self.feed.push(incoming=True)
+                self.feed.push(incoming=True, hp=93)
+            if death:
+                self.feed.push(hp=0, fatal=True)
             if failed:
                 self.feed.feed.final_error = stream.StreamError("close-failed")
             self.src.clock += .01
@@ -389,6 +391,10 @@ class MonitorBoundaryTests(unittest.TestCase):
         code, report = self.run_cli()
         self.assertEqual((code, report["action"], report["samples"]), (0, "watch", 4))
         self.assertFalse(report["hazardous"])
+        self.assertFalse(report["defenseActive"] or report["automaticResume"])
+        self.assertEqual(report["survival"]["lastObservedHealth"], 100)
+        self.assertIsNone(report["survival"]["lastObservedDead"])
+        self.assertIsNone(report["survival"]["incomingAfterReleaseBarrier"])
 
     def test_close_time_damage_revokes_success_without_another_command(self):
         code, report = self.run_cli(late_attack=True)
@@ -396,6 +402,18 @@ class MonitorBoundaryTests(unittest.TestCase):
         self.assertEqual(report["samples"], len(self.w.stream.records()))
         self.assertTrue(report["hazardous"] and report["STOP"])
         self.assertFalse(report["release"] or report["automaticResume"])
+        state = report["survival"]
+        self.assertEqual((state["lastObservedHealth"], state["incomingEvents"]), (93, 1))
+        self.assertTrue(state["healthLossObserved"])
+        self.assertFalse(state["strikeReleaseVerified"] or report["defenseActive"])
+
+    def test_queued_death_survives_a_failed_close(self):
+        code, report = self.run_cli(death=True)
+        self.assertEqual(code, 2)
+        self.assertTrue(report["survival"]["playerDeathSignal"])
+        self.assertEqual(report["survival"]["feedFailure"], "survival-stream-dead")
+        self.assertIsNone(report["survival"]["lastObservedHealth"])
+        self.assertFalse(report["defenseActive"] or report["automaticResume"])
 
     def test_stale_join_is_not_clean(self):
         code, report = self.run_cli(stale=True)
@@ -408,6 +426,9 @@ class MonitorBoundaryTests(unittest.TestCase):
     def test_failed_join_is_not_clean(self):
         code, report = self.run_cli(failed=True)
         self.assertEqual((code, report["reason"]), (2, "close-failed"))
+        self.assertEqual(report["survival"]["feedFailure"], "close-failed")
+        self.assertIsNone(report["survival"]["lastObservedHealth"])
+        self.assertIsNone(report["survival"]["playerDeathSignal"])
 
 
 if __name__ == "__main__":

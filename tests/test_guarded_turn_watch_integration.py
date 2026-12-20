@@ -194,6 +194,11 @@ class TurnWatchIntegrationTests(unittest.TestCase):
         self.assertEqual([r["receipt"]["reviewedInputTick"] for r in self.w.native.logs[-2:]], [300, 300])
         self.assertEqual((report["incoming"], report["preflights"]), (1, 1))
         self.assertTrue(report["strikeReleased"] and report["hitCandidate"] and report["ownerStopped"])
+        state = owner.terminal_feedback(self.w)["survival"]
+        self.assertTrue(state["strikeReleaseVerified"] and state["hitCandidate"])
+        self.assertEqual((state["candidateRecipients"], state["incomingEvents"]), (1, 1))
+        self.assertEqual(state["incomingAfterReleaseBarrier"], 0)
+        self.assertTrue(state["healthLossObserved"])
         self.assertFalse(report["automaticResume"] or report["movementAuthorized"])
         self.assertNotIn("motionFinish", report)
         self.dispatch.assert_called_once()
@@ -205,6 +210,9 @@ class TurnWatchIntegrationTests(unittest.TestCase):
         self.assertNotIn("motionFinish", doc)
         self.assertNotIn("strike", self.events)
         self.assertIsNone(self.w.release)
+        state = owner.terminal_feedback(self.w)["survival"]
+        self.assertFalse(state["strikeReleaseVerified"] or state["hitCandidate"])
+        self.assertIsNone(state["incomingAfterReleaseBarrier"])
         self.dispatch.assert_called_once()
         with self.assertRaisesRegex(owner.DefenseError, "expired-or-stopped-at-close"):
             self.w.check_closed()

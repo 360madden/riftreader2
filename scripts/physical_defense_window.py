@@ -571,6 +571,47 @@ class DefenseWindow:
         return summary
 
 
+def terminal_feedback(window):
+    """Summarize the joined sampler, including rows never consumed by the owner.
+
+    Never use this historical output to authorize input. Failure can occur
+    before a row is appended or during validation of an already appended row.
+    """
+    stream = getattr(window, "stream", None)
+    failure = stream.failure if stream is not None else None
+    if not isinstance(failure, str):
+        failure = None
+    rows = tuple(stream.records()) if stream is not None else ()
+    death = failure and failure.removesuffix("-stop-callback-failed") in (
+        "survival-stream-dead", "combat-watch-unlatched-player-death")
+    if not death:
+        death = any(r.report["dead"] is True or r.report["health"] == 0
+                    or r.report["counters"]["deathSequence"] or r.report["counters"]["deadSequence"]
+                    for r in rows)
+    valid = rows if not failure else ()
+    last = valid[-1].report if valid else {}
+    # A logged strike decision can be vetoed just before dispatch.
+    released = (stream is not None and window.release is not None
+                and any(d["action"] == "wait-hit" and d["reason"] == "strike-released" for d in window.log))
+    hit = window.hit if released and window.hit and window.hit["candidate"] else None
+    # Like the policy, exclude both in-flight reads and the first later
+    # baseline. No later delta is unknown, never a clean bill of health.
+    later = [r for r in valid if r.started_at > window.release][1:] if released else ()
+    if failure and not (failure.isascii() and failure.replace("-", "").isalnum()):
+        failure = "observation-failed"
+    state = dict(feedFailure=failure and failure[:180],
+                 lastObservedHealth=last.get("health"), lastObservedMaximum=last.get("healthMax"),
+                 lastObservedCombat=last.get("combat"), lastObservedDead=last.get("dead"),
+                 playerDeathSignal=True if death else last.get("dead"),
+                 nativeAlertObserved=getattr(getattr(window, "native", None), "alert", None) is True,
+                 incomingEvents=sum(r.report["incomingCount"] for r in valid) if valid else None,
+                 healthLossObserved=any("health-loss" in r.report["newEvents"] for r in valid) if valid else None,
+                 strikeReleaseVerified=released, hitCandidate=hit is not None,
+                 candidateRecipients=hit["recipientCount"] if hit is not None else None,
+                 incomingAfterReleaseBarrier=sum(r.report["incomingCount"] for r in later) if later else None)
+    return dict(STOP=True, automaticResume=False, defenseActive=False, survival=state)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, required=True, help="Pinned select_physical receipt")
@@ -601,6 +642,7 @@ def main(argv=None):
     if not args.capture and None in (args.session_file, args.unit_key, args.max_health,
                                      args.native_reader, args.output_dir):
         parser.error("Monitoring requires session file, unit key, max health, native reader and output directory")
+    controller = None
     try:
         _check(0 < args.seconds <= MAX_MONITOR, "invalid-duration")
         data = _load(args.target.absolute())
@@ -610,17 +652,19 @@ def main(argv=None):
             return 0
         session = args.session_file.read_text(encoding="ascii").strip()
         review = verified_review(args.review_dir.absolute(), target, args.reviewed_image_sha256)
-        with DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
-                           args.native_reader.absolute(), review, defend=args.defend,
-                           coverage_sha256=args.coverage_sha256, local_1182=args.local_identity_1182,
-                           compact=args.compact_coverage,
-                           packed=args.packed_coverage, **({"ring": True} if args.publisher_ring else {})) as controller:
-            result = controller.monitor(args.seconds)
+        controller = DefenseWindow(target, session, args.unit_key, args.max_health, args.output_dir.absolute(),
+                                   args.native_reader.absolute(), review, defend=args.defend,
+                                   coverage_sha256=args.coverage_sha256, local_1182=args.local_identity_1182,
+                                   compact=args.compact_coverage, packed=args.packed_coverage,
+                                   **({"ring": True} if args.publisher_ring else {}))
+        with controller as active:
+            controller = active
+            result = active.monitor(args.seconds)
         result = controller.closed_monitor_result(result)
-        print(json.dumps(dict(status="ended", **result, STOP=True, automaticResume=False)))
+        print(json.dumps(dict(status="ended", **result, **terminal_feedback(controller))))
         return 0 if result["action"] == "watch" and not result["hazardous"] else 3
     except (ValueError, OSError, RuntimeError, KeyError, AttributeError, TypeError, OverflowError) as exc:
-        print(json.dumps(dict(status="halted", reason=str(exc)[:180], STOP=True, automaticResume=False)))
+        print(json.dumps(dict(status="halted", reason=str(exc)[:180], **terminal_feedback(controller))))
         return 2
 
 

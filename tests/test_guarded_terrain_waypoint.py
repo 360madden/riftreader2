@@ -1,6 +1,7 @@
 """Offline checks of the bounded local waypoint wrapper."""
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
@@ -65,6 +66,13 @@ class GuardedTerrainTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["post_stage_watch_seconds"], 5)
             self.assertEqual(run.call_args.kwargs["post_arrival_watch_seconds"], 0)
             window.return_value.__enter__.return_value.check_closed.assert_called_once_with()
+            window.return_value.stream.failure = "combat-watch-unlatched-player-death"
+            window.return_value.__enter__.side_effect = guarded.DefenseError("expired-or-stopped")
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(guarded.main(armed), 2)
+            report = json.loads(output.getvalue())
+            self.assertTrue(report["survival"]["playerDeathSignal"])
+            self.assertFalse(report["defenseActive"] or report["automaticResume"])
 
     def test_lane_adjustment_only_changes_first_turn_and_rechecks_feedback(self):
         for lane, expected in [(None, 35), (100., 27)]:
