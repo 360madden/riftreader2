@@ -24,7 +24,7 @@ from scripts.waypoint_bridge_anchors import anchor_radii, approach_radii
 from scripts.waypoint_bridge_contact_calibration import FloorContact, MARGIN as CONTACT_MARGIN
 from scripts.waypoint_bridge_floor import strip_projection
 from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL
-from scripts.waypoint_deck_response import DeckResponse, DeckStep, RESERVE
+from scripts.waypoint_deck_response import DeckResponse, DeckStep, LIMIT_XYZ, RESERVE, ROUNDING_DISTANCE, ROUNDING_XYZ
 from scripts.waypoint_grade_pulse import slope_pulse_limit
 from scripts.waypoint_local_corridor import GUARD, RADIAL, MARGIN
 from scripts.waypoint_local_course import LATERAL, PADDING, LIMITS
@@ -500,6 +500,24 @@ def _response_lines(legs, strips):
     _require(start == len(legs), "incomplete deck sweep")
 
 
+def _rounded_obstacles(strips):
+    """A rounded point can lose at most the 3D rounding radius in distance."""
+    minimum = math.inf
+    for row in strips:
+        for x, z in (row["originXZ"], row["endXZ"]):
+            _require(abs(x)+WIDTH+PAD+REACH < LIMIT_XYZ[0] and abs(z)+WIDTH+PAD+REACH < LIMIT_XYZ[2],
+                     "strip outside Watch rounding range")
+        bounds = row["obstacles"]
+        gaps = (bounds["triangleGap"], bounds["minimumBoxGap"],
+                *(bounds[f"motion{n}"]["minimumGap"] for n in TRACKS))
+        for gap in gaps:
+            bound = math.nextafter(gap-ROUNDING_DISTANCE, -math.inf)
+            _require(math.isfinite(bound) and bound > MARGIN, "rounded bridge obstacle margin")
+            minimum = min(minimum, bound)
+    _require(math.isfinite(minimum), "missing bridge obstacle bounds")
+    return minimum
+
+
 def _resolve_deck(legs, strips, free_height):
     """Resolve only simulated proposals. All read errors are applied later."""
     _require(legs, "missing bridge course")
@@ -512,6 +530,8 @@ def _resolve_deck(legs, strips, free_height):
         paths.append(dict(strip=i, lateral=lateral, **response.verify(band)))
     summary = dict(deckFaces=len(deck), paths=paths, horizontalError=RADIAL, heightError=REFERENCE,
                    sweptHalfBand=response.half_band, shell=SHELL, constructionReserve=RESERVE,
+                   roundingXYZ=ROUNDING_XYZ, effectiveRadial=response.radial, effectiveHeightError=response.vertical,
+                   roundedObstacleGap=_rounded_obstacles(strips),
                    maximumRise=response.maximum_rise, evaluated=0, adjusted=0, largestRise=0.,
                    scope="Unilateral deck support on simulated feet before read errors. "
                          "The original unconstrained stress failures and live stop remain in force.")

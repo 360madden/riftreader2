@@ -4,11 +4,13 @@ import hashlib
 from io import StringIO
 import json
 from pathlib import Path
+import struct
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from scripts import waypoint_bridge_floor_trial as trial
+from scripts.verify_navigation_sweep import sweep
 
 
 ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
@@ -50,6 +52,8 @@ class TrialTests(unittest.TestCase):
                      "navigationQualified"):
             self.assertFalse(doc[name])
         self.assertEqual(doc["sources"], [trial.course.pins.MODEL, trial.course.pins.MESH])
+        self.assertEqual(doc["schema"], "rr2.stopped-support-test/2")
+        self.assertEqual(doc["roundingXYZ"], [2**-12, 2**-15, 2**-13])
         self.assertEqual(doc["terrainTrialShell"], doc["shell"])
         self.assertEqual(doc["supportFaces"], 930)
         self.assertGreater(doc["height_error"], .020327)
@@ -58,3 +62,13 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(sum(len(row["pointsXYZ"])-1 for row in doc["paths"]), 276)
         self.assertGreater(min(row["plannerGap"] for row in doc["checks"]), 9e-7)
         self.assertGreater(min(row["playerGap"] for row in doc["checks"]), .0026)
+        self.assertGreater(doc["roundedObstacleGap"], .53)
+        # Round the actual vertices too. Five of these nine paths lost
+        # strict planner separation with the unexpanded double-only model.
+        deck = trial.course._sources(ROOT)["deck"]
+        for path in doc["paths"]:
+            singles = [struct.unpack("<3f", struct.pack("<3f", *p)) for p in path["pointsXYZ"]]
+            check = sweep(singles, deck, horizontal_error=doc["radial"], height_error=doc["height_error"],
+                          tracking_error=doc["shell"], refine_disk=True)
+            self.assertTrue(check["positiveSeparationProved"])
+            self.assertGreater(check["approximateLowerBound"], .00003)

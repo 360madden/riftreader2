@@ -1,5 +1,6 @@
 """Unilateral floor response for the stopped Watch course only."""
 import math
+import struct
 import unittest
 
 from scripts.waypoint_bridge_transition import SHELL
@@ -89,3 +90,24 @@ class ResponseTests(unittest.TestCase):
             step.resolve([a, a])
         with self.assertRaises(ValueError):
             step.resolve([a, (.1, math.nan, 0.)])
+
+    def test_single_precision_rounding_after_resolution_preserves_both_budgets(self):
+        faces = floor(7220., 7228., 871.7, 872.86)
+        model = DeckResponse(faces, [.145001], reach=.551)
+        self.assertGreater(model.offset, .05727)
+        self.assertGreater(model.radial, .01)
+        self.assertLess(model.maximum_rise, .020327)
+        line = [(7221., 871.845, .1), (7226., 872.57, .2)]
+        band = model.envelope(line)
+        single = [struct.unpack("<3f", struct.pack("<3f", *p)) for p in band]
+        proof = model.verify(band)
+        direct = sweep(single, faces, horizontal_error=.01, height_error=model.half_band,
+                       tracking_error=SHELL)
+        self.assertTrue(direct["positiveSeparationProved"])
+        self.assertGreater(proof["plannerGap"], 0.)
+        self.assertLessEqual(proof["plannerGap"], direct["approximateLowerBound"])
+        for key, limit in enumerate((8192., 1024., 4096.)):
+            bad = list(band[0])
+            bad[key] = limit
+            with self.assertRaisesRegex(ValueError, "rounding"):
+                model.verify([bad, band[1]])

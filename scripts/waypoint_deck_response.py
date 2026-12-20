@@ -19,21 +19,29 @@ from scripts.waypoint_surface_profile import _point, profile
 RADIUS = .50
 RESERVE = .000001
 REACH = RADIUS + SHELL + RESERVE
+# Root XYZ is stored as binary32. In the Watch coordinate ranges these
+# are half ULPs, including negative values in the same exponent bins.
+LIMIT_XYZ = (8192., 1024., 4096.)
+ROUNDING_XYZ = tuple(value * 2**-25 for value in LIMIT_XYZ)
+ROUNDING_XZ = math.hypot(ROUNDING_XYZ[0], ROUNDING_XYZ[2])
+ROUNDING_DISTANCE = math.hypot(*ROUNDING_XYZ)
 
 
 class DeckResponse:
     """Project low proposals onto a continuous, conservative contact surface.
 
     Let h be the raw upper floor and m its maximum slope. A deck point a
-    horizontal distance d from a possible spine is at most h + m*(d+RADIAL)
+    horizontal distance d from a possible spine is at most h + m*(d+radial)
     high. The maximum of m*d + sqrt(REACH²-d²) is REACH*hypot(1,m).
     The same inequality holds for any plane above all deck vertices. Use
     the lower of these bounds, so the deck releases the feet on either bank.
     The smaller measured cap requires no greater lift, since the required
-    height increases with radius. Both capsules get independent sweeps.
+    height increases with radius. Include binary32 rounding after resolution
+    in addition to both original errors. Both capsules get independent sweeps.
     """
     def __init__(self, deck, slopes, *, reach):
-        if (not deck or not slopes or type(reach) not in (float, int) or not REACH+GUARD <= reach <= 1
+        if (not deck or not slopes or type(reach) not in (float, int)
+                or not REACH+ROUNDING_XZ+GUARD <= reach <= 1
                 or any(type(s) not in (float, int) or not 0 <= s < 1/math.sqrt(3) for s in slopes)):
             raise ValueError("invalid deck support coverage")
         for face in deck:
@@ -45,9 +53,11 @@ class DeckResponse:
         self.slope = m = max(slopes)
         self.low = OFFSET - REFERENCE - m*RADIAL - GUARD
         self.half_band = .25*(math.hypot(1., m)-1) + REFERENCE + m*RADIAL + GUARD
+        self.radial = math.nextafter(RADIAL+ROUNDING_XZ, math.inf)
+        self.vertical = math.nextafter(self.half_band+ROUNDING_XYZ[1], math.inf)
 
         def offset(g):
-            return REACH*math.hypot(1., g) + abs(g)*RADIAL - RADIUS
+            return REACH*math.hypot(1., g) + abs(g)*self.radial + ROUNDING_XYZ[1] - RADIUS
 
         self.offset = offset(m)
         self.maximum_rise = self.offset - self.low
@@ -95,8 +105,10 @@ class DeckResponse:
         return path
 
     def verify(self, path, *, all_floors=None):
+        if any(abs(v) >= limit for p in path for v, limit in zip(p, LIMIT_XYZ, strict=True)):
+            raise ValueError("path outside Watch rounding range")
         faces = self.deck if all_floors is None else all_floors
-        errors = dict(horizontal_error=RADIAL, height_error=self.half_band, tracking_error=SHELL, refine_disk=True)
+        errors = dict(horizontal_error=self.radial, height_error=self.vertical, tracking_error=SHELL, refine_disk=True)
         planner = sweep(path, faces, **errors)
         player = player_support_sweep(path, faces, **errors)
         if not (planner["positiveSeparationProved"] and player["positiveSeparationProved"]):
@@ -127,7 +139,7 @@ class DeckStep:
         # Keep a full unit around every chord. For omitted faces one
         # horizontal coordinate alone clears both capsules and the disk.
         deck = nearby(self.deck, 1.)
-        far = 1.-RADIAL-SHELL-GUARD
+        far = 1.-self.model.radial-SHELL-GUARD
         if not deck:
             return points, dict(segments=len(points)-1, rise=0., plannerGap=far-.5, playerGap=far-.25)
         floor = nearby(self.floor, GUARD)

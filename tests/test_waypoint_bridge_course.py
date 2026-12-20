@@ -391,6 +391,19 @@ class ResponseTests(unittest.TestCase):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_rounding_must_also_clear_every_static_and_moving_obstacle(self):
+        bounds = dict(triangleGap=1., minimumBoxGap=.8,
+                      **{f"motion{n}": dict(minimumGap=.65) for n in course.TRACKS})
+        row = dict(originXZ=(7222., 3050.), endXZ=(7234., 3051.), obstacles=bounds)
+        self.assertAlmostEqual(course._rounded_obstacles([row]), .65-.000274658203125)
+        for target, key in [(bounds, "triangleGap"), (bounds, "minimumBoxGap"),
+                            (bounds["motion367"], "minimumGap")]:
+            with self.subTest(key=key), patch.dict(target, {key: .30027}), self.assertRaisesRegex(
+                    ValueError, "rounded bridge obstacle"):
+                course._rounded_obstacles([row])
+        with self.assertRaisesRegex(ValueError, "rounding range"):
+            course._rounded_obstacles([dict(row, endXZ=(8191., 3050.))])
+
     def test_possible_shell_contact_never_erases_raw_overlap(self):
         for radius in (.25, .5):
             bounds = course.contact_bounds(.146, radius)

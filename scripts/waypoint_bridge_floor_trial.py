@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 from scripts import waypoint_bridge_course as course
+from scripts.waypoint_deck_response import ROUNDING_XYZ
 
 
 def review(root, motion_root):
@@ -31,12 +32,13 @@ def review(root, motion_root):
         checks.append(response.verify(band, all_floors=floors))
         paths.append(dict(startXZ=strips[i]["originXZ"], endXZ=strips[i]["endXZ"],
                           lateral=lateral, pointsXYZ=band))
-    return dict(host="LEGION", schema="rr2.stopped-support-test/1", **course.LIMITS,
+    return dict(host="LEGION", schema="rr2.stopped-support-test/2", **course.LIMITS,
                 sources=[course.pins.MODEL, course.pins.MESH], supportFaces=len(floors),
                 contactResponseVerified=False, maxSlope=response.slope, maxRise=response.maximum_rise,
-                radial=course.RADIAL, height_error=response.half_band, shell=course.SHELL,
+                radial=course.RADIAL, height_error=response.half_band, roundingXYZ=ROUNDING_XYZ, shell=course.SHELL,
                 terrainTrialShell=course.SHELL, obstacleShell=course.OBSTACLE_SHELL,
-                obstacleMargin=course.MARGIN, paths=paths, checks=checks)
+                obstacleMargin=course.MARGIN, roundedObstacleGap=course._rounded_obstacles(strips),
+                paths=paths, checks=checks)
 
 
 def main(argv=None):
