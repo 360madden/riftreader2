@@ -1,5 +1,5 @@
 """Offline checks of the bounded local waypoint wrapper."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -18,7 +18,8 @@ def pose(x=0, z=0, heading=0, delay=0, source="position-b"):
 
 
 class GuardedTerrainTests(unittest.TestCase):
-    def test_publisher_ring_only_changes_requested_survival_source(self):
+    @contextmanager
+    def cli(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         session = root/"binding"
         session.write_text("test", encoding="ascii")
@@ -34,7 +35,13 @@ class GuardedTerrainTests(unittest.TestCase):
                 patch.object(guarded.physical_rift, "_native_reader_path", return_value=root/"reader"), \
                 patch.object(guarded, "DefenseWindow") as window, \
                 patch.object(guarded, "run_stage", return_value={}) as run, redirect_stdout(StringIO()):
-            window.return_value.__enter__.return_value.stream.hazardous = False
+            active = window.return_value.__enter__.return_value
+            active.stream.hazardous = False
+            active.stop.movement_file.exists.return_value = False
+            yield args, window, run, active
+
+    def test_publisher_ring_only_changes_requested_survival_source(self):
+        with self.cli() as (args, window, run, active):
             self.assertEqual(guarded.main(args), 0)
             defaults = window.call_args.kwargs
             self.assertNotIn("ring", defaults)
@@ -65,11 +72,31 @@ class GuardedTerrainTests(unittest.TestCase):
             self.assertEqual(guarded.main([*armed, stage, "5"]), 0)
             self.assertEqual(run.call_args.kwargs["post_stage_watch_seconds"], 5)
             self.assertEqual(run.call_args.kwargs["post_arrival_watch_seconds"], 0)
-            window.return_value.__enter__.return_value.check_closed.assert_called_once_with()
+            self.assertEqual(active.check_closed.call_count, 4)
+
+    def test_unwatched_stage_cannot_succeed_after_a_late_stop(self):
+        with self.cli() as (args, _, run, active):
+            armed = [*args, "--execute", "--defend"]
+            # Revocation can arrive while the child and sampler are
+            # joining, even without a post-arrival watch.
+            run.return_value = dict(status="arrived")
+            active.check_closed.side_effect = guarded.DefenseError("expired-or-stopped-at-close")
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(guarded.main(armed), 2)
+            self.assertEqual(json.loads(output.getvalue())["reason"], "expired-or-stopped-at-close")
+            active.check_closed.side_effect = None
+            active.stop.movement_file.exists.return_value = True
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(guarded.main(armed), 2)
+            self.assertEqual(json.loads(output.getvalue())["reason"], "post-action-hazard")
+
+    def test_enter_failure_exposes_unlatched_player_death(self):
+        with self.cli() as (args, window, run, _):
             window.return_value.stream.failure = "combat-watch-unlatched-player-death"
             window.return_value.__enter__.side_effect = guarded.DefenseError("expired-or-stopped")
             with redirect_stdout(StringIO()) as output:
-                self.assertEqual(guarded.main(armed), 2)
+                self.assertEqual(guarded.main([*args, "--execute", "--defend"]), 2)
+            run.assert_not_called()
             report = json.loads(output.getvalue())
             self.assertTrue(report["survival"]["playerDeathSignal"])
             self.assertFalse(report["defenseActive"] or report["automaticResume"])

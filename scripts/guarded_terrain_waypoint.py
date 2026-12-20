@@ -636,9 +636,10 @@ def main(argv=None):
                                watch_reacquire=args.watch_reacquire,
                                post_arrival_watch_seconds=args.post_arrival_watch_seconds,
                                post_stage_watch_seconds=args.post_stage_watch_seconds)
-        if "postArrivalWatchSeconds" in result or "postTurnWatchSeconds" in result:
-            window.check_closed()
-        _check(not window.stream.hazardous, "post-action-hazard")
+        # STOP or a native motion veto can arrive during shutdown, also on
+        # a plain walk, a turn without a watch, or a read-only preflight.
+        window.check_closed()
+        _check(not window.stream.hazardous and not window.stop.movement_file.exists(), "post-action-hazard")
         print(json.dumps(dict(result, **terminal_feedback(window), navigationQualified=False)))
         return 0
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, AttributeError, OverflowError) as exc:
