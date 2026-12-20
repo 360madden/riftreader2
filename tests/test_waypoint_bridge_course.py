@@ -245,6 +245,30 @@ class MotionTests(unittest.TestCase):
 
 
 class ResponseTests(unittest.TestCase):
+    def test_turn_preview_compares_approach_only_and_saves_changed_requests(self):
+        case = course.replay.CASES[0]
+        evidence = {("w", True): ((150, 8., 6., 0.),)}
+        seen = []
+
+        def simulate(legs, heading, trial, *, foot_height, **options):
+            seen.append((options.get("turn_preview"), options.get("turn_audit")))
+            preview = dict(changes=[{"leg": 3}] if options.get("turn_preview") else [], reversalLegs=[])
+            return dict(name=trial.name, completed=1, turns=[], maximumPulses=4, stopReason=None,
+                        stoppedLeg=None, stoppedStage=None, maxima={}, turnPulses=0, turnPreview=preview)
+
+        with patch.object(course, "_interruption_check", return_value=({}, object())), \
+                patch.object(course.replay, "approach_trial", side_effect=simulate):
+            for groups in (None, evidence):
+                baseline = course._results([None], 90., [case], west_bypass=True, turn_groups=groups)
+                cycles = course._west_responses(ROOT, [None], 90., None, groups=evidence,
+                                                west_bypass=True, turn_groups=groups)
+                for row in baseline+cycles["results"]:
+                    self.assertEqual(row["turnPreview"]["changes"], [{"leg": 3}] if groups else [])
+        self.assertEqual(seen, [(None, True)]*4 + [(evidence, None)]*4)
+        for bad in (True, 1):
+            with patch.object(course, "prepare", side_effect=AssertionError), self.assertRaises(ValueError):
+                course.review(ROOT, turn_preview=bad)
+
     def test_stopped_bridge_reserve_keeps_both_observers_and_compares_the_same_trials(self):
         from unittest.mock import Mock
         west, deck = Mock(), Mock()
