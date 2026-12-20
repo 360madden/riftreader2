@@ -234,6 +234,112 @@ class CourseReplayTests(unittest.TestCase):
                 self.assertEqual(hold == 150, count == 1)
                 self.assertLessEqual(result["legs"][0]["actualError"], .27)
 
+    def _bridge_leg(self, cap):
+        start, goal, guard = self.legs[0]
+        guard.forward_limit = cap
+        guard.split_long_turns = True
+        guard.model = dict(schema="rr2.simulated-bridge-strip/1", bearing=0., **replay.LIMITS)
+        return start, goal, guard
+
+    def test_bridge_reserve_only_shortens_a_full_step_outside_nominal_arrival(self):
+        for cap, distance, expected in ((125, 1.1, 104), (140, 1.25, 126), (140, 1.05, None), (125, .5, None)):
+            _, goal, g = self._bridge_leg(cap)
+            args = [(g.goal(g.length-distance), goal, g)], 0., replay.Stress("bridge")
+            with self.subTest(cap=cap, distance=distance):
+                baseline = replay.approach_trial(*args, reacquire=True)
+                self.assertNotIn("bridgeReserve", baseline)
+                with patch.object(g, "predict", wraps=g.predict) as predict:
+                    result = replay.approach_trial(*args, reacquire=True, bridge_reserve=True)
+                self.assertIsNone(result["stopReason"])
+                stats = result.pop("bridgeReserve")
+                if expected is None:
+                    self.assertEqual(stats, dict(pulses=0, holdsMs={}))
+                    self.assertEqual(result, baseline)
+                else:
+                    self.assertEqual(predict.call_args_list[0].args[2].hold_ms, expected)
+                    self.assertEqual(stats, dict(pulses=1, holdsMs={str(expected): 1}))
+
+    def test_bridge_reserve_never_spends_a_sixth_stage_slot(self):
+        for bearing, keys, shortened in ((0., "wwww", 1), (16.25, "ddwww", 0)):
+            holds = []
+
+            def response(key, ms):
+                if key == "d":
+                    return -.12, 0., 0.
+                holds.append(ms)
+                return (5.2, 0., 0.) if len(holds) <= 2 else (6.5, 12., 0.)
+
+            result = replay.approach_trial([self._bridge_leg(125)], bearing, replay.Stress("turns"),
+                                           responses=response, reacquire=True, bridge_reserve=True)
+            self.assertEqual(result["keys"], keys)
+            self.assertIsNone(result["stopReason"])
+            self.assertEqual(result["bridgeReserve"]["pulses"], shortened)
+            self.assertEqual(holds[2], 104 if shortened else 125)
+            self.assertLessEqual(result["maximumPulses"], 5)
+
+    def test_bridge_reserve_requires_stopped_simulation_and_restores_on_observer_exception(self):
+        args = self.legs[:1], 0., replay.Stress("bridge")
+        with self.assertRaisesRegex(ValueError, "no simulated bridge"):
+            replay.approach_trial(*args, reacquire=True, bridge_reserve=True)
+        _, _, g = self._bridge_leg(125)
+        for key, value in (("STOP", False), ("executionEligible", True), ("inputSent", True)):
+            with patch.dict(g.model, {key: value}), self.assertRaisesRegex(ValueError, "stopped bridge"):
+                replay.approach_trial(*args, reacquire=True, bridge_reserve=True)
+        for paired, opt in ((False, True), (True, 1)):
+            with self.assertRaisesRegex(ValueError, "bridge reserve choice"):
+                replay.approach_trial(*args, reacquire=paired, bridge_reserve=opt)
+
+        original, clock = replay.wp._watch_forward_limit, replay.wp.time
+
+        def interrupt(*_):
+            raise RuntimeError("observer failed")
+
+        with self.assertRaisesRegex(RuntimeError, "observer failed"):
+            replay.approach_trial(*args, reacquire=True, bridge_reserve=True, on_release=interrupt)
+        self.assertIs(replay.wp._watch_forward_limit, original)
+        self.assertIs(replay.wp.time, clock)
+
+    def test_bridge_interruptions_require_one_lane_and_a_finished_approach_at_anchors(self):
+        from copy import copy
+
+        def point(z):
+            return replay.Position(0., 0., z)
+
+        _, _, template = self._bridge_leg(125)
+        legs = []
+        for i in range(48):
+            g = copy(template)
+            g.origin, g.length = point(i*2.5), 2.5
+            g.check = lambda p: None
+            legs.append((g.origin, point((i+1)*2.5), g))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            replay.bridge_interruption_check(legs[:-1])
+        with patch.object(legs[3][2], "length", 2.6), self.assertRaisesRegex(ValueError, "mismatched"):
+            replay.bridge_interruption_check(legs)
+        report, observe = replay.bridge_interruption_check(legs)
+
+        def release(i, z, *, error=0., bearing=0.):
+            pose = replay.wp.Snapshot(point(z+error), bearing, 1., "simulation")
+            observe(legs[i][2], point(z), pose)
+
+        observe(object(), None, None)  # West releases belong to a separate observer.
+        release(0, 1.25, bearing=90.)
+        release(0, 2.45, error=.005)
+        release(0, 2.22)  # Inside the .29 anchor, outside the .27 approach disk.
+        release(0, 2.2)
+        release(0, 2.186, error=.005)  # Only one reading touches the anchor.
+        release(0, .2)  # Physical Watch fence.
+        release(47, 119.95)
+        self.assertEqual((report["bridgeReleases"], report["withheld"], report["beforeArrival"]), (7, 4, 1))
+        self.assertEqual((report["anchor"], report["interior"], report["endStops"]), (1, 1, 1))
+        self.assertEqual((report["face"], report["walk"]), (1, 1))
+        self.assertTrue(report["STOP"] and not report["automaticResume"] and not report["executionEligible"])
+        with patch.object(legs[1][2], "check", side_effect=ValueError("unresolved terrain")):
+            release(0, 2.45)
+        self.assertEqual((report["withheld"], report["walk"]), (5, 1))
+        with self.assertRaisesRegex(ValueError, "skip or repeat"):
+            release(0, 7.5)
+
     def test_foot_height_applies_to_every_true_pose_and_keeps_original_goals(self):
         for _, _, guard in self.legs:
             guard.forward_limit = 150

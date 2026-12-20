@@ -8,6 +8,9 @@ They give neither absolute motion bounds nor permission to follow a course.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from contextlib import nullcontext
+from copy import copy
 from dataclasses import astuple, dataclass
 from functools import lru_cache
 import json
@@ -21,8 +24,9 @@ if __package__ in (None, ""):
 
 from scripts import waypoint_turn_sweep as sim
 from scripts.movement_controller import MovementError, MovementHalted, Position, planar_distance
+from scripts.waypoint_grade_pulse import EXCESS_MS, SPEED_PER_MS
 from scripts.waypoint_heading import approach_plan, heading_error
-from scripts.waypoint_local_course import LIMITS, LATERAL, PADDING, _heading
+from scripts.waypoint_local_course import ARRIVAL, LIMITS, LATERAL, PADDING, RADIAL, _heading
 from scripts.waypoint_navigation_candidate import _read_document, MAX_CANDIDATE_BYTES
 from scripts.waypoint_terrain_feedback import TerrainFeedback
 
@@ -231,6 +235,101 @@ class CourseModel(sim.LaneModel):
                     turnPulses=row["turnPulses"], endpointXYZ=astuple(self.point(self.x, self.z)))
 
 
+def _simulated_bridge(guard):
+    model = guard.model
+    if model.get("schema") != "rr2.simulated-bridge-strip/1":
+        return False
+    _require(all(model.get(k) is v for k, v in LIMITS.items())
+             and type(guard.forward_limit) is int and guard.forward_limit in (125, 140),
+             "invalid stopped bridge strip")
+    return True
+
+
+def bridge_interruption_check(legs):
+    """Observe releases on the simulated bridge suffix. Never select a live checkpoint."""
+    bridge = legs[-48:]
+    _require(len(bridge) == 48 and all(_simulated_bridge(g) for _, _, g in bridge)
+             and not any(_simulated_bridge(g) for _, _, g in legs[:-48])
+             and all(a[1] == b[0] for a, b in zip(legs, legs[1:])), "incomplete simulated bridge")
+    indices = {g: i for i, (_, _, g) in enumerate(bridge)}
+    _require(len(indices) == 48, "duplicate simulated bridge guide")
+    stations = [a for a, _, _ in bridge] + [bridge[-1][1]]
+    for a, b, g in bridge:
+        _require(g.origin == a and g.length > 0 and abs(g.length-planar_distance(a, b)) < 1e-8
+                 and math.hypot(b.x-a.x-g.s*g.length, b.z-a.z-g.c*g.length) < 1e-8,
+                 "mismatched simulated bridge guide")
+    report = dict(bridgeReleases=0, anchor=0, interior=0, withheld=0, endStops=0,
+                  face=0, walk=0, beforeArrival=0, **LIMITS, automaticResume=False,
+                  scope="Hypothetical fresh reviews on the bridge simulation only. "
+                        "Withheld includes matches before approach arrival. No physical restart.")
+    outer = ARRIVAL + RADIAL
+    approach = ARRIVAL - sim.BOUNDS.horizontal_error - sim.BOUNDS.approach_reserve
+
+    @lru_cache(maxsize=32768)
+    def locate(x, z):
+        near = [k for k, p in enumerate(stations) if math.hypot(p.x-x, p.z-z) <= outer]
+        if len(near) > 1 or near == [0]:
+            return None  # The Watch fence is never a bridge restart.
+        touched = []
+        for k, (a, _, g) in enumerate(bridge):
+            dx, dz = x-a.x, z-a.z
+            along, side = g.s*dx+g.c*dz, g.c*dx-g.s*dz
+            if 0 <= along <= g.length and abs(side) <= outer:
+                touched.append((k, min(along, g.length-along), abs(side)))
+        if near:
+            k = near[0]
+            p = stations[k]
+            if any(j not in (k-1, k) for j, _, _ in touched):
+                return None
+            if k == len(bridge):
+                return "endStops", k
+            if math.hypot(p.x-x, p.z-z)+RADIAL <= ARRIVAL:
+                return "anchor", k
+        elif len(touched) == 1:
+            k, clearance, side = touched[0]
+            if clearance > outer and side+RADIAL <= ARRIVAL:
+                return "interior", k
+        return None
+
+    def observe(guard, actual, pose):
+        if guard not in indices:
+            return
+        report["bridgeReleases"] += 1
+        i = indices[guard]
+        obs = pose.position
+        other = Position(2*actual.x-obs.x, 2*actual.y-obs.y, 2*actual.z-obs.z)
+        points = obs, actual, other
+        found = [locate(p.x, p.z) for p in points]
+        next_kind = "endStops" if i+1 == len(bridge) else "anchor"
+        _require(all(v in (None, ("interior", i), (next_kind, i+1)) for v in found),
+                 "bridge reentry would skip or repeat a guide")
+        if None in found or len(set(found)) != 1:
+            report["withheld"] += 1
+            return
+        kind, j = found[0]
+        # The same observation goes to record_feedback. A .29 anchor match
+        # alone must not advance a stage still outside the .27 approach disk.
+        if j != i and planar_distance(obs, bridge[i][1]) > approach:
+            report["beforeArrival"] += 1
+            report["withheld"] += 1
+            return
+        _, target, selected = bridge[min(j, len(bridge)-1)]
+        try:
+            for p in points:
+                _require(wp.spatial_distance(obs, p) <= .02, "inconsistent bridge readings")
+                selected.check(p)
+            if kind != "endStops":
+                plan = approach_plan(obs, pose.bearing, target, sim.TURN_SEEDS,
+                                     forward_limit=selected.forward_limit, split_long_turns=True)
+                report[plan["action"]] += 1
+        except ValueError:
+            report["withheld"] += 1
+            return
+        report[kind] += 1
+
+    return report, observe
+
+
 class _ApproachModel(CourseModel):
     def __init__(self, origin, heading, stress, *, foot_height=None, responses=None, on_release=None, reacquire=False):
         super().__init__(origin, heading, stress)
@@ -239,6 +338,35 @@ class _ApproachModel(CourseModel):
         self.on_release = on_release
         self.reacquire = reacquire
         self.maximum_pulses = 0
+        self.reserve_holds = Counter()
+        self.reserve_ms = None
+
+    def bridge_limit(self, controller, position, lane, maximum):
+        """Test a shorter penultimate W while two stage slots remain."""
+        _require(wp.time is self.clock and self.stage == "leg" and self.reacquire
+                 and position is self.latest.position and lane == self.guard.model["bearing"]
+                 and maximum == self.forward_limit and _simulated_bridge(self.guard),
+                 "unexpected bridge simulation context")
+        self.reserve_ms = None
+        if len(self.keys)-self.initial >= 4 or controller.action_count >= 3:
+            return maximum
+        remaining = ((controller.goal.x-position.x)*self.guard.s
+                     + (controller.goal.z-position.z)*self.guard.c)
+        # Use the historical W envelope only to shorten the proposal. Leave
+        # room for the .31 lane boundary plus two opposing .01 read errors.
+        cap = math.ceil((remaining - (ARRIVAL+3*RADIAL)) / SPEED_PER_MS - EXCESS_MS) - 1
+        if not 80 <= cap < maximum:  # The historical W stress envelope starts at 80 ms.
+            return maximum
+        # Ask the ordinary controller without consuming its action or budget.
+        # The actual decision still checks elapsed time and all other limits.
+        preview = copy(controller)
+        preview.maximum_pulse_ms = maximum
+        action = preview.decide(position, 0.)
+        if (action is None or action.hold_ms != maximum
+                or action.predicted_distance_after <= controller.approach_tolerance):
+            return maximum
+        self.reserve_ms = cap
+        return cap
 
     def response(self, key, hold):
         if self.responses is None:
@@ -272,9 +400,13 @@ class _ApproachModel(CourseModel):
             _require(action.hold_ms <= self.forward_limit, "forward grade cap")
         elif self.stage == "leg":
             _require(self.forward_limit > 100, "separate turn required at grade")
+        before = len(self.keys)
         try:
             return super().pulse(action, focus=focus)
         finally:
+            if len(self.keys) > before and action.key == "w" and self.reserve_ms == action.hold_ms:
+                self.reserve_holds[str(action.hold_ms)] += 1
+            self.reserve_ms = None
             # Count the pulse even when its subsequent feedback fails.
             self.maximum_pulses = max(self.maximum_pulses, len(self.keys)-self.initial)
 
@@ -308,7 +440,8 @@ class _ApproachModel(CourseModel):
             turns.append(dict(leg=index, target=target, pulses=budget.pulses))
 
 
-def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, on_release=None, reacquire=False):
+def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, on_release=None,
+                   reacquire=False, bridge_reserve=False):
     """Simulate supplied guarded legs once, with no return or automatic recovery.
 
     The caller supplies a checked guard and explicit grade-derived forward_limit
@@ -320,6 +453,7 @@ def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, o
     each simulated W release. Its return value never directs the controller.
     reacquire uses the two entry headings from a fresh review. The caller
     must verify the starting checkpoint or interior before simulating.
+    bridge_reserve tests shorter full-cap requests only on simulated bridge strips.
     The original goal and guard still evaluate all observed positions and traces.
     """
     _require(bool(legs) and all(a[1] == b[0] for a, b in zip(legs, legs[1:])), "broken course")
@@ -328,6 +462,9 @@ def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, o
     _require(responses is None or (callable(responses) and not stress.cycle_d), "invalid pulse responses")
     _require(on_release is None or callable(on_release), "invalid release observer")
     _require(type(reacquire) is bool, "invalid reentry choice")
+    _require(type(bridge_reserve) is bool and (not bridge_reserve or reacquire), "invalid bridge reserve choice")
+    eligible = {g for _, _, g in legs if _simulated_bridge(g)} if bridge_reserve else set()
+    _require(not bridge_reserve or eligible, "no simulated bridge for reserve")
     stops, turns = [], []
     reason = None
     with patch.object(wp, "time", sim.Clock()):
@@ -336,12 +473,18 @@ def approach_trial(legs, heading, stress, *, foot_height=None, responses=None, o
         for index, (origin, goal, guard) in enumerate(legs, 1):
             model.guard = guard
             try:
-                stops.append(model.approach(origin, goal, index, turns))
+                choice = (patch.object(wp, "_watch_forward_limit", model.bridge_limit)
+                          if bridge_reserve and guard in eligible else nullcontext())
+                with choice:
+                    stops.append(model.approach(origin, goal, index, turns))
             except (wp.WaypointError, MovementHalted, MovementError, ValueError) as exc:
                 reason = str(exc) or type(exc).__name__
                 break
         keys = "".join(model.keys)
-        return dict(name=stress.name, completed=len(stops), legs=stops, turns=turns,
+        extra = {}
+        if bridge_reserve:
+            extra["bridgeReserve"] = dict(pulses=sum(model.reserve_holds.values()), holdsMs=dict(model.reserve_holds))
+        return dict(name=stress.name, completed=len(stops), legs=stops, turns=turns, **extra,
                     stopReason=reason, stoppedLeg=index if reason else None,
                     stoppedStage=model.stage if reason else None, keys=keys,
                     maximumPulses=model.maximum_pulses, turnPulses=keys.count("a")+keys.count("d"),
