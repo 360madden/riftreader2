@@ -21,6 +21,7 @@ from scripts.waypoint_heading import heading_error
 
 
 ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
+TRACKS = course.seam.ARCHIVE/"post-update-20261219-legion/bridge-assets-01"
 
 
 def aim(start, goal, dx=0., dz=0.):
@@ -41,7 +42,7 @@ class RetainedTests(unittest.TestCase):
         guard.sample = lru_cache(maxsize=4096)(guard.sample)
         return origin, goal, guard
 
-    def _walk(self, start, goal, guard, height, bearing, case):
+    def _walk(self, start, goal, guard, height, bearing, case, *, bridge_review=None):
         # Turns leave XZ fixed. The alternating preflight and run_leg reads use
         # opposite offsets, so we can check both aims without the controller's choice.
         dx, dz = (0., .01) if case.z_axis else (.01, 0.)
@@ -57,10 +58,13 @@ class RetainedTests(unittest.TestCase):
             before = observed.bearing-case.yaw-.2*phase
             for target in targets:
                 self.assertLessEqual(abs(heading_error(target, before)), 4.)
+            if bridge_review is not None:
+                bridge_review(lane, actual, observed)
             releases.append(observed.acquired)
 
         result = course.replay.approach_trial([(start, goal, guard)], bearing, case, foot_height=height,
-                                              on_release=check_release, reacquire=True)
+                                              on_release=check_release, reacquire=True,
+                                              bridge_reserve=bridge_review is not None)
         self.assertTrue(result["STOP"] and result["simulationOnly"])
         self.assertFalse(result["inputSent"] or result["executionEligible"] or result["worldCollisionVerified"])
         self.assertIsNone(result["stopReason"])
@@ -101,6 +105,45 @@ class RetainedTests(unittest.TestCase):
                                         cp.reacquire(rows, end)
                                     stops += 1
         self.assertEqual((poses, anchors, stops), (324, 15120, 432))
+
+    @unittest.skipUnless((ROOT/course.player.OWNER/"report.json").is_file() and
+                         all(p.is_file() for p in course._motion_paths(TRACKS, None, None).values()),
+                         "retained LEGION capsule or bridge tracks unavailable")
+    def test_simulated_bridge_interiors_keep_both_headings_and_stop_at_the_far_end(self):
+        # Separate from the physical checkpoint inventory, which still ends at TIP.
+        legs, strips = course.prepare(ROOT, detour=True, motion_root=TRACKS)
+        height, model = course._resolve_deck(ROOT, legs, strips, course._tangent_feedback(0.),
+                                             finite=True, stress_banks=True, held_drift=True)
+        initial, admit = course.replay.bridge_interruption_check(legs)
+        releases, review = course.replay.bridge_interruption_check(legs)
+        cases = [replace(case, phase=case.phase*.45) for case in course.replay.CASES]
+        for i, (origin, goal, guard) in enumerate(legs, 1):
+            for along in (.32, guard.length/2, guard.length-.32):
+                for side in (-.28, 0., .28):
+                    x = origin.x+guard.s*along+guard.c*side
+                    z = origin.z+guard.c*along-guard.s*side
+                    start = Position(x, height(guard, x, z), z)
+                    for offset in (0, 90, -90, 180):
+                        bearing = heading_error(aim(start, goal)+offset, 0)
+                        for case in cases:
+                            with self.subTest(leg=i, along=along, side=side, offset=offset, case=case.name):
+                                dx, dz = (0., .01) if case.z_axis else (.01, 0.)
+                                phase = case.phase
+                                point = Position(x+phase*dx, start.y+case.y_bias*phase, z+phase*dz)
+                                pose = course.replay.wp.Snapshot(point, heading_error(bearing+.1*phase, 0),
+                                                                 0., "offline")
+                                prior = initial["interior"]
+                                admit(guard, start, pose)
+                                self.assertEqual(initial["interior"], prior+1)
+                                kind = "endStops" if i == len(legs) else "anchor"
+                                prior = releases[kind]
+                                end = self._walk(start, goal, guard, height, bearing, case, bridge_review=review)
+                                self.assertLessEqual(course.planar_distance(end, goal), .30)
+                                self.assertEqual(releases[kind], prior+1)
+        self.assertEqual(initial["interior"], 20736)
+        self.assertEqual((releases["anchor"], releases["endStops"], releases["withheld"]), (20304, 432, 0))
+        self.assertEqual(releases["bridgeReleases"], model["stepSweeps"]["verifiedSteps"])
+        self.assertTrue(releases["STOP"] and not releases["automaticResume"] and not releases["inputSent"])
 
     def test_bypass_bends_from_the_edge_of_the_previous_arrival(self):
         rows = cp.checkpoints(ROOT, west_bypass=True)
