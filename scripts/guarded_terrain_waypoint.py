@@ -183,6 +183,31 @@ class MotionGate:
         _check(0 <= time.monotonic()-pose.acquired < 2 and w.remaining() >= 3.5,
                "pose-or-review-expired")
         self.pulses += 1
+        try:
+            completed, tick, withheld, drift, sent = self._deliver(
+                dispatch, cmd, action, pose, frame["sequence"], selected_at, before, expected)
+        except BaseException:
+            # A caller may catch the error before the owner exits. Neither
+            # motion nor defense may reuse an uncertain key or handoff.
+            w.stop.set()
+            raise
+        if withheld:
+            self.interrupted = True
+            w.monitor(6.)
+            if drift:
+                raise wp.Stopped("Player moved before key-down. Travel remains stopped.")
+            raise wp.Stopped("Player left idle before movement. Travel remains stopped.")
+        w.native.tick = tick
+        self.check()
+        if sent:
+            if action.key == "w":
+                self.walk_releases += 1
+            else:
+                self.turn_releases += 1
+        return completed
+
+    def _deliver(self, dispatch, cmd, action, pose, sequence, selected_at, before, expected):
+        w = self.window
         task = self.pool.submit(dispatch, cmd, action)
         # No unrelated input or attack until this pulse has a verified release.
         fault = None
@@ -200,7 +225,7 @@ class MotionGate:
         from scripts.waypoint_defense import _json
         handoff = dict(schema="rr2.motion-handoff/1", index=self.pulses, key=action.key,
                        holdMs=action.hold_ms, exitCode=completed.returncode,
-                       expectedPosition=asdict(pose.position), luaSequence=frame["sequence"],
+                       expectedPosition=asdict(pose.position), luaSequence=sequence,
                        luaSelectedAt=selected_at,
                        canonicalReceiptSha256=hashlib.sha256(_json(receipt).encode()).hexdigest().upper(),
                        validationUtc=None, recheckedInputTick=None, recheckedAtUtc=None)
@@ -235,20 +260,7 @@ class MotionGate:
                 _check(tick == observed, "external-input-after-motion")
         finally:
             _save(w.root / f"handoff-{self.pulses}.json", handoff)
-        if withheld:
-            self.interrupted = True
-            w.monitor(6.)
-            if drift:
-                raise wp.Stopped("Player moved before key-down. Travel remains stopped.")
-            raise wp.Stopped("Player left idle before movement. Travel remains stopped.")
-        w.native.tick = tick
-        self.check()
-        if receipt["windowsInputInserted"] is True:
-            if action.key == "w":
-                self.walk_releases += 1
-            else:
-                self.turn_releases += 1
-        return completed
+        return completed, tick, withheld, drift, receipt["windowsInputInserted"] is True
 
 
 class GuardedAdapter(wp.PhysicalAdapter):

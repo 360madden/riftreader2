@@ -147,11 +147,12 @@ class HandoffTests(unittest.TestCase):
                                  else args["now"].isoformat())
                 self.assertEqual(report["recheckedInputTick"], tick.return_value if tick.called else None)
                 self.assertEqual(report["recheckedAtUtc"], args["now"].isoformat() if tick.called else None)
-                self.assertEqual(window.stop.set.called, kind == "gap")
                 if kind in ("gap", "external", "lost", "failed-exit", "unexpected-success"):
+                    self.assertTrue(window.stop.set.called)
                     self.assertEqual(window.native.tick, args["input_tick"])
                     window.monitor.assert_not_called()
                 else:
+                    window.stop.set.assert_not_called()
                     self.assertEqual(window.native.tick, 300)
                 if kind == "normal":
                     window.monitor.assert_not_called()
