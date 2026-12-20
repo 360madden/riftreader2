@@ -66,17 +66,37 @@ def _box(vertices):
     return min(x), max(x), min(y), max(y), min(z), max(z)
 
 
-def _bound(spine, face, scale, gap, radial=0):
+def _bound(spine, face, scale, gap, radial=0, *, refine_at=0):
     # Every positive projection gap divided by axis length is a lower
     # bound on Euclidean separation everywhere on the two convex hulls.
     # Retain the squared ratio as integers, even at exact guard contact.
     best, denom = gap*gap, 1
     if gap > 2*scale:  # Distant faces need no tighter bound.
         return best, denom
-    for axis in _axes(spine, face):
+    proposed = spine
+    # With an XZ disk, the closest vertex-to-edge direction can move.
+    # Shift the spine toward the face only to propose additional axes.
+    # Every proof still projects the original spine and the entire disk.
+    for _ in range(5 if radial and refine_at else 1):
+        best, denom, direction = _project_axes(spine, face, proposed, radial, best, denom)
+        if not direction or best > refine_at**2*denom:
+            break
+        x, _, z = direction
+        length = math.isqrt(x*x + z*z)
+        if not length:
+            break
+        shift = (x*radial//length, 0, z*radial//length)
+        proposed = [_sub(p, shift) for p in spine]
+    return best, denom
+
+
+def _project_axes(spine, face, proposed, radial, best, denom):
+    direction = None
+    for axis in _axes(proposed, face):
         norm = _dot(axis, axis)
         if norm:
-            gap = _gap([_dot(axis, p) for p in spine], [_dot(axis, p) for p in face])
+            left, right = [_dot(axis, p) for p in spine], [_dot(axis, p) for p in face]
+            gap = _gap(left, right)
             if radial:
                 # Support of an XZ disk on this (unnormalized) axis is
                 # h * hypot(nx, nz). Round the product UP in projection
@@ -86,30 +106,36 @@ def _bound(spine, face, scale, gap, radial=0):
                     gap = max(0, gap - (math.isqrt(squared - 1) + 1))
             if gap*gap*denom > best*norm:
                 best, denom = gap*gap, norm
-    return best, denom
+                direction = axis if min(left) > max(right) else tuple(-v for v in axis)
+    return best, denom, direction
 
 
-def sweep(points, triangles, *, horizontal_error=0, height_error=0, tracking_error=0):
+def sweep(points, triangles, *, horizontal_error=0, height_error=0, tracking_error=0, refine_disk=False):
     """Check all segment/face pairs. Segment and OBJ face indices are zero-based.
 
     Error bounds apply everywhere along the path and may vary independently.
     Sweep a horizontal disk for radial XZ uncertainty (not per-axis error).
     Extend the vertical spine in both directions for height uncertainty.
     Enlarge the radius for additional tracking error in any direction.
+    refine_disk tries additional separation axes at unresolved shell contacts.
     """
-    return _sweep(points, triangles, horizontal_error, height_error, tracking_error, player_1182=False)
+    return _sweep(points, triangles, horizontal_error, height_error, tracking_error, player_1182=False,
+                  refine_disk=refine_disk)
 
 
-def player_support_sweep(points, triangles, *, horizontal_error, height_error, tracking_error):
+def player_support_sweep(points, triangles, *, horizontal_error, height_error, tracking_error, refine_disk=False):
     """Compare a supplied support surface with the observed 1182 capsule.
 
     This is a separate foot-contact diagnostic. The original planner capsule,
     obstacle margins and navigation eligibility are unchanged.
     """
-    return _sweep(points, triangles, horizontal_error, height_error, tracking_error, player_1182=True)
+    return _sweep(points, triangles, horizontal_error, height_error, tracking_error, player_1182=True,
+                  refine_disk=refine_disk)
 
 
-def _sweep(points, triangles, horizontal_error, height_error, tracking_error, *, player_1182):
+def _sweep(points, triangles, horizontal_error, height_error, tracking_error, *, player_1182, refine_disk):
+    if type(refine_disk) is not bool:
+        raise ValueError("expected a boolean disk refinement option")
     for error in (horizontal_error, height_error, tracking_error):
         if type(error) not in (int, float) or not 0 <= error <= 1e7:
             raise ValueError("expected nonnegative bounded error")
@@ -162,7 +188,7 @@ def _sweep(points, triangles, horizontal_error, height_error, tracking_error, *,
         for j, (left, right, bottom, top, near, far) in enumerate(boxes):
             horizontal = max(x0-right, left-x1, z0-far, near-z1) - radial
             gap = max(0, horizontal, y0-top, bottom-y1)
-            n, d = _bound(spine, mesh[j], scale, gap, radial)
+            n, d = _bound(spine, mesh[j], scale, gap, radial, refine_at=contact if refine_disk else 0)
             if weakest is None or n*weakest[1] < weakest[0]*d:
                 weakest = n, d, i, j
             if n <= threshold**2*d:

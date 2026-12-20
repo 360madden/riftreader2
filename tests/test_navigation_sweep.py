@@ -14,6 +14,34 @@ def wall(x):
 
 
 class SweepTests(unittest.TestCase):
+    def test_disk_axis_refines_a_near_vertex_on_the_exit_ramp(self):
+        # A lateral disk shifts the closest point off the ordinary
+        # vertex-to-edge perpendicular. Independent FCL witness on LEGION.
+        path = [[7340.307191175421, 872.3454366494839, 3050.9962342125987],
+                [7340.504761931719, 872.317025465049, 3050.999230106116]]
+        face = [(7340.149819925116, 872.101159453392, 3044.697578299418),
+                (7336.152586348032, 872.6146225705743, 3044.9259586640164),
+                (7340.236388213842, 872.2742724716663, 3050.981826830521)]
+        errors = dict(horizontal_error=.01, height_error=.024422659909025497, tracking_error=.050001)
+        self.assertFalse(sweep(path, [face], **errors)["positiveSeparationProved"])
+        for pts in (path, path[::-1]):
+            for triangle in (face, face[::-1]):
+                row = sweep(pts, [triangle], **errors, refine_disk=True)
+                self.assertTrue(row["positiveSeparationProved"])
+                self.assertGreater(row["approximateLowerBound"], 1.7e-6)
+                self.assertLessEqual(row["approximateLowerBound"], 1.819e-6)
+                self.assertFalse(row["suppliedSurfaceMarginProved"])
+        lower = [(x, y-.000002, z) for x, y, z in path]
+        self.assertFalse(sweep(lower, [face], **errors, refine_disk=True)["positiveSeparationProved"])
+        with self.assertRaises(ValueError):
+            sweep(path, [face], **errors, refine_disk=1)
+
+    def test_disk_axis_retains_strict_contact_and_lateral_uncertainty(self):
+        for x, separate in ((.56, False), (.56000001, False), (.560001, True)):
+            row = sweep([(0., 0., 0.), (0., 1., 0.)], [wall(x)], horizontal_error=.01,
+                        tracking_error=.05, refine_disk=True)
+            self.assertIs(row["positiveSeparationProved"], separate)
+            self.assertFalse(row["suppliedSurfaceMarginProved"])
     def test_1182_height_is_not_the_short_planner_spine(self):
         path = [(0., 0., 0.)]*2
         def ceiling(y):
