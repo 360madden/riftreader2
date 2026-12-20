@@ -94,10 +94,11 @@ class DeckResponse:
             path.append(knot(b))
         return path
 
-    def verify(self, path):
+    def verify(self, path, *, all_floors=None):
+        faces = self.deck if all_floors is None else all_floors
         errors = dict(horizontal_error=RADIAL, height_error=self.half_band, tracking_error=SHELL)
-        planner = sweep(path, self.deck, **errors)
-        player = player_support_sweep(path, self.deck, **errors)
+        planner = sweep(path, faces, **errors)
+        player = player_support_sweep(path, faces, **errors)
         if not (planner["positiveSeparationProved"] and player["positiveSeparationProved"]):
             raise ValueError("unresolved corrected deck shell")
         return dict(segments=len(path)-1, plannerGap=planner["approximateLowerBound"],

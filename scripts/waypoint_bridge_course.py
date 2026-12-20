@@ -457,13 +457,10 @@ def _tangent_feedback(gap):
     return height
 
 
-def _resolve_deck(legs, strips, free_height):
-    """Resolve only simulated proposals. All read errors are applied later."""
+def _response_lines(legs, strips):
+    """All center and outer XZ lines, split at the actual upper support seams."""
     _require(len(legs) == 48 and len(strips) == len(DETOUR), "incomplete deck response")
-    deck = legs[0][2].deck
-    slopes = [s["grade"]["maximumSlope"] for s in strips]
-    response = DeckResponse(deck, slopes, reach=REACH)
-    paths, start = [], 0
+    start = 0
     for i, row in enumerate(strips):
         x, z = row["originXZ"]
         dx, dz = row["endXZ"][0]-x, row["endXZ"][1]-z
@@ -479,9 +476,20 @@ def _resolve_deck(legs, strips, free_height):
             raw = profile(line, guard.faces, offset=0.)
             _require(raw["maxJump"] == 0 and raw["maxSlopeDegrees"] <= row["grade"]["maximumDegrees"],
                      "unsupported deck response path")
-            band = response.envelope(raw["pointsXYZ"])
-            paths.append(dict(strip=i, lateral=lateral, **response.verify(band)))
+            yield i, lateral, raw["pointsXYZ"]
     _require(start == len(legs), "incomplete deck sweep")
+
+
+def _resolve_deck(legs, strips, free_height):
+    """Resolve only simulated proposals. All read errors are applied later."""
+    _require(legs, "missing bridge course")
+    deck = legs[0][2].deck
+    slopes = [s["grade"]["maximumSlope"] for s in strips]
+    response = DeckResponse(deck, slopes, reach=REACH)
+    paths = []
+    for i, lateral, raw in _response_lines(legs, strips):
+        band = response.envelope(raw)
+        paths.append(dict(strip=i, lateral=lateral, **response.verify(band)))
     summary = dict(deckFaces=len(deck), paths=paths, horizontalError=RADIAL, heightError=REFERENCE,
                    sweptHalfBand=response.half_band, shell=SHELL, constructionReserve=RESERVE,
                    maximumRise=response.maximum_rise, evaluated=0, adjusted=0, largestRise=0.,
