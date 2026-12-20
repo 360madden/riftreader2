@@ -21,6 +21,25 @@ class TrialTests(unittest.TestCase):
     @unittest.skipUnless((ROOT/"livecheck-archive-02/p0384-body02.obj").is_file() and
                          all(p.is_file() for p in trial.course._motion_paths(TRACKS, None, None).values()),
                          "pinned LEGION terrain and tracks unavailable")
+    def test_banks_trial_encloses_every_terrain_face_without_relabeling_the_shell(self):
+        doc = trial.review(ROOT, TRACKS, stress_banks=True)
+        self.assertEqual(doc["schema"], "rr2.stopped-support-test/3")
+        proof = doc["stripProof"]
+        self.assertEqual((proof["deckFaces"], proof["terrainFaces"], proof["localPlanes"]), (76, 44, 1073))
+        self.assertEqual((doc["terrainTrialShell"], proof["terrainTrialShell"]), (0., .050001))
+        self.assertFalse(proof["terrainShellVerified"])
+        self.assertTrue(doc["STOP"] and doc["simulationOnly"])
+        self.assertEqual(len(doc["checks"]), 9)
+        self.assertEqual(sum(row["segments"] for row in doc["checks"]), 720)
+        for row in doc["checks"]:
+            for key in ("plannerGap", "playerGap"):
+                self.assertGreater(row[key], 9e-7)
+                self.assertGreater(row["terrain"][key], .050001)
+                self.assertGreater(row["bankSensitivity"][key], 9e-7)
+
+    @unittest.skipUnless((ROOT/"livecheck-archive-02/p0384-body02.obj").is_file() and
+                         all(p.is_file() for p in trial.course._motion_paths(TRACKS, None, None).values()),
+                         "pinned LEGION terrain and tracks unavailable")
     def test_finite_support_exports_the_real_deck_band_and_unexpanded_terrain(self):
         with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
             path = Path(tmp)/"finite.json"

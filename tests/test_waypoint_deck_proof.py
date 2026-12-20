@@ -66,3 +66,17 @@ class ProofTests(unittest.TestCase):
         self.model = DeckResponse(self.deck, [.099], reach=.551)
         with self.assertRaisesRegex(ValueError, "slope"):
             self.proof()
+
+    def test_trial_bank_must_cover_every_visible_terrain_face_within_reach(self):
+        raised = [[(x, y+1., z) for x, y, z in face] for face in self.deck]
+        for n in (1, 2):
+            model = DeckResponse(self.deck, [.100001], reach=.551, finite=True, terrain=raised[:n])
+            if n == 1:
+                with self.assertRaisesRegex(ValueError, "visible terrain"):
+                    certify(model, self.deck+raised, self.strip, width=1., padding=1.)
+            else:
+                proof = certify(model, self.deck+raised, self.strip, width=1., padding=1.)
+                self.assertEqual((proof["deckFaces"], proof["terrainFaces"]), (2, 2))
+                self.assertGreater(proof["plannerGap"], 9e-7)
+                self.assertGreater(proof["localPlanes"], 0)
+                self.assertGreater(model.apply(0., 1., 1.04, z=0.), 1.05)

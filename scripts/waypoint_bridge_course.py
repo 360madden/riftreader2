@@ -2,7 +2,7 @@
 
 python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-root DIR]
     [--detour] [--west-bypass] [--tangent-gap-y N] [--west-responses] [--held-out-responses]
-    [--compare-player-height] [--resolve-deck | --finite-deck] [--bridge-reserve]
+    [--compare-player-height] [--resolve-deck | --finite-deck | --stress-banks] [--bridge-reserve]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -519,15 +519,24 @@ def _rounded_obstacles(strips):
     return minimum
 
 
-def _resolve_deck(root, legs, strips, free_height, *, finite=False):
+def _deck_model(deck, strips, floors, *, finite, stress_banks):
+    """Optionally charge the unmeasured deck margin on both banks as a control."""
+    terrain = []
+    if stress_banks:
+        visible = {i for row in strips for i in row["grade"]["terrainFaces"] if i not in row["grade"]["hidden"]}
+        _require(finite and visible, "missing finite bank support")
+        terrain = [floors[i] for i in sorted(visible)]
+    slopes = [s["grade"]["maximumSlope"] for s in strips]
+    response = DeckResponse(deck, slopes, reach=REACH, finite=finite, terrain=terrain)
+    return response, certify(response, floors, strips, width=WIDTH, padding=PAD)
+
+
+def _resolve_deck(root, legs, strips, free_height, *, finite=False, stress_banks=False):
     """Resolve only simulated proposals. All read errors are applied later."""
     _require(legs, "missing bridge course")
     deck = legs[0][2].deck
-    slopes = [s["grade"]["maximumSlope"] for s in strips]
-    response = DeckResponse(deck, slopes, reach=REACH, finite=finite)
     floors = pins._load(Path(root)/"livecheck-connect-02/west-plaza-model.json", pins.MODEL)["supports"]
-    proof = certify(response, floors, strips, width=WIDTH, padding=PAD,
-                    local_planes=response.finite.planes if finite else None)
+    response, proof = _deck_model(deck, strips, floors, finite=finite, stress_banks=stress_banks)
     paths = []
     for i, lateral, raw in _response_lines(legs, strips):
         band = response.envelope(raw)
@@ -756,8 +765,9 @@ def _compare_player(legs, heading, cases, controls, height, root, groups, *, wes
 
 def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False,
            west_responses=False, compare_player_height=False, west_bypass=False, motion_root=None,
-           held_out_responses=False, resolve_deck=False, bridge_reserve=False, finite_deck=False):
-    _require(type(resolve_deck) is bool and type(finite_deck) is bool, "invalid deck response choice")
+           held_out_responses=False, resolve_deck=False, bridge_reserve=False, finite_deck=False, stress_banks=False):
+    _require(all(type(v) is bool for v in (resolve_deck, finite_deck, stress_banks)), "invalid deck response choice")
+    finite_deck = finite_deck or stress_banks
     resolve_deck = resolve_deck or finite_deck
     _require(type(bridge_reserve) is bool and (not bridge_reserve or resolve_deck),
              "bridge reserve requires --resolve-deck or --finite-deck")
@@ -797,8 +807,10 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
         return dict(status="blocked", reason="unresolved motion " + ", ".join(unresolved), strips=strips,
                     liveStopXYZ=TIP, anchorExtentsVerified=False, **LIMITS, **extra)
     if resolve_deck:
-        height, extra["deckResponse"] = _resolve_deck(root, legs, strips, height, finite=finite_deck)
+        height, extra["deckResponse"] = _resolve_deck(root, legs, strips, height, finite=finite_deck,
+                                                      stress_banks=stress_banks)
         extra["finiteDeck"] = finite_deck
+        extra["bankSensitivity"] = stress_banks
         extra["bridgeReserveEnabled"] = bridge_reserve
     options = dict(west_bypass=west_bypass, bridge_reserve=bridge_reserve)
     if from_west:
@@ -883,6 +895,8 @@ def main(argv=None):
     parser.add_argument("--finite-deck", action="store_true",
                         help="use finite triangle supports within the --resolve-deck model. "
                              "Implies --resolve-deck, retaining both capsule checks.")
+    parser.add_argument("--stress-banks", action="store_true",
+                        help="also simulate the deck margin on the terrain at both ends. Implies --finite-deck.")
     parser.add_argument("--bridge-reserve", action="store_true",
                         help="test shorter forward presses near simulated bridge checkpoints. "
                              "Requires --resolve-deck or --finite-deck. No change to physical controls.")

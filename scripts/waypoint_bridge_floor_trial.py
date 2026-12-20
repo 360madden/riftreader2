@@ -16,9 +16,10 @@ from scripts import waypoint_bridge_course as course
 from scripts.waypoint_deck_response import ROUNDING_XYZ
 
 
-def review(root, motion_root, *, finite_deck=False):
-    if type(finite_deck) is not bool:
+def review(root, motion_root, *, finite_deck=False, stress_banks=False):
+    if type(finite_deck) is not bool or type(stress_banks) is not bool:
         raise ValueError("invalid deck response choice")
+    finite_deck = finite_deck or stress_banks
     legs, strips = course.prepare(root, detour=True, motion_root=motion_root)
     if len(legs) != 48 or len(strips) != 3 or not all(
             strip["obstacles"][f"motion{n}"]["marginProved"] for strip in strips for n in course.TRACKS):
@@ -27,13 +28,11 @@ def review(root, motion_root, *, finite_deck=False):
     deck = legs[0][2].deck
     if len(floors) != 930 or len(deck) != 76:
         raise ValueError("unexpected support partition")
-    response = course.DeckResponse(deck, [s["grade"]["maximumSlope"] for s in strips], reach=course.REACH,
-                                   finite=finite_deck)
+    response, proof = course._deck_model(deck, strips, floors, finite=finite_deck, stress_banks=stress_banks)
     extra = {}
     if finite_deck:
         extra = dict(centerOffsetMin=response.low+response.half_band, centerOffsetMax=response.offset+response.half_band,
-                     stripProof=course.certify(response, floors, strips, width=course.WIDTH, padding=course.PAD,
-                                               local_planes=response.finite.planes))
+                     stripProof=proof)
         keys = {tuple(sorted(face)) for face in deck}
         terrain = [f for f in floors if tuple(sorted(map(tuple, f))) not in keys]
         if len(terrain) != 854:
@@ -42,8 +41,13 @@ def review(root, motion_root, *, finite_deck=False):
     for i, lateral, raw in course._response_lines(legs, strips):
         if finite_deck:
             band = response.envelope(raw)
-            check = response.verify(band)
-            check["terrain"] = _bare_terrain(response, band, terrain)
+            # /3 always exports the original deck and bare terrain checks.
+            # An optional stricter proposal also carries a separate result
+            # for every terrain face with the hypothetical shell.
+            check = response.verify(band, all_floors=deck)
+            check["terrain"] = _terrain(response, band, terrain, 0.)
+            if stress_banks:
+                check["bankSensitivity"] = _terrain(response, band, terrain, course.SHELL)
         else:
             # The stress shell extends onto both banks. This control uses
             # one upper bound everywhere, without the two deck-end planes.
@@ -61,7 +65,7 @@ def review(root, motion_root, *, finite_deck=False):
                 paths=paths, checks=checks)
 
 
-def _bare_terrain(response, band, terrain):
+def _terrain(response, band, terrain, shell):
     from scripts.verify_navigation_sweep import player_support_sweep, sweep
     gaps = {}
     for name, test in (("plannerGap", sweep), ("playerGap", player_support_sweep)):
@@ -69,9 +73,9 @@ def _bare_terrain(response, band, terrain):
         bound = float("inf")
         for i in range(0, len(band)-1, 100):
             result = test(band[i:i+101], terrain, horizontal_error=response.radial, height_error=response.vertical,
-                          tracking_error=0., refine_disk=True)
+                          tracking_error=shell, refine_disk=True)
             if not result["positiveSeparationProved"]:
-                raise ValueError("unresolved bare terrain")
+                raise ValueError("unresolved terrain at supplied margin")
             bound = min(bound, result["approximateLowerBound"])
         gaps[name] = bound
     return gaps
@@ -84,9 +88,11 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True, help="new JSON file for independent offline verification")
     parser.add_argument("--finite-deck", action="store_true",
                         help="export the simulated finite deck response with a separate bare terrain check")
+    parser.add_argument("--stress-banks", action="store_true",
+                        help="also charge the trial deck shell on both banks. Implies --finite-deck.")
     args = parser.parse_args(argv)
     try:
-        report = review(args.root, args.motion_root, finite_deck=args.finite_deck)
+        report = review(args.root, args.motion_root, finite_deck=args.finite_deck, stress_banks=args.stress_banks)
         data = json.dumps(report, allow_nan=False).encode("utf-8")
         with args.out.open("xb") as output:
             output.write(data)

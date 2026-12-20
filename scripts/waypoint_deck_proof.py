@@ -40,6 +40,18 @@ def certify(response, floors, strips, *, width, padding, local_planes=None):
     if (not strips or not deck or len(indices) != len(deck) or len(keys) != len(deck)
             or not keys.issubset({_key(floors[i]) for i in indices})):
         raise ValueError("incomplete deck proof geometry")
+    supports = deck + [tuple(tuple(map(F, p)) for p in face) for face in response.terrain]
+    extra = {}
+    if response.terrain:
+        support_keys = set(map(_key, supports))
+        support_ids = {i for i, face in enumerate(floors) if _key(face) in support_keys}
+        if len(support_keys) != len(supports) or len(support_ids) != len(supports):
+            raise ValueError("incomplete terrain trial geometry")
+        extra.update(terrainFaces=len(response.terrain), terrainTrialShell=SHELL, terrainShellVerified=False)
+    if response.finite is not None:
+        if local_planes is not None and local_planes != response.finite.planes:
+            raise ValueError("mismatched finite deck planes")
+        local_planes = response.finite.planes
     radial = F(response.radial)
     rx, ry, rz = map(F, ROUNDING_XYZ)
     if radial < F(RADIAL) or (radial-F(RADIAL))**2 < rx*rx+rz*rz:
@@ -74,12 +86,12 @@ def certify(response, floors, strips, *, width, padding, local_planes=None):
         check(c-top, a*a+b*b)
 
     for g, intercept in response.ends:
-        plane((g, 0., intercept), deck)
+        plane((g, 0., intercept), supports)
     count = 0
     if local_planes is not None:
-        if len(local_planes) != len(deck) or not all(local_planes):
+        if len(local_planes) != len(supports) or not all(local_planes):
             raise ValueError("incomplete deck plane inventory")
-        for face, planes in zip(deck, local_planes):
+        for face, planes in zip(supports, local_planes):
             for coefficients in planes:
                 plane(coefficients, [face])
                 count += 1
@@ -93,6 +105,10 @@ def certify(response, floors, strips, *, width, padding, local_planes=None):
     for row in strips:
         endpoints = row["originXZ"], row["endXZ"]
         _, _, visible, grade2 = _prove_strip(floors, indices, *endpoints, w, pad)
+        # A buried face lies strictly below the top sheet. Proving all
+        # visible faces therefore covers it at every XZ within reach.
+        if response.terrain and any(face.index not in support_ids for face in visible):
+            raise ValueError("unmodeled visible terrain within support reach")
         if grade2 > F(response.slope)**2:
             raise ValueError("unbounded support slope")
         if (any(abs(x)+w+pad >= LIMIT_XYZ[0] or abs(z)+w+pad >= LIMIT_XYZ[2] for x, z in endpoints)
@@ -104,7 +120,7 @@ def certify(response, floors, strips, *, width, padding, local_planes=None):
     # reach-radial in XZ, irrespective of the gradient there.
     gaps.append(tuple(F(reach)-radial-r-shell for r in radii))
     lower = [math.nextafter(float(min(group)), -math.inf) for group in zip(*gaps)]
-    return dict(**LIMITS, deckFaces=len(deck), localPlanes=count, checkedReach=reach,
+    return dict(**LIMITS, **extra, deckFaces=len(deck), localPlanes=count, checkedReach=reach,
                 width=width, padding=padding, plannerGap=lower[0], playerGap=lower[1], strips=rows,
                 scope="Continuous support law over the supplied rectangles. Interpolated paths "
                       "require separate sweeps. No physical contact response inferred.")

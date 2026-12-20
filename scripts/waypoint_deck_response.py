@@ -41,12 +41,18 @@ class DeckResponse:
     height increases with radius. Include binary32 rounding after resolution
     in addition to both original errors. Both capsules get independent sweeps.
     """
-    def __init__(self, deck, slopes, *, reach, finite=False):
+    def __init__(self, deck, slopes, *, reach, finite=False, terrain=()):
         if (not deck or not slopes or type(reach) not in (float, int) or type(finite) is not bool
                 or not REACH+ROUNDING_XZ+GUARD <= reach <= 1
                 or any(type(s) not in (float, int) or not 0 <= s < 1/math.sqrt(3) for s in slopes)):
             raise ValueError("invalid deck support coverage")
-        for face in deck:
+        # The optional sensitivity case extends the deck shell to the
+        # visible bank triangles. Keep the original partition for proof.
+        self.terrain = tuple(terrain)
+        if self.terrain and not finite:
+            raise ValueError("terrain sensitivity requires finite supports")
+        self.supports = (*deck, *self.terrain)
+        for face in self.supports:
             a, b, c = map(_point, face)
             x, y, z = _cross(_sub(b, a), _sub(c, a))
             if not y or 3*(x*x+z*z) > y*y:
@@ -69,10 +75,10 @@ class DeckResponse:
             raise ValueError("support response outside vertical budget")
         # Both end planes have slopes no larger than any strip's grade bound.
         grade = min(slopes)
-        self.ends = [(g, max(y-g*x for face in deck for x, y, _ in face)+offset(g))
+        self.ends = [(g, max(y-g*x for face in self.supports for x, y, _ in face)+offset(g))
                      for g in (grade, -grade)]
-        self.finite = (DeckPlanes(deck, reach=REACH, radial=self.radial, round_y=ROUNDING_XYZ[1], radius=RADIUS)
-                       if finite else None)
+        self.finite = (DeckPlanes(self.supports, reach=REACH, radial=self.radial, round_y=ROUNDING_XYZ[1],
+                                  radius=RADIUS) if finite else None)
 
     def _levels(self, x, raw):
         return raw+self.low, raw+self.offset, *(b+g*x for g, b in self.ends)
@@ -144,7 +150,7 @@ class DeckResponse:
     def verify(self, path, *, all_floors=None, sampled=False):
         if any(abs(v) >= limit for p in path for v, limit in zip(p, LIMIT_XYZ, strict=True)):
             raise ValueError("path outside Watch rounding range")
-        faces = self.deck if all_floors is None else all_floors
+        faces = self.supports if all_floors is None else all_floors
         # Each accepted sample may straddle a band edge by the comparison
         # tolerance. Enclose that independently of the binary32 rounding.
         vertical = math.nextafter(self.vertical+SAMPLE_TOLERANCE, math.inf) if sampled else self.vertical
@@ -163,7 +169,7 @@ class DeckStep:
     def __init__(self, response, floor):
         self.model = response
         self.floor = [(_box(face), face) for face in floor]
-        self.deck = [(_box(face), face) for face in response.deck]
+        self.deck = [(_box(face), face) for face in response.supports]
 
     def resolve(self, points):
         if not 2 <= len(points) <= 32:
