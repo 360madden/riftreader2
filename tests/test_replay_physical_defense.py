@@ -365,14 +365,14 @@ class ReplayTests(unittest.TestCase):
                     exitCode=code, canonicalReceiptSha256=replay.digest(replay._json(row).encode()),
                     validationUtc=stamp, recheckedAtUtc=stamp, recheckedInputTick=observed)
 
-    def positioned(self, key="a", *, veto=False, shift=0.):
+    def positioned(self, key="a", *, veto=False, shift=0., tail=True):
         self.source.sparse_setup()
         self.rows.clear()
         self.doc["actions"].clear()
         self.lua_xyz = (7164.23 if veto else 7164.19, 871.772+shift, 3075.89)
         self.push()
         self.push()
-        row = self.stage(key=key, positioned=True, veto=veto)
+        row = self.stage(key=key, positioned=True, veto=veto, tail=tail)
         if veto:
             self.push(tail=True)
         xyz = row["interlock"]["positionCheck"]["expected"]
@@ -385,6 +385,50 @@ class ReplayTests(unittest.TestCase):
         detail.update(expectedPosition=xyz, luaSequence=2, luaSelectedAt=10.37)
         (self.root/"handoff-1.json").write_text(json.dumps(detail))
         return row, detail
+
+    def arrival_watch(self, *, skipped=False):
+        self.positioned("w", tail=False)
+        for name, fields in (("start", dict(postArrivalWatchSeconds=24)), ("result", dict(movementPulses=1))):
+            path = self.root/f"{name}.json"
+            path.write_text(json.dumps(dict(json.loads(path.read_bytes()), **fields)))
+        (self.root/"settled.json").write_text(json.dumps(dict(status="pass")))
+        begin = replay.ticks(self.source.utc(0).isoformat())
+        original = begin-round((27.5 if skipped else 25.75)*replay.T)
+        for log in self.doc["inputs"]:
+            log["receipt"]["reviewTicks"] = original
+        if not skipped:
+            # One second remains after the close reserve, with checks at
+            # 50 and 800 ms. The last idle bracket is outside the watch.
+            for i in range(5):
+                if i in (0, 3, 4):
+                    self.receipt(idle=True).update(reviewTicks=original, reviewedInputTick=300)
+                self.push()
+        else:
+            self.push()
+        marker = dict(seconds=0 if skipped else 1, startedTicks=begin,
+                      endedTicks=begin if skipped else begin+replay.T, nativeChecks=0 if skipped else 2)
+        self.finish()["postArrivalWatch"] = marker
+        return marker
+
+    def test_arrival_watch_binds_review_budget_idle_cadence_and_final_check(self):
+        marker = self.arrival_watch()
+        self.assertEqual(self.result()["motionFinish"]["postArrivalWatch"], marker)
+        self.rejected(marker, seconds=2, startedTicks=True, endedTicks=marker["endedTicks"]-replay.T//3,
+                      nativeChecks=1)
+        self.rejected(self.doc["inputs"][-2]["receipt"], sampledAtUtc=self.source.utc(-.6).isoformat())
+        self.rejected(self.doc["inputs"][-1]["receipt"], sampledAtUtc=self.source.utc(-.3).isoformat())
+        self.rejected(self.doc["motionFinish"], postArrivalWatch=dict(marker, other=1))
+        (self.root/"settled.json").write_text(json.dumps(dict(status="unavailable")))
+        with self.assertRaisesRegex(ValueError, "unsettled-arrival-watch"):
+            self.result()
+
+    def test_insufficient_review_keeps_original_close_count_and_cannot_claim_watch(self):
+        marker = self.arrival_watch(skipped=True)
+        self.assertEqual(self.result()["motionFinish"]["postArrivalWatch"], marker)
+        self.rejected(marker, seconds=1, nativeChecks=1, endedTicks=marker["endedTicks"]+1)
+        del self.doc["motionFinish"]["postArrivalWatch"]
+        with self.assertRaisesRegex(ValueError, "invalid-motion-finish"):
+            self.result()
 
     def test_position_handoff_binds_issued_turn_to_both_pose_sources(self):
         _, detail = self.positioned("d")

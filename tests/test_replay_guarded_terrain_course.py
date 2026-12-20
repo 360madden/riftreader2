@@ -26,6 +26,22 @@ def stage(i, x, goal, bearing, yaw, *, owner="observer"):
 
 
 class DispatchPoseTests(unittest.TestCase):
+    def test_extra_watch_checks_cannot_replace_the_post_settle_idle(self):
+        def stamp(second):
+            return f"2026-12-20T00:00:{second:02d}+00:00"
+
+        doc = dict(inputs=[dict(receipt=dict(sampledAtUtc=stamp(i))) for i in (1, 3, 4, 6, 7, 8, 9)])
+        windows = [(0, audit.ticks(stamp(i))) for i in (1, 2, 5)]
+        args = doc, 1, audit.ticks(stamp(2)), windows
+        watch = dict(seconds=1, nativeChecks=2)
+        self.assertEqual(len(audit._stage_idle_checks(*args, watch)), 7)
+        for absent in (None, dict(seconds=0, nativeChecks=0)):
+            with self.assertRaisesRegex(ValueError, "stage time bracket"):
+                audit._stage_idle_checks(*args, absent)
+        windows[-1] = (0, audit.ticks(stamp(6)))
+        with self.assertRaisesRegex(ValueError, "stage time bracket"):
+            audit._stage_idle_checks(*args, watch)
+
     def test_dispatch_reconstructs_each_planned_pose_and_selection_window(self):
         poses = [audit.wp.Snapshot(audit.Position(float(i), 0., 0.), 0., i+.1, str(i))
                  for i in range(6)]

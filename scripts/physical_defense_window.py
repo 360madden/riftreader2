@@ -40,6 +40,9 @@ TICKS_PER_SECOND = 10_000_000
 DOTNET_EPOCH = 621355968000000000
 MAX_REVIEW = 30
 MAX_PULSE = .150
+MAX_MONITOR = 24
+IDLE_INTERVAL = .75
+ARRIVAL_CLOSE_RESERVE = 3
 
 
 class DefenseError(ValueError):
@@ -53,6 +56,16 @@ def _check(value, reason):
 
 def utc_ticks():
     return time.time_ns() // 100 + DOTNET_EPOCH
+
+
+def arrival_budget(seconds, review_ticks, started_ticks):
+    """Whole seconds left after reserving the final idle, trailing reads and shutdown."""
+    _check(type(seconds) is int and 1 <= seconds <= MAX_MONITOR
+           and type(review_ticks) is type(started_ticks) is int
+           and 0 < review_ticks <= started_ticks < review_ticks+MAX_REVIEW*TICKS_PER_SECOND,
+           "invalid-arrival-watch")
+    remaining = (review_ticks+MAX_REVIEW*TICKS_PER_SECOND-started_ticks)//TICKS_PER_SECOND
+    return min(seconds, max(0, remaining-ARRIVAL_CLOSE_RESERVE))
 
 
 def last_input():
@@ -457,14 +470,14 @@ class DefenseWindow:
         self.motion_finish = dict(requestedAt=requested, sequence=self.last.report["sequence"])
 
     def monitor(self, seconds):
-        _check(0 < seconds <= 24, "invalid-duration")
+        _check(0 < seconds <= MAX_MONITOR, "invalid-duration")
         start = time.monotonic()
         deadline = start+seconds
         checks = 0
         while self._monitor_open(deadline):
             decision = self.observe(deadline=deadline)
             if (decision["action"] == "watch" and not self.stop.movement_file.exists()
-                    and time.monotonic()-start >= checks*.75):
+                    and time.monotonic()-start >= checks*IDLE_INTERVAL):
                 if self.idle_check(monitoring=True, deadline=deadline) is not None:
                     checks += 1
                 if self.stream.hazardous:
@@ -531,7 +544,7 @@ def main(argv=None):
                                      args.native_reader, args.output_dir):
         parser.error("Monitoring requires session file, unit key, max health, native reader and output directory")
     try:
-        _check(0 < args.seconds <= 24, "invalid-duration")
+        _check(0 < args.seconds <= MAX_MONITOR, "invalid-duration")
         data = _load(args.target.absolute())
         target = data.get("target", data)
         if args.capture:

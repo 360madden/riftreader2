@@ -348,6 +348,18 @@ def movement(directory, read, doc, rows, hazards, maximum, observed, offset):
     else:
         check(not (root/"settled.json").exists() and (doc["stopped"] or not doc["defenseEnabled"]),
               "missing-stage-result")
+    if "postArrivalWatchSeconds" in start:
+        seconds = start["postArrivalWatchSeconds"]
+        check(integer(seconds, 1, window.MAX_MONITOR) and start["goal"] is not None
+              and positioned and doc["defenseEnabled"] and ("motionFinish" in doc or doc["stopped"]),
+              "invalid-arrival-watch-request")
+        if "motionFinish" in doc:
+            settled = json.loads(read("settled.json", 2**20), object_pairs_hook=live._strict_object)
+            check(result and result["status"] == "arrived" and settled["status"] == "pass"
+                  and integer(result["movementPulses"], 1, 5)
+                  and result["movementPulses"] == sum(a["keys"] == ["w"] for a in result["actions"]),
+                  "unsettled-arrival-watch")
+        position_info["postArrivalWatchSeconds"] = seconds
     logs = [log["receipt"] for log in doc["inputs"]]
     first = logs[0]
     tick = first["reviewedInputTick"]
@@ -581,19 +593,50 @@ def _uncredited_damage(doc, rows, observed, consumed, combat):
     return None
 
 
+def _arrival_watch(marker, seconds, logs, base, requested):
+    """Only a settled walk may add idle checks, inside its original review."""
+    check(type(marker) is dict and set(marker) == {"seconds", "startedTicks", "endedTicks", "nativeChecks"}
+          and integer(marker["seconds"], 0, window.MAX_MONITOR)
+          and integer(marker["nativeChecks"], 0, 64) and len(logs) >= base,
+          "invalid-arrival-watch")
+    begin, end = marker["startedTicks"], marker["endedTicks"]
+    allowed, count = marker["seconds"], marker["nativeChecks"]
+    check(integer(begin) and integer(end) and ticks(logs[base-1]["sampledAtUtc"]) < begin <= end <= requested+SLACK
+          and allowed == window.arrival_budget(seconds, logs[0]["reviewTicks"], begin),
+          "invalid-arrival-watch-budget")
+    if not allowed:
+        check(begin == end and not count and len(logs) == base, "invalid-skipped-arrival-watch")
+        return
+    check(1 <= count <= math.ceil(allowed/window.IDLE_INTERVAL) and len(logs) == base+count+1
+          and allowed*T-SLACK <= end-begin <= (allowed+2*source.MAX_SECONDS)*T
+          and end < ticks(logs[-1]["sampledAtUtc"]), "invalid-arrival-watch-duration")
+    samples = [ticks(r["sampledAtUtc"]) for r in logs[base:-1]]
+    check(all(begin+round(i*window.IDLE_INTERVAL*T) <= t <= end for i, t in enumerate(samples))
+          and all(b-a <= (window.IDLE_INTERVAL+3*source.MAX_SECONDS)*T
+                  for a, b in zip([begin, *samples], [*samples, end])), "invalid-arrival-watch-cadence")
+
+
 def _motion_finish(doc, rows, motion, consumed, offset):
     """A clean completion requires the first read begun after final idle verification."""
     finish = doc["motionFinish"]
-    check(isinstance(finish, dict) and set(finish) == {"requestedAt", "sequence"}
+    fields = {"requestedAt", "sequence"}
+    if motion and "postArrivalWatchSeconds" in motion:
+        fields.add("postArrivalWatch")
+    check(isinstance(finish, dict) and set(finish) == fields
           and integer(finish["sequence"]), "invalid-motion-finish")
     requested = number(finish["requestedAt"])
     logs = [entry["receipt"] for entry in doc["inputs"]]
     check(motion and motion["stageResultRecorded"] and not motion["terminalInterlock"]
           and all(r["released"] and r["followingNativeTickObserved"] for r in motion["deliveries"])
           and doc["defenseEnabled"] is True and not doc["stopped"] and not doc["hazardous"]
-          and len(logs) == len(motion["deliveries"])+3
           and all(r["operation"] == "idle-check" and r["status"] == "ready" for r in logs),
           "unsafe-motion-finish")
+    base = len(motion["deliveries"])+3
+    if "postArrivalWatch" in finish:
+        _arrival_watch(finish["postArrivalWatch"], motion["postArrivalWatchSeconds"], logs,
+                       base, offset+round(requested*T))
+    else:
+        check(len(logs) == base, "unsafe-motion-finish")
     last = doc["actions"][-1]
     deadline = logs[0]["reviewTicks"]+window.MAX_REVIEW*T
     # Packet start times are already strictly increasing. A read in progress

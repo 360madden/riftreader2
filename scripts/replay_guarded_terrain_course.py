@@ -392,6 +392,16 @@ def _dispatch_poses(start, motion, poses, pose_hash):
               "dispatch outside native poses")
 
 
+def _stage_idle_checks(doc, count, zone_start, windows, arrival_watch):
+    # Defense replay verifies the optional stationary interval and its final
+    # idle check. The original idle must still follow both settled poses.
+    idle = [ticks(x["receipt"]["sampledAtUtc"]) for x in doc["inputs"]]
+    extra = arrival_watch["nativeChecks"]+1 if arrival_watch and arrival_watch["seconds"] else 0
+    check(len(idle) == count+3+extra and idle[0] < zone_start
+          and windows[1][1] < idle[1] and windows[-1][1] < idle[count+2], "stage time bracket")
+    return idle
+
+
 def _stage(folder, basis, lane):
     doc, receipt_sha = load(folder/"receipts.json")
     check(doc["stopped"] is False and doc["defenseEnabled"] is True, "incomplete stage")
@@ -433,9 +443,8 @@ def _stage(folder, basis, lane):
     check(len(poses) == len(actions)+(4 if turn else 6) and 1 <= len(actions) <= 5
           and folder.name.startswith("stage-"+kind), "unexpected stage or pose count")
     _dispatch_poses(start, movement, poses, poses_sha)
-    idle = [ticks(x["receipt"]["sampledAtUtc"]) for x in doc["inputs"]]
-    check(len(idle) == len(actions)+3 and idle[0] < ticks(info["startedAtUtc"])
-          and windows[1][1] < idle[1] and windows[-1][1] < idle[-1], "stage time bracket")
+    arrival_watch = review.get("motionFinish", {}).get("postArrivalWatch")
+    idle = _stage_idle_checks(doc, len(actions), ticks(info["startedAtUtc"]), windows, arrival_watch)
     _stationary(*poses[:2])
     _same(start["start"], asdict(poses[1]), "starting pose")
     anchor, heading = poses[1].position, start["heading"]
@@ -522,6 +531,8 @@ def _stage(folder, basis, lane):
                    minimumObstacleXZ=model["minimumObstacleXZ"], floorLower=model["modeledFloorLowerBound"],
                    receiptsSha256=receipt_sha, observationsSha256=review["observationsSha256"],
                    posesSha256=poses_sha, startSha256=start_sha, resultSha256=result_sha, settledSha256=settle_sha)
+    if arrival_watch:
+        metrics["postArrivalWatch"] = dict(arrival_watch, requestedSeconds=start["postArrivalWatchSeconds"])
     if approach:
         metrics["approach"] = start["approach"]
     if "positionInterlock" in start:
