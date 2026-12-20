@@ -34,7 +34,8 @@ def _face(triangle):
 
 def _directions(face, gradient, grade2):
     # Start with the face itself. For each edge retain the slope along it
-    # and complete both perpendicular directions to the steepest deck grade.
+    # and try zero perpendicular slope (the least possible norm) as well
+    # as both perpendicular directions out to the steepest deck grade.
     # The actual floating gradients are used in the exact support calculation.
     yield tuple(map(float, gradient))
     for p, q in zip(face, face[1:]+face[:1]):
@@ -43,7 +44,7 @@ def _directions(face, gradient, grade2):
         normal = math.sqrt(float(grade2-dy*dy/length2))
         ux = math.copysign(math.sqrt(float(dx*dx/length2)), dx)
         uz = math.copysign(math.sqrt(float(dz*dz/length2)), dz)
-        for d in (normal, -normal):
+        for d in (normal, -normal, 0.):
             yield float(dy*dx/length2)+d*uz, float(dy*dz/length2)-d*ux
 
 

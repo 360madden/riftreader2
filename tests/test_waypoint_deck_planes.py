@@ -98,6 +98,14 @@ class PlaneTests(unittest.TestCase):
         h = model.minimum(0., .125)
         self.assertEqual(model.profile((0., 2., .125), (0., 3., .125)), [(0., h), (1., h)])
 
+    def test_level_outer_edge_needs_no_perpendicular_grade_charge(self):
+        triangle = [(-1., -.1, -1.), (0., 0., -1.), (0., 0., 1.)]
+        planes = DeckPlanes([triangle], **PARAMS)
+        expected = PARAMS["reach"]-PARAMS["radius"]+PARAMS["round_y"]
+        self.assertAlmostEqual(planes.minimum(0., 0.), expected, places=14)
+        sloped = [p for p in planes.planes[0] if p[0] or p[1]]
+        self.assertGreater(min(_at(p, 0., 0.) for p in sloped), expected)
+
     def test_invalid_geometry_or_arguments_refused(self):
         for deck in ([], [[(0, 0, 0)]*3], [[(0, 0, 0), (1, 5, 0), (0, 0, 1)]]):
             with self.assertRaises(ValueError):
@@ -137,6 +145,7 @@ class ArchivedPlanes(unittest.TestCase):
         m = max(row["maximumSlope"] for row in bounds)
         offset = (.550002*math.hypot(1., m)+m*PARAMS["radial"]+PARAMS["round_y"]-.50)
         planes = DeckPlanes([floor[i] for i in sorted(indices)], **PARAMS)
+        self.assertEqual(sum(map(len, planes.planes)), 759)
         raw = floor_sampler(floor, offset=0.)
         residuals = []
         for row in saved["results"].values():
