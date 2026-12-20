@@ -167,6 +167,7 @@ class WaypointDefense:
         self._native_time = self._hit_marker = self._ability = None
         self._pending_at = None
         self._released = False
+        self._selection_pin = None
         self._deferred = None
         self._can_defer = allow_sparse
 
@@ -238,12 +239,11 @@ class WaypointDefense:
                      and abs(sampled-clock-self._offset) <= .35, "frame-gap")
         if self._sparse:
             _require(sparse_observation(frame, report), "unsafe-sparse-observation")
-            if self._attack is not None and self._deferred is None:
-                # Compare every publication while awaiting motion release or
-                # native readiness. A later return to the same target is unsafe.
-                attack = self._attack[4]
-                _require(_selection(frame, attack) == _selection(self._frame, attack),
-                         "changed-attack-selection")
+            if self._selection_pin is not None:
+                # A new callback or a missing combat flag may cancel the
+                # damage trigger. Neither permits a different selection.
+                attack, selected = self._selection_pin
+                _require(_selection(frame, attack) == selected, "changed-attack-selection")
         else:
             _require(report["dead"] is False and report["health"] and not report["counters"]["deathSequence"]
                      and not report["counters"]["deadSequence"], "dead-or-unavailable")
@@ -298,8 +298,10 @@ class WaypointDefense:
                 directed = (last["kind"] == "damage" and last.get("caster")
                             and _unit(last["caster"]) in report["attackers"])
             trigger = (sampled, last["clock"], sequence, clock-last["clock"], deepcopy(last))
+            if self._sparse and (defer or directed) and self._selection_pin is None and not self._released:
+                self._selection_pin = (trigger[4], _selection(frame, last))
             if defer:
-                self._deferred = (trigger, _selection(frame, last))
+                self._deferred = trigger
             if not directed:
                 self._attack = None
             elif not pending:
@@ -338,17 +340,16 @@ class WaypointDefense:
                    (self._report["frameTime"]-clock) + (self._now-self._sample))
 
     def _check_deferred(self, pending):
-        trigger, selection = self._deferred
+        trigger = self._deferred
         report = self._report
         combat = report["combat"]
         # CombatWatch already rejects any lastAttack rewrite at a fixed
-        # sequence. Keep the original age and selection through ready as well.
+        # sequence. Keep the original age through ready as well.
         if (report["attackSequence"] != trigger[2] or combat is False
                 or self._attack is not None and combat is not True
                 or self._attack_age(trigger) > ATTACK_WINDOW):
             self._deferred = self._attack = None
             return
-        _require(_selection(self._frame, trigger[4]) == selection, "changed-deferred-selection")
         promote = combat is True and self._attack is None
         _require(report["changes"]["engagementSequence"] == int(promote), "ambiguous-engagement")
         if promote:
@@ -370,6 +371,7 @@ class WaypointDefense:
         _require(not (self._sparse and self._released), "standby-ready-already-spent")
         self._native(receipt, False, utc)
         self._pending_at = None
+        self._selection_pin = None
         self._released = True
         candidate = self._consider(preflight=True)
         if self._sparse and candidate["action"] == "wait":

@@ -1,5 +1,6 @@
 """Synthetic, decision-only tests. No reader, desktop, action or subprocess."""
 from datetime import datetime, timedelta, timezone
+from itertools import product
 import unittest
 
 from scripts import waypoint_defense as policy
@@ -226,6 +227,31 @@ class DefenseTests(unittest.TestCase):
             self.assertFalse(self.p.directed_attack)
             self.assertEqual(self.release()["action"], "halt")
 
+    def test_multi_attacker_updates_cannot_reset_selection_while_combat_is_unknown(self):
+        def select(unit, *, reengage=False):
+            def edit(frame):
+                if unit:
+                    frame.update(targetId=unit, target=dict(id=unit, level=15, relation="hostile"))
+                if reengage:
+                    frame["combatLatch"].update(engagementSequence=2, lastEngagementClock=frame["frameTime"])
+            return edit
+
+        for initial, early, change in product((None, A), (False, True), (None, "second-hit", "between-hits")):
+            with self.subTest(initial=initial, early=early, change=change):
+                self.sparse_setup()
+                self.onset(combat=early, edit=select(initial))
+                self.attacks.append((B, self.clock+.05))
+                self.read(combat=False, awaiting=True, edit=select(B if change == "second-hit" else initial))
+                self.read(combat=False, awaiting=True, edit=select(B if change == "between-hits" else initial))
+                self.read(incoming=True, awaiting=True, edit=select(initial, reengage=early))
+                native = str(int(initial[1:], 16)) if initial else "0"
+                decision = self.release(selectedTargetKeyBefore=native)
+                if change:
+                    self.assertEqual((decision["action"], self.p.attempts), ("halt", 0))
+                else:
+                    self.assertEqual((decision["action"], decision["attackSequence"], self.p.attempts),
+                                     ("strike", 3, 1))
+
     def test_delayed_damage_rejects_rebinding_engagement_and_selection(self):
         def selected(f):
             f.update(targetId=A, target=dict(id=A, level=15, relation="hostile"))
@@ -310,7 +336,11 @@ class DefenseTests(unittest.TestCase):
             self.sparse_setup()
             def selected(f):
                 f.update(targetId=target_id, target=dict(id=target_id, level=15, relation="hostile"))
-            self.onset(edit=selected)
+            self.assertEqual(self.read(combat=False), "watch")
+            self.assertEqual(self.read(incoming=True, edit=selected),
+                             "release-motion" if target_id == A else "halt")
+            if target_id != A:
+                self.assertEqual(self.p.reason, "unconfirmed-npc-selection")
             result = self.release(selectedTargetKeyBefore=str(int(native_id[1:], 16)))
             self.assertEqual(result["action"], expected)
         self.sparse_setup()
