@@ -8,10 +8,10 @@ from itertools import combinations, pairwise
 import math
 
 from scripts.physical_position_terrain import OFFSET, REFERENCE
-from scripts.verify_navigation_sweep import _cross, _sub, player_support_sweep, sweep
+from scripts.verify_navigation_sweep import _box, _cross, _sub, player_support_sweep, sweep
 from scripts.waypoint_bridge_transition import SHELL
 from scripts.waypoint_local_corridor import GUARD, RADIAL
-from scripts.waypoint_surface_profile import _point
+from scripts.waypoint_surface_profile import _point, profile
 
 
 # Enclose both bottom spheres. Reserve a further micron beyond the shell
@@ -103,3 +103,68 @@ class DeckResponse:
             raise ValueError("unresolved corrected deck shell")
         return dict(segments=len(path)-1, plannerGap=planner["approximateLowerBound"],
                     playerGap=player["approximateLowerBound"])
+
+
+class DeckStep:
+    """Resolve between simulated samples and verify every resulting chord."""
+
+    def __init__(self, response, floor):
+        self.model = response
+        self.floor = [(_box(face), face) for face in floor]
+        self.deck = [(_box(face), face) for face in response.deck]
+
+    def resolve(self, points):
+        if not 2 <= len(points) <= 32:
+            raise ValueError("invalid simulated step")
+        for p in points:
+            _point(p)
+        xmin, xmax, _, _, zmin, zmax = _box(points)
+
+        def nearby(faces, pad):
+            return [face for (left, right, _, _, near, far), face in faces
+                    if max(left-xmax, xmin-right, near-zmax, zmin-far) <= pad]
+
+        # Keep a full unit around every chord. For omitted faces one
+        # horizontal coordinate alone clears both capsules and the disk.
+        deck = nearby(self.deck, 1.)
+        far = 1.-RADIAL-SHELL-GUARD
+        if not deck:
+            return points, dict(segments=len(points)-1, rise=0., plannerGap=far-.5, playerGap=far-.25)
+        floor = nearby(self.floor, GUARD)
+        expanded, band, rise = [points[0]], [], 0.
+        half = self.model.half_band
+        for a, b in pairwise(points):
+            axis = 0 if abs(b[0]-a[0]) > abs(b[2]-a[2]) else 2
+            if a[axis] == b[axis]:
+                raise ValueError("stationary simulated step")
+            raw = profile([a, b], floor, offset=0.)
+            if raw["maxJump"] or raw["maxSlopeDegrees"] > math.degrees(math.atan(self.model.slope)):
+                raise ValueError("discontinuous or steep step")
+            knots = self.model.envelope(raw["pointsXYZ"])
+            for sample, knot in ((a, knots[0]), (b, knots[-1])):
+                if tuple(sample[::2]) != tuple(knot[::2]) or abs(sample[1]-knot[1]) > half+1e-9:
+                    raise ValueError("sample outside resolved support band")
+            band.extend(knots[1:] if band else knots)
+            for knot in knots[1:-1]:
+                t = (knot[axis]-a[axis])/(b[axis]-a[axis])
+                if not 0 < t < 1:
+                    raise ValueError("invalid interior split")
+                free = a[1]+t*(b[1]-a[1])
+                if free > knot[1]+half:
+                    raise ValueError("interpolated step above height band")
+                y = max(free, knot[1]-half)
+                rise = max(rise, y-free)
+                if rise > REFERENCE:
+                    raise ValueError("excessive interior rise")
+                expanded.append([knot[0], y, knot[2]])
+            expanded.append(b)
+        # All original samples are unchanged. The affine pieces between
+        # knots lie inside the swept band by convex interpolation.
+        result = self.model.verify(band, all_floors=deck)
+        result["plannerGap"] = min(far-.5, result["plannerGap"])
+        result["playerGap"] = min(far-.25, result["playerGap"])
+        result["rise"] = rise
+        if rise > GUARD:
+            straight = sweep(points, deck, horizontal_error=RADIAL, tracking_error=SHELL, refine_disk=True)
+            result["straightGap"] = straight["approximateLowerBound"]
+        return expanded, result

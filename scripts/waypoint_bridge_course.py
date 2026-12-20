@@ -24,7 +24,7 @@ from scripts.waypoint_bridge_anchors import anchor_radii, approach_radii
 from scripts.waypoint_bridge_contact_calibration import FloorContact, MARGIN as CONTACT_MARGIN
 from scripts.waypoint_bridge_floor import strip_projection
 from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL
-from scripts.waypoint_deck_response import DeckResponse, RESERVE
+from scripts.waypoint_deck_response import DeckResponse, DeckStep, RESERVE
 from scripts.waypoint_grade_pulse import slope_pulse_limit
 from scripts.waypoint_local_corridor import GUARD, RADIAL, MARGIN
 from scripts.waypoint_local_course import LATERAL, PADDING, LIMITS
@@ -295,6 +295,7 @@ class _Lane(TerrainFeedback):
         self.low, self.high = -PADDING, self.length+PADDING
         self.lateral, self.sample = LATERAL, sample
         self.faces, self.disk = faces, disk
+        self.support_step = None
         self.forward_limit = slope_pulse_limit(slope)
         self.model = dict(schema="rr2.simulated-bridge-strip/1", bearing=math.degrees(math.atan2(self.s, self.c)),
                           **LIMITS)
@@ -316,6 +317,25 @@ class _Lane(TerrainFeedback):
         bound = min(abs(y-predicted)+self.variation, local)
         _require(bound <= REFERENCE, "bridge height outside reference")
         return dict(along=along, lateral=lateral, heightBound=bound, predictedY=predicted)
+
+    def trace(self, start, goal, points, **bounds):
+        original = super().trace(start, goal, points, **bounds)
+        if self.support_step is None:
+            return original
+        step, stats = self.support_step
+        resolved, proof = step.resolve([_point(p) for p in points])
+        if len(resolved) != len(points):
+            original = super().trace(start, goal, [Position(*p) for p in resolved], **bounds)
+        stats["verifiedSteps"] += 1
+        stats["segments"] += proof["segments"]
+        stats["addedKnots"] += len(resolved)-len(points)
+        stats["maximumInteriorRise"] = max(stats["maximumInteriorRise"], proof["rise"])
+        for name in ("playerGap", "plannerGap"):
+            stats[name] = min(proof[name], stats[name]) if stats[name] is not None else proof[name]
+        if proof.get("straightGap", 1.) <= 0:
+            stats["unresolvedStraightSteps"] += 1
+            stats["worstStraightGap"] = min(stats["worstStraightGap"], proof["straightGap"])
+        return original
 
 
 def _strip(sources, start, end, count):
@@ -495,6 +515,11 @@ def _resolve_deck(legs, strips, free_height):
                    maximumRise=response.maximum_rise, evaluated=0, adjusted=0, largestRise=0.,
                    scope="Unilateral deck support on simulated feet before read errors. "
                          "The original unconstrained stress failures and live stop remain in force.")
+    summary["stepSweeps"] = steps = dict(verifiedSteps=0, segments=0, addedKnots=0,
+                                         maximumInteriorRise=0., playerGap=None, plannerGap=None,
+                                         unresolvedStraightSteps=0, worstStraightGap=0.)
+    for _, _, guard in legs:
+        guard.support_step = DeckStep(response, guard.faces), steps
 
     def height(guard, x, z):
         free = free_height(guard, x, z)

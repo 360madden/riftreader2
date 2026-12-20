@@ -593,6 +593,15 @@ class RetainedTests(unittest.TestCase):
         self.assertEqual(sum(p["segments"] for p in paths), 293)
         self.assertGreater(min(p["playerGap"] for p in paths), .0022)
         self.assertGreater(min(p["plannerGap"] for p in paths), 9e-7)
+        step = response["stepSweeps"]
+        self.assertGreater(step["verifiedSteps"], 150)
+        self.assertEqual(step["segments"], 2*step["verifiedSteps"]+step["addedKnots"])
+        self.assertGreater(step["unresolvedStraightSteps"], 0)
+        self.assertLess(step["worstStraightGap"], 0.)
+        self.assertGreater(step["maximumInteriorRise"], 0.)
+        self.assertLess(step["maximumInteriorRise"], course.REFERENCE)
+        self.assertGreater(step["plannerGap"], 0.)
+        self.assertGreater(step["playerGap"], 0.)
         self.assertEqual(r["motionOrdinals"], list(course.TRACKS))
         self.assertTrue(all(r[f"motion{n}"]["marginProved"] for n in course.TRACKS))
 

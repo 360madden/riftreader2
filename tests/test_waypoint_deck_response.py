@@ -3,7 +3,7 @@ import math
 import unittest
 
 from scripts.waypoint_bridge_transition import SHELL
-from scripts.waypoint_deck_response import DeckResponse
+from scripts.waypoint_deck_response import DeckResponse, DeckStep
 from scripts.verify_navigation_sweep import sweep
 
 
@@ -59,3 +59,33 @@ class ResponseTests(unittest.TestCase):
         for faces in ([], [[(0., 0., 0.), (1., 1., 0.), (0., 1., 0.)]], floor(0., 8., 0., 8.)):
             with self.assertRaises(ValueError):
                 DeckResponse(faces, [.146], reach=.551)
+
+    def test_unobserved_ridge_is_inserted_without_rewriting_the_three_samples(self):
+        faces = floor(-2., 0., -.2, 0.) + floor(0., 2., 0., -.2)
+        response = DeckResponse(faces, [.100001], reach=.551)
+        step = DeckStep(response, faces)
+        raw = [(x, response.offset-.1*abs(x), 0.) for x in (-.3, -.1, .1)]
+        saved = list(raw)
+        resolved, stats = step.resolve(raw)
+        self.assertEqual(raw, saved)
+        self.assertEqual([p for p in resolved if p in raw], raw)
+        self.assertIn([0., response.offset, 0.], resolved)
+        self.assertAlmostEqual(stats["rise"], .01)
+        self.assertLess(stats["straightGap"], 0.)
+        self.assertGreater(stats["plannerGap"], 0.)
+        self.assertGreater(stats["playerGap"], 0.)
+        self.assertEqual(stats["segments"], len(resolved)-1)
+
+    def test_step_rejects_bad_samples_and_excessive_interior_rise(self):
+        faces = floor(-2., 0., -.2, 0.) + floor(0., 2., 0., -.2)
+        response = DeckResponse(faces, [.100001], reach=.551)
+        step = DeckStep(response, faces)
+        a = (-.1, response.offset-.01, 0.)
+        with self.assertRaisesRegex(ValueError, "sample"):
+            step.resolve([a, (.1, response.offset-.011, 0.)])
+        with self.assertRaisesRegex(ValueError, "rise"):
+            step.resolve([(-.4, response.offset-.04, 0.), (.4, response.offset-.04, 0.)])
+        with self.assertRaises(ValueError):
+            step.resolve([a, a])
+        with self.assertRaises(ValueError):
+            step.resolve([a, (.1, math.nan, 0.)])
