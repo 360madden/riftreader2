@@ -20,6 +20,26 @@ class ProofTests(unittest.TestCase):
     def proof(self, **kw):
         return certify(self.model, self.deck, self.strip, width=1., padding=1., **kw)
 
+    def test_held_drift_is_separate_from_rounding_and_proposal_errors(self):
+        control = DeckResponse(self.deck, [.100001], reach=.551, finite=True)
+        self.model = adjusted = DeckResponse(self.deck, [.100001], reach=.551, finite=True, held_drift=True)
+        drift = 4*2**-14
+        self.assertEqual(adjusted.held_drift_y, drift)
+        self.assertEqual((adjusted.low, adjusted.half_band, adjusted.radial),
+                         (control.low, control.half_band, control.radial))
+        self.assertGreaterEqual(adjusted.vertical-adjusted.half_band, drift+2**-15)
+        self.assertAlmostEqual(adjusted.maximum_rise-control.maximum_rise, drift)
+        self.assertGreater(self.proof()["plannerGap"], 9e-7)
+        # Reusing the old planes or paying only for binary32 must fail.
+        adjusted.finite = control.finite
+        with self.assertRaisesRegex(ValueError, "insufficient support"):
+            self.proof()
+        adjusted.vertical = control.vertical
+        with self.assertRaisesRegex(ValueError, "insufficient vertical"):
+            self.proof()
+        with self.assertRaises(ValueError):
+            DeckResponse(self.deck, [.100001], reach=.551, finite=True, held_drift=1)
+
     def test_both_caps_cover_whole_rectangle_and_finite_face_planes(self):
         planes = [[(.1, 0., self.model.offset)]]*2
         report = self.proof(local_planes=planes)

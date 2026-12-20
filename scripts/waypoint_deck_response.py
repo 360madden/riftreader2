@@ -27,6 +27,10 @@ LIMIT_XYZ = (8192., 1024., 4096.)
 ROUNDING_XYZ = tuple(value * 2**-25 for value in LIMIT_XYZ)
 ROUNDING_XZ = math.hypot(ROUNDING_XYZ[0], ROUNDING_XYZ[2])
 ROUNDING_DISTANCE = math.hypot(*ROUNDING_XYZ)
+# Four whole binary32 Y steps at the Watch elevation. This is the smallest
+# whole-step stress above the retained West W shortfall (0.00021313343).
+# It is additional to rounding and is not a measured bridge response.
+HELD_DRIFT_Y = 8*ROUNDING_XYZ[1]
 
 
 class DeckResponse:
@@ -41,8 +45,9 @@ class DeckResponse:
     height increases with radius. Include binary32 rounding after resolution
     in addition to both original errors. Both capsules get independent sweeps.
     """
-    def __init__(self, deck, slopes, *, reach, finite=False, terrain=()):
+    def __init__(self, deck, slopes, *, reach, finite=False, terrain=(), held_drift=False):
         if (not deck or not slopes or type(reach) not in (float, int) or type(finite) is not bool
+                or type(held_drift) is not bool or (held_drift and not finite)
                 or not REACH+ROUNDING_XZ+GUARD <= reach <= 1
                 or any(type(s) not in (float, int) or not 0 <= s < 1/math.sqrt(3) for s in slopes)):
             raise ValueError("invalid deck support coverage")
@@ -62,10 +67,14 @@ class DeckResponse:
         self.low = OFFSET - REFERENCE - m*RADIAL - GUARD
         self.half_band = .25*(math.hypot(1., m)-1) + REFERENCE + m*RADIAL + GUARD
         self.radial = math.nextafter(RADIAL+ROUNDING_XZ, math.inf)
-        self.vertical = math.nextafter(self.half_band+ROUNDING_XYZ[1], math.inf)
+        self.held_drift_y = HELD_DRIFT_Y if held_drift else 0.
+        # Raise the required support and charge the same independent error
+        # again at verification. The original free proposal is unchanged.
+        post = ROUNDING_XYZ[1]+self.held_drift_y
+        self.vertical = math.nextafter(self.half_band+post, math.inf)
 
         def offset(g):
-            return REACH*math.hypot(1., g) + abs(g)*self.radial + ROUNDING_XYZ[1] - RADIUS
+            return REACH*math.hypot(1., g) + abs(g)*self.radial + post - RADIUS
 
         self.offset = offset(m)
         self.maximum_rise = self.offset - self.low
@@ -77,7 +86,7 @@ class DeckResponse:
         grade = min(slopes)
         self.ends = [(g, max(y-g*x for face in self.supports for x, y, _ in face)+offset(g))
                      for g in (grade, -grade)]
-        self.finite = (DeckPlanes(self.supports, reach=REACH, radial=self.radial, round_y=ROUNDING_XYZ[1],
+        self.finite = (DeckPlanes(self.supports, reach=REACH, radial=self.radial, round_y=post,
                                   radius=RADIUS) if finite else None)
 
     def _levels(self, x, raw):

@@ -59,7 +59,10 @@ def certify(response, floors, strips, *, width, padding, local_planes=None):
     # Charge the full sample tolerance and binary32 uncertainty, plus
     # separate 1e-8 guards for arithmetic and the strict sweep predicate.
     guard = F(1, 100_000_000)
-    dy = max(ry, F(response.vertical)-F(response.half_band)) + F(SAMPLE_TOLERANCE) + guard
+    post = F(response.vertical)-F(response.half_band)
+    if post < ry+F(response.held_drift_y):
+        raise ValueError("insufficient vertical error coverage")
+    dy = post + F(SAMPLE_TOLERANCE) + guard
     shell = F(SHELL)+guard
     radii = (F(1, 2), F(1, 4))
     reach = math.nextafter(float(radial+F(REACH)), math.inf)
