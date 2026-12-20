@@ -24,6 +24,7 @@ from scripts.waypoint_bridge_anchors import anchor_radii, approach_radii
 from scripts.waypoint_bridge_contact_calibration import FloorContact, MARGIN as CONTACT_MARGIN
 from scripts.waypoint_bridge_floor import strip_projection
 from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL
+from scripts.waypoint_deck_proof import certify
 from scripts.waypoint_deck_response import DeckResponse, DeckStep, LIMIT_XYZ, RESERVE, ROUNDING_DISTANCE, ROUNDING_XYZ
 from scripts.waypoint_grade_pulse import slope_pulse_limit
 from scripts.waypoint_local_corridor import GUARD, RADIAL, MARGIN
@@ -518,17 +519,19 @@ def _rounded_obstacles(strips):
     return minimum
 
 
-def _resolve_deck(legs, strips, free_height):
+def _resolve_deck(root, legs, strips, free_height):
     """Resolve only simulated proposals. All read errors are applied later."""
     _require(legs, "missing bridge course")
     deck = legs[0][2].deck
     slopes = [s["grade"]["maximumSlope"] for s in strips]
     response = DeckResponse(deck, slopes, reach=REACH)
+    floors = pins._load(Path(root)/"livecheck-connect-02/west-plaza-model.json", pins.MODEL)["supports"]
+    proof = certify(response, floors, strips, width=WIDTH, padding=PAD)
     paths = []
     for i, lateral, raw in _response_lines(legs, strips):
         band = response.envelope(raw)
         paths.append(dict(strip=i, lateral=lateral, **response.verify(band)))
-    summary = dict(deckFaces=len(deck), paths=paths, horizontalError=RADIAL, heightError=REFERENCE,
+    summary = dict(deckFaces=len(deck), stripProof=proof, paths=paths, horizontalError=RADIAL, heightError=REFERENCE,
                    sweptHalfBand=response.half_band, shell=SHELL, constructionReserve=RESERVE,
                    roundingXYZ=ROUNDING_XYZ, effectiveRadial=response.radial, effectiveHeightError=response.vertical,
                    roundedObstacleGap=_rounded_obstacles(strips),
@@ -773,7 +776,7 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
         return dict(status="blocked", reason="unresolved motion " + ", ".join(unresolved), strips=strips,
                     liveStopXYZ=TIP, anchorExtentsVerified=False, **LIMITS, **extra)
     if resolve_deck:
-        height, extra["deckResponse"] = _resolve_deck(legs, strips, height)
+        height, extra["deckResponse"] = _resolve_deck(root, legs, strips, height)
         extra["bridgeReserveEnabled"] = bridge_reserve
     options = dict(west_bypass=west_bypass, bridge_reserve=bridge_reserve)
     if from_west:

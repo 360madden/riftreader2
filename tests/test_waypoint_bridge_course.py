@@ -636,6 +636,12 @@ class RetainedTests(unittest.TestCase):
         self.assertTrue(all(not strip["stressedCenterlineShellClear"] for strip in r["strips"]))
         response = r["deckResponse"]
         self.assertEqual(response["deckFaces"], 76)
+        proof = response["stripProof"]
+        self.assertEqual((proof["width"], proof["padding"]), (course.WIDTH, course.PAD))
+        self.assertEqual([s["visibleFaces"] for s in proof["strips"]], [29, 9, 81])
+        self.assertGreater(proof["plannerGap"], 9e-7)
+        self.assertGreater(proof["playerGap"], 0.)
+        self.assertTrue(proof["STOP"])
         self.assertGreater(response["adjusted"], 0)
         self.assertGreater(response["evaluated"], response["adjusted"])
         self.assertLessEqual(response["largestRise"], response["maximumRise"])
