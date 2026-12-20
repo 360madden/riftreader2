@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts import physical_defense_window as window
 from scripts import physical_survival_stream as stream
@@ -150,6 +150,26 @@ class DefenseWindowTests(unittest.TestCase):
             self.assertNotIn("--nonce", child(True).args)
             self.assertIn("--standby", child(True).args)
 
+    def test_standby_requires_final_guard_before_single_strike_write(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(window, "_owner_start_ticks", return_value=970), \
+                patch.object(window, "last_input", side_effect=[7, 7, 9]), patch.object(window, "datetime") as clock:
+            stop = window.StopSignal(Path(tmp))
+            child = window._NativeWindow("reader", TARGET, 42, 100, REVIEW, stop, True)
+            child.owner = (12, 970)
+            child.process, child.lines = Mock(), Mock()
+            clock.now.return_value = NOW
+            reply = dict(native(True), stopFile=str(stop.stop_file))
+            child.lines.get.return_value = json.dumps(reply).encode()
+            with self.assertRaisesRegex(window.DefenseError, "missing-strike-guard"):
+                child.call("strike 100")
+            guard = Mock(side_effect=child.process.stdin.write.assert_not_called)
+            self.assertEqual(child.call("strike 100", before_strike=guard), reply)
+            with self.assertRaisesRegex(window.DefenseError, "stopped"):
+                child.call("strike 100", before_strike=guard)
+            guard.assert_called_once_with()
+            child.process.stdin.write.assert_called_once_with(b"strike 100\n")
+            self.assertEqual(child.tick, 9)
+
 
 class MonitorBoundaryTests(unittest.TestCase):
     """Use the ordered stream, sparse observations, policy and simulated native receipts."""
@@ -166,11 +186,11 @@ class MonitorBoundaryTests(unittest.TestCase):
         def utc():
             return self.w.review["reviewTicks"]+round((age+self.src.clock-start)*window.TICKS_PER_SECOND)
 
-        def standby(message):
+        def standby(message, **kwargs):
             if message == "idle 37":
                 self.feed.commands.append(message)
                 return self.src.native(operation="idle-check", combat=False)
-            return self.feed.native(message)
+            return self.feed.native(message, **kwargs)
 
         def read():
             request = self.w.stream._finish_after

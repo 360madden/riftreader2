@@ -143,7 +143,10 @@ class EncounterTests(unittest.TestCase):
         self.assertTrue(self.w.stream._thread.is_alive())
         self.check_strike()
 
-    def native(self, command):
+    def native(self, command, *, before_strike=None):
+        self.assertEqual(command.startswith("strike "), callable(before_strike))
+        if before_strike:
+            before_strike()
         if command == "idle 37":
             self.commands.append(command)
             idle = self.src.native(operation="idle-check", combat=False)
@@ -330,13 +333,13 @@ class EncounterTests(unittest.TestCase):
             self.push(incoming=True, combat=False, hp=96)
             return task
 
-        def standby(command):
+        def standby(command, **kwargs):
             if command == "idle 37":
                 self.commands.append(command)
                 return self.src.native(operation="idle-check", combat=False)
             task.result.assert_called_once()
             self.assertEqual(w.native.tick, 300)
-            return self.native(command)
+            return self.native(command, **kwargs)
 
         receive = w.stream.next
         later = iter([{}, {}, {}, dict(hit=True)])
@@ -512,6 +515,36 @@ class EncounterTests(unittest.TestCase):
             self.w.observe()
         self.assertEqual(self.commands, ["ready 37 0"])
         self.assertIsNone(self.w.release)
+
+    def test_blocker_during_final_native_tick_check_prevents_strike_write(self):
+        self.push(incoming=True)
+        w = self.w
+        with patch.object(window, "_owner_start_ticks", return_value=17):
+            child = window._NativeWindow(w.reader, w.target, w.key, w.maximum, w.review, w.stop, True)
+        child.process, child.lines = Mock(), Mock()
+        child.lines.get.return_value = None
+
+        def tick():
+            if not w.stream.pending():
+                self.push(edit=blocked)
+            return 37
+
+        def standby(command, **kwargs):
+            if command.startswith("ready "):
+                return self.native(command)
+            with patch.object(window, "last_input", side_effect=tick):
+                return child.call(command, **kwargs)
+
+        with patch.object(w.native, "call", side_effect=standby), \
+                self.assertRaisesRegex(stream.StreamError, "not-current"):
+            w.observe()
+        with self.assertRaisesRegex(stream.StreamError, "not-current"):
+            self.stream_context.close()
+        child.process.stdin.write.assert_not_called()
+        child.lines.get.assert_not_called()
+        self.assertTrue(w.stop.is_set() and w.stop.stop_file.is_file())
+        self.assertEqual(self.commands, ["ready 37 0"])
+        self.assertIsNone(w.release)
 
     def test_selection_change_and_return_during_preflight_cannot_be_hidden(self):
         def select_caster(frame):

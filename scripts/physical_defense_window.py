@@ -240,10 +240,16 @@ class _NativeWindow:
         if kind is None:
             _check(code == 0 and self.lines.get_nowait() is None, "unverified-controller-cleanup")
 
-    def call(self, message):
+    def call(self, message, *, before_strike=None):
         _check(not self.stop.is_set() and not self.stop.stop_file.exists() and not self.ended, "stopped")
         _check(not self.alert or message is not None and not message.startswith("idle "), "motion-revoked")
         _check(last_input() == self.tick, "external-input")
+        sent = message is not None and message.startswith("strike ")
+        if sent:
+            # The sampler can publish while the foreground tick is read.
+            # Validate the owner's exact approval before writing to standby.
+            _check(callable(before_strike), "missing-strike-guard")
+            before_strike()
         now = time.monotonic()
         if message is not None:
             self.process.stdin.write((message+"\n").encode("ascii"))
@@ -255,7 +261,6 @@ class _NativeWindow:
             raise DefenseError("native-timeout") from exc
         _check(data is not None and len(data) <= 16384, "missing-native-receipt")
         receipt = json.loads(data, object_pairs_hook=_strict_object)
-        sent = message is not None and message.startswith("strike ")
         idle = message is None or message.startswith("idle ")
         self.ended = sent or receipt.get("status") in ("blocked", "halted")
         self.logs.append({"elapsedSeconds": time.monotonic()-now, "receipt": receipt})
@@ -366,9 +371,12 @@ class DefenseWindow:
     def remaining(self):
         return MAX_REVIEW - (utc_ticks()-self.review["reviewTicks"])/TICKS_PER_SECOND
 
-    def _guard(self):
+    def _authority(self):
         _check(not self.stop.is_set() and not self.stop.stop_file.exists()
                and not self.stream.failure and 0 < self.remaining() <= MAX_REVIEW, "expired-or-stopped")
+
+    def _guard(self):
+        self._authority()
         _check(last_input() == self.native.tick, "intervening-input")
 
     def _record(self, decision):
@@ -427,10 +435,15 @@ class DefenseWindow:
         candidate = self._record(self.policy.released(ready, now=time.monotonic(), stop=self.stop.is_set()))
         if candidate["action"] != "strike":
             return candidate
-        self.stream.require_current(self.last)
+        approved = self.last
+
+        def before_strike():
+            self.stream.require_current(approved)
+            self._authority()
+            _check(self._monitor_open(deadline), "monitor-expired-during-preflight")
+
         self._guard()
-        _check(self._monitor_open(deadline), "monitor-expired-during-preflight")
-        result = self.native.call("strike " + str(candidate["attackTicksCandidate"]))
+        result = self.native.call("strike " + str(candidate["attackTicksCandidate"]), before_strike=before_strike)
         self.release = time.monotonic()
         self._record(self.policy.receipt(result, now=self.release, stop=self.stop.is_set()))
         self.stream.mark_release(self.release, candidate["abilityId"])
