@@ -10,6 +10,7 @@ import math
 from scripts.physical_position_terrain import OFFSET, REFERENCE
 from scripts.verify_navigation_sweep import _box, _cross, _sub, player_support_sweep, sweep
 from scripts.waypoint_bridge_transition import SHELL
+from scripts.waypoint_deck_planes import DeckPlanes, height_knots
 from scripts.waypoint_local_corridor import GUARD, RADIAL
 from scripts.waypoint_surface_profile import _point, profile
 
@@ -40,8 +41,8 @@ class DeckResponse:
     height increases with radius. Include binary32 rounding after resolution
     in addition to both original errors. Both capsules get independent sweeps.
     """
-    def __init__(self, deck, slopes, *, reach):
-        if (not deck or not slopes or type(reach) not in (float, int)
+    def __init__(self, deck, slopes, *, reach, finite=False):
+        if (not deck or not slopes or type(reach) not in (float, int) or type(finite) is not bool
                 or not REACH+ROUNDING_XZ+GUARD <= reach <= 1
                 or any(type(s) not in (float, int) or not 0 <= s < 1/math.sqrt(3) for s in slopes)):
             raise ValueError("invalid deck support coverage")
@@ -70,16 +71,48 @@ class DeckResponse:
         grade = min(slopes)
         self.ends = [(g, max(y-g*x for face in deck for x, y, _ in face)+offset(g))
                      for g in (grade, -grade)]
+        self.finite = (DeckPlanes(deck, reach=REACH, radial=self.radial, round_y=ROUNDING_XYZ[1], radius=RADIUS)
+                       if finite else None)
 
     def _levels(self, x, raw):
         return raw+self.low, raw+self.offset, *(b+g*x for g, b in self.ends)
 
-    def apply(self, x, raw, free):
+    def apply(self, x, raw, free, *, z=None):
         if (any(type(v) not in (int, float) or not -1e7 <= v <= 1e7 for v in (x, raw, free))
                 or not raw+self.low <= free <= raw+self.low+2*self.half_band):
             raise ValueError("simulated height outside support envelope")
         _, *levels = self._levels(x, raw)
+        if self.finite is not None:
+            levels.append(self.finite.minimum(x, z))
         return max(free, min(levels))
+
+    def _finite_path(self, raw_line):
+        """Intersect the finite support profile with both bank planes and the grade bound."""
+        path = []
+        for a, b in pairwise(raw_line):
+            def at(u):
+                return a if u == 0 else b if u == 1 else [p+u*(q-p) for p, q in zip(a, b)]
+
+            axis = 0 if abs(b[0]-a[0]) > abs(b[2]-a[2]) else 2
+            resolution = 4*math.ulp(LIMIT_XYZ[axis])
+            for (s, low), (t, high) in pairwise(self.finite.profile(a, b)):
+                left, right = at(s), at(t)
+                floor, *caps = zip(self._levels(*left[:2]), self._levels(*right[:2]))
+                caps.append((low, high))
+                # max(free lower bound, min(all upper supports)). Include
+                # every interior branch change, even on a single raw face.
+                for u, y in height_knots([[floor], caps]):
+                    if u == 0 and path:
+                        continue
+                    p = right if u == 1 else at(s+u*(t-s))
+                    # Adjacent branches can round to the same XYZ station.
+                    # Keep every raw seam and omit only sub-resolution
+                    # switches. The final polylines still require sweeps.
+                    if path and not (u == t == 1) and min(
+                            abs(p[axis]-q[axis]) for q in (path[-1], b)) <= resolution:
+                        continue
+                    path.append([p[0], y+self.half_band, p[2]])
+        return path
 
     def envelope(self, raw_line):
         """Lowest resolved root plus half the *entire* original Y band.
@@ -89,6 +122,9 @@ class DeckResponse:
         The floor profile is already split at every seam. Also split at
         all interior changes of order of the affine height constraints.
         """
+        if self.finite is not None:
+            return self._finite_path(raw_line)
+
         def knot(p):
             x, raw, z = p
             y = self.apply(x, raw, raw+self.low)

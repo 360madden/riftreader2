@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import waypoint_bridge_floor_trial as trial
-from scripts.verify_navigation_sweep import sweep
+from scripts.verify_navigation_sweep import player_support_sweep, sweep
 
 
 ROOT = Path(__file__).resolve().parents[1]/"artifacts/patch-recovery/patch-20261219-01"
@@ -18,6 +18,37 @@ TRACKS = trial.course.seam.ARCHIVE/"post-update-20261219-legion/bridge-assets-01
 
 
 class TrialTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT/"livecheck-archive-02/p0384-body02.obj").is_file() and
+                         all(p.is_file() for p in trial.course._motion_paths(TRACKS, None, None).values()),
+                         "pinned LEGION terrain and tracks unavailable")
+    def test_finite_support_exports_the_real_deck_band_and_unexpanded_terrain(self):
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as out:
+            path = Path(tmp)/"finite.json"
+            self.assertEqual(trial.main([str(ROOT), "--motion-root", str(TRACKS), "--finite-deck",
+                                         "--out", str(path)]), 0)
+            data = path.read_bytes()
+        doc = json.loads(data)
+        self.assertEqual(json.loads(out.getvalue())["sha256"], hashlib.sha256(data).hexdigest().upper())
+        self.assertEqual(doc["schema"], "rr2.stopped-support-test/3")
+        self.assertTrue(doc["STOP"] and doc["simulationOnly"])
+        self.assertFalse(doc["inputSent"] or doc["executionEligible"] or doc["contactResponseVerified"])
+        self.assertEqual((doc["shell"], doc["terrainTrialShell"], doc["obstacleMargin"]), (.050001, 0., .30))
+        self.assertAlmostEqual(doc["centerOffsetMax"]-doc["centerOffsetMin"], doc["maxRise"])
+        self.assertEqual(doc["stripProof"]["localPlanes"], 531)
+        self.assertGreater(doc["stripProof"]["plannerGap"], 9e-7)
+        self.assertGreater(min(row["terrain"]["plannerGap"] for row in doc["checks"]), .038)
+        self.assertGreater(min(row["terrain"]["playerGap"] for row in doc["checks"]), .038)
+        self.assertEqual(len(doc["paths"]), 9)
+        self.assertEqual(sum(len(row["pointsXYZ"])-1 for row in doc["paths"]), 746)
+        deck = trial.course._sources(ROOT)["deck"]
+        for path in doc["paths"]:
+            single = [struct.unpack("<3f", struct.pack("<3f", *p)) for p in path["pointsXYZ"]]
+            for check in (sweep, player_support_sweep):
+                hit = check(single, deck, horizontal_error=.01, height_error=doc["height_error"],
+                            tracking_error=.050001, refine_disk=True)
+                self.assertTrue(hit["positiveSeparationProved"])
+                self.assertGreater(hit["approximateLowerBound"], 1e-5)
+
     def test_unresolved_motion_never_exports_a_band(self):
         with TemporaryDirectory() as tmp, patch.object(trial.course, "prepare", return_value=([], [{}]*3)), \
                 redirect_stdout(StringIO()) as out:

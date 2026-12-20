@@ -14,6 +14,27 @@ def floor(a, b, u, v):
 
 
 class ResponseTests(unittest.TestCase):
+    def test_finite_footprint_retains_low_flat_samples_and_splits_near_a_ramp(self):
+        deck = floor(-4., 0., 0., 0.) + floor(0., 4., 0., .56)
+        control = DeckResponse(deck, [.140001], reach=.551)
+        model = DeckResponse(deck, [.140001], reach=.551, finite=True)
+        self.assertGreater(control.apply(-1., 0., .054), .054)
+        self.assertEqual(model.apply(-1., 0., .054, z=0.), .054)
+        with self.assertRaises(ValueError):
+            model.apply(-1., 0., .054)
+        line = [(-1., 0., 0.), (0., 0., 0.), (1., .14, 0.)]
+        path = model.envelope(line)
+        self.assertGreater(len(path), 3)
+        self.assertTrue(any(-.1 < p[0] < 0 for p in path))
+        self.assertGreater(model.verify(path)["plannerGap"], 0.)
+        for a, b in zip(path, path[1:]):
+            for i in range(21):
+                x, y, z = (p+(q-p)*i/20 for p, q in zip(a, b))
+                raw = max(0., x*.14)
+                bound = model.apply(x, raw, raw+model.low, z=z)
+                self.assertAlmostEqual(y-model.half_band, bound, places=9)
+                self.assertLessEqual(bound, control.apply(x, raw, raw+control.low)+1e-12)
+
     def test_only_low_simulated_feet_rise_and_untrusted_heights_stop(self):
         model = DeckResponse(floor(0, 8, 10, 10), [.14, .1], reach=.551)
         self.assertLess(model.maximum_rise, .020327)

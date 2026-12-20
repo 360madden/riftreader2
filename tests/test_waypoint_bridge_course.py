@@ -557,6 +557,10 @@ class GeometryTests(unittest.TestCase):
                 self.assertFalse(row["inputSent"] or row["executionEligible"])
         with self.assertRaises(ValueError):
             course.review(ROOT, resolve_deck=1, detour=True, motion_root=TRACK_ROOT)
+        with self.assertRaises(ValueError):
+            course.review(ROOT, finite_deck=1, detour=True, motion_root=TRACK_ROOT)
+        with self.assertRaisesRegex(ValueError, "unbiased"):
+            course.review(ROOT, finite_deck=True, detour=True, motion_root=TRACK_ROOT, tangent_gap_y=.01)
 
     def test_west_requires_exact_settled_bytes_pass_and_station(self):
         with TemporaryDirectory() as temp:
@@ -625,6 +629,29 @@ class GeometryTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/course.player.OWNER/"report.json").is_file(), "LEGION archive unavailable")
 class RetainedTests(unittest.TestCase):
+    @unittest.skipUnless(all(p.is_file() for p in course._motion_paths(TRACK_ROOT, None, None).values()),
+                         "pinned motion archive unavailable")
+    def test_finite_deck_continuous_replay_with_reentry_reserve(self):
+        r = course.review(ROOT, motion_root=TRACK_ROOT, detour=True, finite_deck=True, bridge_reserve=True)
+        self.assertTrue(r["STOP"] and r["finiteDeck"] and r["bridgeReserveEnabled"])
+        self.assertFalse(r["inputSent"] or r["executionEligible"] or r["contactResponseVerified"])
+        self.assertEqual(r["liveStopXYZ"], course.TIP)
+        self.assertTrue(all(not strip["stressedCenterlineShellClear"] for strip in r["strips"]))
+        self.assertTrue(r["results"][0]["finished"])
+        self.assertGreater(r["results"][0]["bridgeReserve"]["pulses"], 0)
+        response = r["deckResponse"]
+        self.assertEqual(response["stripProof"]["localPlanes"], 531)
+        self.assertGreater(response["roundedObstacleGap"], .53)
+        self.assertGreater(response["evaluated"], response["adjusted"])
+        self.assertGreater(response["adjusted"], 0)
+        self.assertEqual(sum(p["segments"] for p in response["paths"]), 746)
+        step = response["stepSweeps"]
+        self.assertGreater(step["verifiedSteps"], 800)
+        self.assertEqual(step["segments"], 2*step["verifiedSteps"]+step["addedKnots"])
+        self.assertGreater(step["unresolvedStraightSteps"], 0)
+        self.assertGreater(step["plannerGap"], 0.)
+        self.assertGreater(step["playerGap"], .00014)
+
     @unittest.skipUnless(all(p.is_file() for p in course._motion_paths(TRACK_ROOT, None, None).values()),
                          "pinned motion archive unavailable")
     def test_response_rechecks_nine_full_paths_and_feeds_the_stopped_model(self):
