@@ -100,7 +100,12 @@ class MotionGate:
         except DefenseError:
             self.check()
             raise
+        approved = self.window.last
         self.check()
+        # check() services attacks first, but may also consume a new passive
+        # row whose target and ability were never checked for this motion.
+        if self.window.last is not approved:
+            raise wp.Stopped("Observation changed after idle check. Review required.")
 
     def wait(self, seconds):
         deadline = time.monotonic()+seconds

@@ -181,6 +181,30 @@ class PendingSurvivalTests(unittest.TestCase):
             self.gate.pool.submit.assert_not_called()
             self.w.monitor.assert_not_called()
 
+    def test_update_after_idle_validation_cannot_replace_the_reviewed_motion_row(self):
+        with self.w.stream:
+            self.baseline()
+            self.w.native.call = Mock(return_value={})
+            self.w.lease = Mock(spec=["check"])
+
+            def after_idle():
+                defense.DefenseWindow.idle_check(self.w)
+                update = frame(3)
+                update["sweepingStrike"]["readiness"] = "blocked"
+                self.feed.push(update)
+                self.feed.requests.get(timeout=1)
+
+            self.w.idle_check.side_effect = after_idle
+            self.gate.pool.submit.side_effect = AssertionError("unreviewed movement")
+            with self.assertRaisesRegex(stage.wp.Stopped, "Observation changed"):
+                self.move()
+            self.w.native.call.assert_called_once_with("idle 7")
+            self.assertEqual(self.w.last.report["sequence"], 3)
+            self.assertIsNone(defense._ready(self.w.last.frame, True))
+            self.assertEqual(self.gate.pulses, 0)
+            self.gate.pool.submit.assert_not_called()
+            self.w.monitor.assert_not_called()
+
     def test_stale_observation_fails_closed(self):
         with self.assertRaisesRegex(stream.StreamError, "stale"), self.w.stream:
             self.baseline()

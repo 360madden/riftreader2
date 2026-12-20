@@ -238,6 +238,12 @@ class WaypointDefense:
                      and abs(sampled-clock-self._offset) <= .35, "frame-gap")
         if self._sparse:
             _require(sparse_observation(frame, report), "unsafe-sparse-observation")
+            if self._attack is not None and self._deferred is None:
+                # Compare every publication while awaiting motion release or
+                # native readiness. A later return to the same target is unsafe.
+                attack = self._attack[4]
+                _require(_selection(frame, attack) == _selection(self._frame, attack),
+                         "changed-attack-selection")
         else:
             _require(report["dead"] is False and report["health"] and not report["counters"]["deathSequence"]
                      and not report["counters"]["deadSequence"], "dead-or-unavailable")

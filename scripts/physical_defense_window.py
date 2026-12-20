@@ -375,10 +375,14 @@ class DefenseWindow:
         while not self.stream.caught_up(self.last):
             self._next(pending=preflight)
 
-    def _pin(self, receipt, completed):
+    def _pin(self, receipt, completed, *, preflight=False):
+        self._drain(preflight=preflight)
         self._fresh = (completed, receipt)
         self.lease.check()
         self._guard()
+        # The sampler keeps running during identity and foreground checks.
+        # Include those rows in this same request, before deciding on it.
+        self._drain(preflight=preflight)
 
     def _monitor_open(self, deadline):
         return deadline is None or (time.monotonic() < deadline and self.remaining() > 1.5)
@@ -399,8 +403,7 @@ class DefenseWindow:
             return self.decision
         ready = self.native.call(f"ready {self.native.tick} {key}")
         completed = time.monotonic()
-        self._drain(preflight=True)
-        self._pin(ready, completed)
+        self._pin(ready, completed, preflight=True)
         candidate = self._record(self.policy.released(ready, now=time.monotonic(), stop=self.stop.is_set()))
         if candidate["action"] != "strike":
             return candidate
@@ -425,7 +428,6 @@ class DefenseWindow:
             return None
         native = self.native.call("idle "+str(self.native.tick))
         completed = time.monotonic()
-        self._drain()
         self._pin(native, completed)
         if monitoring and (self.stream.hazardous or self.stop.movement_file.exists()):
             return native

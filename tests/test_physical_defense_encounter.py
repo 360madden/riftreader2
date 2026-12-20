@@ -5,6 +5,7 @@ receipts are invented. Synchronize on the next read, never on wall-clock sleeps.
 """
 from contextlib import ExitStack
 from datetime import datetime
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,9 +13,11 @@ import unittest
 from unittest.mock import Mock, patch
 import uuid
 
+from scripts import guarded_terrain_waypoint as stage
 from scripts import physical_defense_window as window
 from scripts import physical_survival_stream as stream
 from tests import test_waypoint_defense as fixtures
+from tests import test_waypoint_motion_interlock as motion
 from tests.test_physical_survival_stream import Feed
 
 
@@ -150,7 +153,7 @@ class EncounterTests(unittest.TestCase):
         self.assertFalse(self.w.stop.is_set())
         self.commands.append(command)
         src = self.src
-        if command == "ready 37 0":
+        if command == f"ready {self.w.native.tick} 0":
             receipt = src.native()
             src.clock += .08
             if self.during_ready:
@@ -247,6 +250,72 @@ class EncounterTests(unittest.TestCase):
             self.w.idle_check()
         self.assertEqual(self.commands, ["idle 37"])
         self.assertTrue(self.w.stop.movement_file.is_file())
+
+    def test_damage_during_walk_waits_for_verified_release_and_delayed_combat(self):
+        w = self.w
+        gate = stage.MotionGate(w, Mock())
+        # After the pose at +200 ms, the synthetic W hold spans +390 to
+        # +412 ms. The damage publication arrives at +400 ms, before key-up.
+        with patch.object(motion, "BASE", self.src.utc(.37)):
+            receipt, pins = motion.position_fixture("w", stopped=True, completed=False)
+        interlock = receipt["interlock"]
+        w.native.owner = pins["owner"]
+        interlock.update(windowHandle=hex(w.target["hwnd"]), stopFile=str(w.stop.movement_file),
+                         playerKey=str(w.key), expectedInputTick=w.native.tick, health=100, maximumHealth=100)
+        interlock["positionCheck"]["unitKey"] = receipt["xyzFeedback"]["beforeXYZ"]["unitKey"] = str(w.key)
+        x, y, z = pins["expected_position"]
+        self.push(combat=False, edit=lambda f: f["player"].update(coordX=x, coordY=y, coordZ=z))
+        w._next()
+        task = Mock()
+        task.done.side_effect = [False, True]
+
+        def released():
+            self.assertTrue(w.stop.movement_file.is_file())
+            self.assertEqual(self.commands, ["idle 37"])
+            self.src.clock += .1
+            return SimpleNamespace(stdout=json.dumps(receipt), returncode=2)
+
+        task.result.side_effect = released
+
+        def interrupted_walk(*_):
+            self.push(incoming=True, combat=False, hp=96)
+            return task
+
+        def standby(command):
+            if command == "idle 37":
+                self.commands.append(command)
+                return self.src.native(operation="idle-check", combat=False)
+            task.result.assert_called_once()
+            self.assertEqual(w.native.tick, 300)
+            return self.native(command)
+
+        receive = w.stream.next
+        later = iter([{}, {}, {}, dict(hit=True)])
+
+        def next_packet():
+            if not w.stream.pending():
+                task.result.assert_called_once()
+                self.push(hp=96, **next(later))
+            return receive()
+
+        gate.pool.submit.side_effect = interrupted_walk
+        w.native.call = standby
+        command = [str(w.reader), "move-key", "--execute", "--no-focus", "--trace-xyz"]
+        pose = SimpleNamespace(position=stage.wp.Position(x, y, z), acquired=stage.time.monotonic())
+        with patch.object(w.stream, "next", side_effect=next_packet), \
+                patch.object(stage, "last_input", return_value=300), patch.object(stage, "datetime") as clock, \
+                patch.object(window, "last_input", side_effect=lambda: 300 if task.result.called else 37):
+            clock.now.side_effect = lambda _: self.src.utc(0)
+            with self.assertRaises(stage.wp.Stopped):
+                gate.move(Mock(), command, SimpleNamespace(key="w", hold_ms=100), pose)
+            with self.assertRaises(stage.wp.Stopped):
+                gate.check()
+        gate.pool.submit.assert_called_once()
+        self.assertEqual(self.commands[:2], ["idle 37", "ready 300 0"])
+        self.assertEqual(len(self.commands), 3)
+        self.assertTrue(self.commands[-1].startswith("strike "))
+        self.assertTrue(gate.interrupted and w.hit["candidate"] and w.stop.movement_file.is_file())
+        self.assertFalse(any(d["automaticResume"] for d in w.log))
 
     def test_monitor_handles_attack_queued_during_idle_receipt(self):
         receive = self.w.stream.next
@@ -356,6 +425,58 @@ class EncounterTests(unittest.TestCase):
         self.assertEqual(strike["attackSequence"], 1)
         self.assertEqual(strike["attackSampledAt"], original)
         self.assertAlmostEqual(strike["attackAgeSeconds"], .38)
+
+    def test_update_during_lease_check_still_uses_original_attack_and_ready(self):
+        self.push(incoming=True)
+        original = self.src.clock
+        self.w.lease.check.side_effect = lambda: self.push(incoming=True)
+        strike = self.check_strike()
+        self.assertEqual((strike["sequence"], strike["attackSequence"]), (4, 1))
+        self.assertEqual(strike["attackSampledAt"], original)
+        self.assertAlmostEqual(strike["attackAgeSeconds"], .38)
+        self.assertEqual(self.w.log[-3]["reason"], "awaiting-ready-receipt")
+        self.w.lease.check.assert_called_once()
+
+    def test_combat_loss_during_lease_check_spends_ready_without_strike(self):
+        self.push(incoming=True)
+        self.w.lease.check.side_effect = lambda: self.push(combat=False)
+        self.check_spent_ready("spent-ready-no-directed-incoming-damage")
+
+    def test_lease_check_backlog_cannot_refresh_native_readiness(self):
+        self.push(incoming=True)
+        self.during_ready = self.push
+        self.w.lease.check.side_effect = lambda: (self.push(), self.push())
+        self.check_spent_ready("expired-native-sample")
+
+    def test_owner_stop_at_final_feed_check_prevents_strike(self):
+        self.push(incoming=True)
+        current = self.w.stream.require_current
+
+        def stop(row):
+            current(row)
+            self.w.stop.stop_file.touch(exist_ok=False)
+
+        with patch.object(self.w.stream, "require_current", side_effect=stop), \
+                self.assertRaisesRegex(window.DefenseError, "expired-or-stopped"):
+            self.w.observe()
+        self.assertEqual(self.commands, ["ready 37 0"])
+        self.assertIsNone(self.w.release)
+
+    def test_selection_change_and_return_during_preflight_cannot_be_hidden(self):
+        def select_caster(frame):
+            frame.update(targetId=fixtures.A, target=dict(id=fixtures.A, level=15, relation="hostile"))
+
+        def during_ready():
+            self.push(edit=select_caster)
+            self.push()
+
+        self.push(incoming=True)
+        self.during_ready = during_ready
+        with self.assertRaisesRegex(window.DefenseError, "changed-attack-selection"):
+            self.w.observe()
+        self.assertEqual(self.commands, ["ready 37 0"])
+        self.assertEqual(self.w.policy.attempts, 0)
+        self.assertIsNone(self.w.release)
 
     def test_inflight_combat_loss_vetoes_the_strike(self):
         self.push(incoming=True)
