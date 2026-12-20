@@ -473,6 +473,19 @@ class GeometryTests(unittest.TestCase):
             self.assertEqual(course.main([".", "--tangent-gap-y", "nan"]), 2)
         self.assertEqual(json.loads(out.getvalue())["reason"], "invalid tangent gap")
 
+    def test_resolved_deck_needs_the_motion_evidence_and_a_valid_free_height(self):
+        for opts in ([], ["--detour"], ["--motion-root", "assets"],
+                     ["--detour", "--motion-root", "assets", "--tangent-gap-y", "-.02"]):
+            with self.subTest(opts=opts), patch.object(course, "prepare", side_effect=AssertionError), \
+                    redirect_stdout(StringIO()) as out:
+                self.assertEqual(course.main([".", "--resolve-deck", *opts]), 2)
+                row = json.loads(out.getvalue())
+                self.assertEqual(row["status"], "blocked")
+                self.assertTrue(row["STOP"])
+                self.assertFalse(row["inputSent"] or row["executionEligible"])
+        with self.assertRaises(ValueError):
+            course.review(ROOT, resolve_deck=1, detour=True, motion_root=TRACK_ROOT)
+
     def test_west_requires_exact_settled_bytes_pass_and_station(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -540,6 +553,32 @@ class GeometryTests(unittest.TestCase):
 
 @unittest.skipUnless((ROOT/course.player.OWNER/"report.json").is_file(), "LEGION archive unavailable")
 class RetainedTests(unittest.TestCase):
+    @unittest.skipUnless(all(p.is_file() for p in course._motion_paths(TRACK_ROOT, None, None).values()),
+                         "pinned motion archive unavailable")
+    def test_response_rechecks_nine_full_paths_and_feeds_the_stopped_model(self):
+        r = course.review(ROOT, motion_root=TRACK_ROOT, detour=True, resolve_deck=True)
+        self.assertTrue(r["STOP"] and r["simulationOnly"])
+        self.assertFalse(r["contactResponseVerified"] or r["worldCollisionVerified"] or
+                         r["navigationQualified"] or r["executionEligible"] or r["inputSent"])
+        self.assertEqual(r["liveStopXYZ"], course.TIP)
+        self.assertTrue(all(not strip["stressedCenterlineShellClear"] for strip in r["strips"]))
+        response = r["deckResponse"]
+        self.assertEqual(response["deckFaces"], 76)
+        self.assertGreater(response["adjusted"], 0)
+        self.assertGreater(response["evaluated"], response["adjusted"])
+        self.assertLessEqual(response["largestRise"], response["maximumRise"])
+        self.assertLess(response["maximumRise"], course.REFERENCE)
+        self.assertGreater(response["sweptHalfBand"], course.REFERENCE)
+        self.assertTrue(r["results"][0]["finished"])
+        paths = response["paths"]
+        self.assertEqual(len(paths), 9)
+        self.assertEqual({p["lateral"] for p in paths}, {-.99, 0., .99})
+        self.assertEqual(sum(p["segments"] for p in paths), 293)
+        self.assertGreater(min(p["playerGap"] for p in paths), .0022)
+        self.assertGreater(min(p["plannerGap"] for p in paths), 9e-7)
+        self.assertEqual(r["motionOrdinals"], list(course.TRACKS))
+        self.assertTrue(all(r[f"motion{n}"]["marginProved"] for n in course.TRACKS))
+
     @unittest.skipUnless(all(p.is_file() for p in course._motion_paths(TRACK_ROOT, None, None).values())
                          and (ROOT/"navigation-live-02/stage-leg22/settled.json").is_file()
                          and (ROOT/"seam-wide-01/terrain.obj").is_file(), "western bypass archive unavailable")

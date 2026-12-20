@@ -2,7 +2,7 @@
 
 python -B -m scripts.waypoint_bridge_course PATCH_DIR [--from-west] [--motion-root DIR]
     [--detour] [--west-bypass] [--tangent-gap-y N] [--west-responses] [--held-out-responses]
-    [--compare-player-height]
+    [--compare-player-height] [--resolve-deck]
 The two layer proof is specific to these pinned inputs. No client or live adapter.
 """
 import argparse
@@ -24,6 +24,7 @@ from scripts.waypoint_bridge_anchors import anchor_radii, approach_radii
 from scripts.waypoint_bridge_contact_calibration import FloorContact, MARGIN as CONTACT_MARGIN
 from scripts.waypoint_bridge_floor import strip_projection
 from scripts.waypoint_bridge_transition import SHELL, OBSTACLE_SHELL
+from scripts.waypoint_deck_response import DeckResponse, RESERVE
 from scripts.waypoint_grade_pulse import slope_pulse_limit
 from scripts.waypoint_local_corridor import GUARD, RADIAL, MARGIN
 from scripts.waypoint_local_course import LATERAL, PADDING, LIMITS
@@ -364,6 +365,7 @@ def _strip(sources, start, end, count):
     legs = []
     for p, q in zip(positions, positions[1:]):
         lane = _Lane(p, q, sample, slope, faces=selected, disk=disk)
+        lane.deck = sources["deck"]
         lane.check(p)
         lane.check(q)
         legs.append((p, q, lane))
@@ -453,6 +455,52 @@ def _tangent_feedback(gap):
         return y + gap
 
     return height
+
+
+def _resolve_deck(legs, strips, free_height):
+    """Resolve only simulated proposals. All read errors are applied later."""
+    _require(len(legs) == 48 and len(strips) == len(DETOUR), "incomplete deck response")
+    deck = legs[0][2].deck
+    slopes = [s["grade"]["maximumSlope"] for s in strips]
+    response = DeckResponse(deck, slopes, reach=REACH)
+    paths, start = [], 0
+    for i, row in enumerate(strips):
+        x, z = row["originXZ"]
+        dx, dz = row["endXZ"][0]-x, row["endXZ"][1]-z
+        length = math.hypot(dx, dz)
+        guard = legs[start][2]
+        start += row["stages"]
+        # Recheck every chord along the center and both extremes of the
+        # admitted lane. The analytic bound applies between those lines
+        # using the continuous upper floor on the entire expanded rectangle.
+        for lateral in (0., RADIAL-LATERAL, LATERAL-RADIAL):
+            line = [[x+(dx*t+dz*lateral)/length, 0., z+(dz*t-dx*lateral)/length]
+                    for t in (-PAD, length+PAD)]
+            raw = profile(line, guard.faces, offset=0.)
+            _require(raw["maxJump"] == 0 and raw["maxSlopeDegrees"] <= row["grade"]["maximumDegrees"],
+                     "unsupported deck response path")
+            band = response.envelope(raw["pointsXYZ"])
+            paths.append(dict(strip=i, lateral=lateral, **response.verify(band)))
+    _require(start == len(legs), "incomplete deck sweep")
+    summary = dict(deckFaces=len(deck), paths=paths, horizontalError=RADIAL, heightError=REFERENCE,
+                   sweptHalfBand=response.half_band, shell=SHELL, constructionReserve=RESERVE,
+                   maximumRise=response.maximum_rise, evaluated=0, adjusted=0, largestRise=0.,
+                   scope="Unilateral deck support on simulated feet before read errors. "
+                         "The original unconstrained stress failures and live stop remain in force.")
+
+    def height(guard, x, z):
+        free = free_height(guard, x, z)
+        if not isinstance(guard, _Lane):
+            return free  # No change on any West approach or reentry.
+        _require(guard.deck is deck, "changed deck response source")
+        y = response.apply(x, guard.disk(x, z)[0], free)
+        summary["evaluated"] += 1
+        if y > free:
+            summary["adjusted"] += 1
+            summary["largestRise"] = max(summary["largestRise"], y-free)
+        return y
+
+    return height, summary
 
 
 def _trial_row(trial, phase, stages):
@@ -606,7 +654,13 @@ def _compare_player(legs, heading, cases, controls, height, root, groups):
 
 def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_gap_y=None, detour=False,
            west_responses=False, compare_player_height=False, west_bypass=False, motion_root=None,
-           held_out_responses=False):
+           held_out_responses=False, resolve_deck=False):
+    _require(type(resolve_deck) is bool, "invalid deck response choice")
+    if resolve_deck:
+        _require(detour is True and motion_root is not None, "deck response requires --detour and --motion-root")
+        _require(tangent_gap_y is None or (type(tangent_gap_y) in (float, int) and tangent_gap_y == 0),
+                 "deck response uses unbiased .25 tangency")
+        tangent_gap_y = 0.
     _require(type(held_out_responses) is bool, "invalid held-out response choice")
     _require(type(west_bypass) is bool and (not west_bypass or (from_west is True and detour is True)),
              "western bypass requires --from-west and --detour")
@@ -637,6 +691,8 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
     if unresolved:
         return dict(status="blocked", reason="unresolved motion " + ", ".join(unresolved), strips=strips,
                     liveStopXYZ=TIP, anchorExtentsVerified=False, **LIMITS, **extra)
+    if resolve_deck:
+        height, extra["deckResponse"] = _resolve_deck(legs, strips, height)
     if from_west:
         prefix, heading, start = _west(Path(root))
         if detour:
@@ -713,6 +769,9 @@ def main(argv=None):
                              "Requires --from-west and --detour.")
     parser.add_argument("--tangent-gap-y", type=float,
                         help="simulate .25-radius floor tangency plus a vertical gap (zero for contact)")
+    parser.add_argument("--resolve-deck", action="store_true",
+                        help="apply unilateral deck support in simulation before observation errors, starting "
+                             "from zero-gap .25 tangency. Requires --detour and --motion-root.")
     parser.add_argument("--west-responses", action="store_true",
                         help="cycle the 68 archived West responses with three pose-error profiles. With "
                              "--west-bypass also check independent reentry after each approach W.")
