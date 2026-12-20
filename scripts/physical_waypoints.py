@@ -42,6 +42,7 @@ from scripts.nav_physical_reservation import PhysicalClientIdentity, PhysicalCli
 from scripts.observe_physical import _plain_path
 from scripts.physical_move_basis_waypoint import read_basis, candidate_calibrations
 from scripts.waypoint_map import LocalMap, ZOOM_RADII, draw_route, fit_route_radius, route_length
+from scripts.waypoint_grade_pulse import EXCESS_MS, SPEED_PER_MS
 from scripts.waypoint_heading import choose_turn, damp_lane_turn, entry_target, heading_error
 from scripts.waypoint_seed_feedback import verify_translation, verify_turn
 from scripts.waypoint_limits import (
@@ -847,6 +848,27 @@ class ArrivalBounds:
             raise WaypointError("Arrival bounds leave too little approach radius")
 
 
+def _watch_forward_limit(controller, position, lane, maximum_ms):
+    """Avoid landing on the anchor boundary during a reviewed Watch approach."""
+    # Up to two inline turns leave three of the five stage slots for W.
+    # Never split the third W or change the shorter caps on steeper lanes.
+    if maximum_ms != 150 or controller.action_count >= 2:
+        return maximum_ms
+    angle = math.radians(lane)
+    along = ((controller.goal.x-position.x)*math.sin(angle)
+             + (controller.goal.z-position.z)*math.cos(angle))
+    vector = controller.calibrations["w"]
+    nominal = maximum_ms * math.hypot(vector.dx_per_ms, vector.dz_per_ms)
+    if along - nominal <= controller.approach_tolerance:
+        return maximum_ms  # Preserve a possible nominal finish.
+    # Mirror the independent-read approach reserve outside the anchor.
+    # At .01 XZ error, leave .33 so the next observation can still be
+    # strictly beyond .31. The grade envelope is a stress case only.
+    reserve = .30 + (.30 - controller.approach_tolerance)
+    limit = math.ceil((along - reserve) / SPEED_PER_MS - EXCESS_MS) - 1
+    return limit if 100 < limit < maximum_ms else maximum_ms
+
+
 def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=True,
             reservation=None, budget=None, face_waypoints=False, goal_y=None, height_guide=None,
             arrival_bounds=ArrivalBounds(), lane_bearing=None, maximum_pulse_ms=150, entry_trim=False,
@@ -919,6 +941,9 @@ def run_leg(adapter, goal_x, goal_z, stop, emit=lambda event: None, *, focus=Tru
             controller.calibrations = adapter.calibrations(current)
             if face_waypoints:
                 controller.calibrations = {"w": controller.calibrations["w"]}
+            if reviewed_heading is not None:
+                controller.maximum_pulse_ms = _watch_forward_limit(
+                    controller, current.position, lane_bearing, maximum_pulse_ms)
             action = controller.decide(current.position, time.monotonic() - started)
             if action is None:
                 check_leg_pose(current)

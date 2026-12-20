@@ -160,6 +160,80 @@ class CourseReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "release observer"):
             replay.approach_trial(*args, on_release=True)
 
+    def test_fast_penultimate_release_leaves_room_for_an_independent_lane_review(self):
+        from scripts.waypoint_grade_pulse import EXCESS_MS, SPEED_PER_MS
+        from scripts.waypoint_watch_checkpoint import interior_projection
+
+        start, goal, guard = self.legs[0]
+        guard.forward_limit = 150
+        # Two 150 ms requests at this response would stop 0.3005 short.
+        # The next observation disk would overlap the anchor boundary.
+        case = replay.Stress("fast approach", profile=(6.5, 11.5, 0.))
+        releases = []
+        with patch.object(guard, "predict", wraps=guard.predict) as predict:
+            result = replay.approach_trial(
+                [(start, goal, guard)], 0., case, reacquire=True,
+                on_release=lambda _, point, pose: releases.append(point))
+        self.assertIsNone(result["stopReason"])
+        self.assertEqual(result["keys"], "www")
+        self.assertEqual(len(releases), 3)
+        holds = [call.args[2].hold_ms for call in predict.call_args_list]
+        self.assertEqual(holds[0], 150)
+        self.assertTrue(100 < holds[1] < 150)
+        remaining = goal.z - releases[0].z
+        self.assertGreater(remaining - (holds[1]+EXCESS_MS)*SPEED_PER_MS, .33)
+        self.assertLessEqual(remaining - (holds[1]+1+EXCESS_MS)*SPEED_PER_MS, .33)
+        for dz in (-.01, .01):
+            point = replay.Position(releases[1].x, releases[1].y, releases[1].z+dz)
+            self.assertGreater(interior_projection(guard.model, point)["remaining"], .31)
+        self.assertLessEqual(replay.planar_distance(goal, releases[2]), .27)
+        self.assertTrue(result["STOP"])
+        self.assertFalse(result["inputSent"])
+
+        # The historical unreviewed replay still exposes the ambiguous disk.
+        releases.clear()
+        with patch.object(guard, "predict", wraps=guard.predict) as baseline:
+            replay.approach_trial([(start, goal, guard)], 0., case,
+                                  on_release=lambda _, point, pose: releases.append(point))
+        self.assertEqual([c.args[2].hold_ms for c in baseline.call_args_list[:2]], [150, 150])
+        with self.assertRaisesRegex(ValueError, "outside strict"):
+            interior_projection(guard.model, releases[1])
+
+    def test_lane_reserve_keeps_grade_caps_final_pulses_and_the_third_walk_slot(self):
+        _, goal, guard = self.legs[0]
+        for cap, remaining, rate, expected in (
+            (125, 1.20, 6., [125]), (140, 1.27, 6., [140]),  # Shorter grade caps.
+            (150, 1.10, 6., [150]),                         # Nominal final pulse.
+            (150, 2.40, 4., [150, 150, 150]),               # Two slow steps leave 1.20.
+            (150, 1.35, 3.2, [141, 150]),                   # Recompute after a short step.
+        ):
+            with self.subTest(cap=cap, remaining=remaining, rate=rate):
+                guard.forward_limit = cap
+                start = guard.goal(guard.length-remaining)
+                case = replay.Stress("approach", profile=(rate, 0., 0.))
+                with patch.object(guard, "predict", wraps=guard.predict) as predict:
+                    result = replay.approach_trial([(start, goal, guard)], 0., case, reacquire=True)
+                self.assertIsNone(result["stopReason"])
+                holds = [call.args[2].hold_ms for call in predict.call_args_list]
+                self.assertEqual(holds[:len(expected)], expected)
+                self.assertLessEqual(max(holds), cap)
+
+    def test_reserve_preserves_the_nominal_arrival_threshold(self):
+        _, goal, guard = self.legs[0]
+        guard.forward_limit = 150
+        nominal = replay.sim.W_SEED * 150
+        case = replay.Stress("calibrated", profile=(replay.sim.W_SEED*1000, 0., 0.))
+        for residual, count in ((.26999, 1), (.27001, 2), (.30, 2)):
+            with self.subTest(residual=residual):
+                start = guard.goal(guard.length - nominal - residual)
+                with patch.object(guard, "predict", wraps=guard.predict) as predict:
+                    result = replay.approach_trial([(start, goal, guard)], 0., case, reacquire=True)
+                self.assertIsNone(result["stopReason"])
+                self.assertEqual(result["keys"], "w"*count)
+                hold = predict.call_args_list[0].args[2].hold_ms
+                self.assertEqual(hold == 150, count == 1)
+                self.assertLessEqual(result["legs"][0]["actualError"], .27)
+
     def test_foot_height_applies_to_every_true_pose_and_keeps_original_goals(self):
         for _, _, guard in self.legs:
             guard.forward_limit = 150
