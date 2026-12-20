@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
 from scripts import physical_rift, physical_waypoints as wp, waypoint_watch_checkpoint as checkpoint
 from scripts.capture_physical_telemetry_zone import native_zone
 from scripts.physical_defense_window import (
-    MAX_MONITOR, DefenseWindow, DefenseError, _check, _load, last_input, verified_review,
+    MAX_MONITOR, DefenseWindow, DefenseError, MotionInterrupted, _check, _load, last_input, verified_review,
 )
 from scripts.survival_live import _strict_object
 from scripts.waypoint_grade_pulse import grade_pulse_limit
@@ -101,8 +101,13 @@ class MotionGate:
         self.check()
         try:
             self.window.idle_check()
-        except DefenseError:
+        except MotionInterrupted:
             self.check()
+            raise
+        except BaseException:
+            # A simultaneous hit cannot convert a failed idle transaction
+            # into a second request to an unverified owner.
+            self.window.stop.set()
             raise
         approved = self.window.last
         self.check()

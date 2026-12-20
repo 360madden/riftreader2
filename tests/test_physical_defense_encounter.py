@@ -251,18 +251,67 @@ class EncounterTests(unittest.TestCase):
         self.assertEqual(self.commands, ["idle 37"])
         self.assertTrue(self.w.stop.movement_file.is_file())
 
+    def test_failed_idle_receipt_cannot_handoff_a_concurrent_attack(self):
+        gate = stage.MotionGate(self.w, Mock())
+
+        def invalid_idle(command):
+            self.commands.append(command)
+            self.push(incoming=True)
+            raise window.DefenseError("foreign-defense-receipt")
+
+        with patch.object(self.w.native, "call", side_effect=invalid_idle), \
+                patch.object(self.w, "monitor") as monitor:
+            with self.assertRaisesRegex(window.DefenseError, "foreign-defense-receipt"):
+                gate.idle()
+            self.assertTrue(self.w.stop.is_set() and self.w.stop.stop_file.is_file())
+            with self.assertRaisesRegex(window.DefenseError, "expired-or-stopped"):
+                gate.check()
+            monitor.assert_not_called()
+        self.assertTrue(self.w.stream.hazardous and self.w.stop.movement_file.is_file())
+        self.assertEqual(self.commands, ["idle 37"])
+        gate.pool.submit.assert_not_called()
+
+    def test_accepted_idle_receipt_hands_off_a_concurrent_attack_once(self):
+        gate = stage.MotionGate(self.w, Mock())
+        receive = self.w.stream.next
+
+        def next_packet():
+            if not self.w.stream.pending():
+                self.assertIsNotNone(self.w.release)
+                self.push(hit=self.src.sequence == 5)
+            return receive()
+
+        with patch.object(self.w.stream, "next", side_effect=next_packet), \
+                patch.object(self.w, "monitor", wraps=self.w.monitor) as monitor:
+            with self.assertRaises(stage.wp.Stopped):
+                gate.idle()
+            with self.assertRaises(stage.wp.Stopped):
+                gate.check()
+            monitor.assert_called_once_with(6.)
+        self.assertEqual([command.split()[0] for command in self.commands], ["idle", "ready", "strike"])
+        self.assertTrue(self.w.hit["candidate"] and self.w.stop.movement_file.is_file())
+        gate.pool.submit.assert_not_called()
+
     def test_damage_during_walk_waits_for_verified_release_and_delayed_combat(self):
+        self.interrupted_motion("w")
+
+    def test_damage_during_turn_waits_for_verified_release_and_delayed_combat(self):
+        self.interrupted_motion("d")
+
+    def interrupted_motion(self, key):
         w = self.w
         gate = stage.MotionGate(w, Mock())
-        # After the pose at +200 ms, the synthetic W hold spans +390 to
+        # After the pose at +200 ms, the synthetic hold spans +390 to
         # +412 ms. The damage publication arrives at +400 ms, before key-up.
         with patch.object(motion, "BASE", self.src.utc(.37)):
-            receipt, pins = motion.position_fixture("w", stopped=True, completed=False)
+            receipt, pins = motion.position_fixture(key, stopped=True, completed=False)
         interlock = receipt["interlock"]
         w.native.owner = pins["owner"]
         interlock.update(windowHandle=hex(w.target["hwnd"]), stopFile=str(w.stop.movement_file),
                          playerKey=str(w.key), expectedInputTick=w.native.tick, health=100, maximumHealth=100)
-        interlock["positionCheck"]["unitKey"] = receipt["xyzFeedback"]["beforeXYZ"]["unitKey"] = str(w.key)
+        interlock["positionCheck"]["unitKey"] = str(w.key)
+        if key == "w":
+            receipt["xyzFeedback"]["beforeXYZ"]["unitKey"] = str(w.key)
         x, y, z = pins["expected_position"]
         self.push(combat=False, edit=lambda f: f["player"].update(coordX=x, coordY=y, coordZ=z))
         w._next()
@@ -277,7 +326,7 @@ class EncounterTests(unittest.TestCase):
 
         task.result.side_effect = released
 
-        def interrupted_walk(*_):
+        def interrupted_hold(*_):
             self.push(incoming=True, combat=False, hp=96)
             return task
 
@@ -298,16 +347,18 @@ class EncounterTests(unittest.TestCase):
                 self.push(hp=96, **next(later))
             return receive()
 
-        gate.pool.submit.side_effect = interrupted_walk
+        gate.pool.submit.side_effect = interrupted_hold
         w.native.call = standby
-        command = [str(w.reader), "move-key", "--execute", "--no-focus", "--trace-xyz"]
+        command = [str(w.reader), "move-key", "--execute", "--no-focus"]
+        if key == "w":
+            command.append("--trace-xyz")
         pose = SimpleNamespace(position=stage.wp.Position(x, y, z), acquired=stage.time.monotonic())
         with patch.object(w.stream, "next", side_effect=next_packet), \
                 patch.object(stage, "last_input", return_value=300), patch.object(stage, "datetime") as clock, \
                 patch.object(window, "last_input", side_effect=lambda: 300 if task.result.called else 37):
             clock.now.side_effect = lambda _: self.src.utc(0)
             with self.assertRaises(stage.wp.Stopped):
-                gate.move(Mock(), command, SimpleNamespace(key="w", hold_ms=100), pose)
+                gate.move(Mock(), command, SimpleNamespace(key=key, hold_ms=100), pose)
             with self.assertRaises(stage.wp.Stopped):
                 gate.check()
         gate.pool.submit.assert_called_once()

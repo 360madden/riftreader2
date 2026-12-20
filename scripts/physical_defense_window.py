@@ -49,6 +49,10 @@ class DefenseError(ValueError):
     pass
 
 
+class MotionInterrupted(DefenseError):
+    """A hazard revoked idle motion without a failed owner or receipt check."""
+
+
 def _check(value, reason):
     if not value:
         raise DefenseError(reason)
@@ -439,7 +443,7 @@ class DefenseWindow:
                 or self.stop.movement_file.exists()):
             if monitoring:
                 return None
-            raise DefenseError("active-hazard")
+            raise MotionInterrupted("active-hazard")
         if monitoring and not self._monitor_open(deadline):
             return None
         native = self.native.call("idle "+str(self.native.tick))
@@ -447,8 +451,9 @@ class DefenseWindow:
         self._pin(native, completed)
         if monitoring and (self.stream.hazardous or self.stop.movement_file.exists()):
             return native
-        _check(self.decision["action"] == "watch" and not self.stream.hazardous
-               and not self.stop.movement_file.exists(), "motion-interrupted")
+        if (self.decision["action"] != "watch" or self.stream.hazardous
+                or self.stop.movement_file.exists()):
+            raise MotionInterrupted("motion-interrupted")
         p = self.last.frame["player"]
         _check(self.last.report["health"] == self.maximum and p["level"] == 45
                and p["calling"] == "warrior" and not self.last.frame.get("targetId")
