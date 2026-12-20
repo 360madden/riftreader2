@@ -48,6 +48,32 @@ class ObservationTests(unittest.TestCase):
         for separate in (b._replace(index=4), b._replace(leg="two"), b._replace(strips=(1,))):
             self.assertEqual(obs._summary([a, separate], check, inside=True)["chords"], 0)
 
+    def test_finite_profile_flags_interior_misses_without_adjusting_original_points(self):
+        for sign, height, field in ((1, .04, "interiorOnlyBelow"), (-1, .09, "interiorOnlyAbove")):
+            faces = {i: [(x, y*sign, z) for x, y, z in f] for i, f in ridge().items()}
+            floor = list(faces.values())
+            prepared = obs.recorded._prepare_floor(floor, 0.)
+            model = obs.DeckResponse(floor, [.100001], reach=.551, finite=True)
+            rows = [obs.Root("one", i, (x, height, 0.), 10+2*i, (0,), "wHeld", -.02*sign, 0., 1., 0.)
+                    for i, x in enumerate((-.2, .2))]
+            results = obs._finite_review(rows, {"one": {"cohort": "halted"}}, model,
+                                         floor, prepared, obs._checks(faces))
+            self.assertEqual((results["belowLower"], results["aboveUpper"]), (0, 0))
+            self.assertEqual(results["rawInteriorKnots"], 1)
+            self.assertEqual(results[field], 1)
+            self.assertEqual([r.xyz[1] for r in rows], [height, height])
+            self.assertEqual([r.low for r in rows], [0., 0.])
+
+    def test_repeated_horizontal_position_still_checks_both_heights(self):
+        deck = list(ridge().values())
+        model = obs.DeckResponse(deck, [.100001], reach=.551, finite=True)
+        a = obs.Root("one", 1, (0., .06, 0.), 10, (0,), "wHeld", 0., .055, .08, .051)
+        b = a._replace(index=2, xyz=(0., .1, 0.))
+        result = obs._finite_line(a, b, model, deck, obs.recorded._prepare_floor(deck, 0.))
+        self.assertEqual(result["rawInterior"]+result["addedInterior"], 0)
+        self.assertGreater(result["high"][0], 0)
+        self.assertEqual(result["high"][1], 1.)
+
     def test_missing_or_replaced_archive_fails_closed(self):
         with TemporaryDirectory() as folder, redirect_stderr(StringIO()):
             root = Path(folder)
@@ -104,6 +130,29 @@ class ArchivedObservations(unittest.TestCase):
         rounded = inside["player1182"]["roundedHorizontal"]
         self.assertAlmostEqual(rounded["points"]["minBound"], .00346972201)
         self.assertAlmostEqual(rounded["chords"]["minBound"], .00158011989)
+
+        local = result["finiteInPaddedStrips"]
+        self.assertEqual((local["planeCount"], local["points"], local["chords"], local["repeatedXZ"]),
+                         (759, 283, 268, 69))
+        self.assertEqual((len(local["legs"]), len(local["supportFaces"]), local["distinctXYZ"]), (13, 20, 207))
+        self.assertEqual(local["xRange"], [7224.68310546875, 7327.4609375])
+        self.assertAlmostEqual(local["nearestTipXZ"]["distance"], 3.7114030794)
+        self.assertAlmostEqual(local["nearestExitXZ"]["distance"], 19.0114689432)
+        self.assertEqual([(s["points"], s["chords"]) for s in local["byStrip"]], [(49, 45), (33, 29), (201, 194)])
+        self.assertEqual({k: (v["points"], v["chords"]) for k, v in local["byCohort"].items()},
+                         {"offline-historical-export": (51, 49), "halted": (106, 100),
+                          "withheld-without-zone-context": (126, 119)})
+        self.assertEqual((local["rawInteriorKnots"], local["additionalSupportKnots"]), (55, 140))
+        for key in ("belowLower", "aboveUpper", "chordsBelowLower", "chordsAboveUpper",
+                    "interiorOnlyBelow", "interiorOnlyAbove"):
+            self.assertEqual(local[key], 0)
+        self.assertAlmostEqual(local["minMinusLower"], .00080970754)
+        self.assertAlmostEqual(local["maxMinusUpper"], -.01241116238)
+        low = local["lowestChord"]
+        self.assertEqual((low["leg"], low["start"], low["end"]), ("219f21dc-3", 12, 13))
+        self.assertAlmostEqual(low["fraction"], .12023354)
+        self.assertAlmostEqual(low["difference"], .000308368949)
+        self.assertTrue(all(r["clear"] for r in low["roundedHorizontal"].values()))
 
     def test_halted_chord_has_a_finite_edge_witness_under_the_allowed_horizontal_shift(self):
         # This specific interpolant and perturbation can overlap the trial shell.

@@ -24,7 +24,7 @@ from scripts.waypoint_bridge_floor import strip_grade
 from scripts.waypoint_bridge_gap import ROOTS
 from scripts.waypoint_bridge_transition import SHELL, XZ, Y
 from scripts.waypoint_deck_response import DeckResponse, ROUNDING_XYZ, ROUNDING_XZ
-from scripts.waypoint_surface_profile import floor_sampler
+from scripts.waypoint_surface_profile import floor_sampler, profile
 
 # These tests start with the original recorded feet, never the response band.
 CASES = dict(nominal=(0., 0., SHELL), horizontal=(XZ, 0., SHELL), vertical=(0., Y, SHELL),
@@ -118,10 +118,117 @@ def _checks(deck):
     return check
 
 
+def _chords(rows, inside):
+    return [(p, q) for p, q in pairwise(rows) if p.leg == q.leg and q.index == p.index+1
+            and (not inside or set(p.strips).intersection(q.strips))]
+
+
+def _finite_line(a, b, model, floor, prepared):
+    """Compare the unmodified chord with both proposal extremes at every break."""
+    p, q = a.xyz, b.xyz
+    axis = max((0, 2), key=lambda k: abs(q[k]-p[k]))
+    stationary = p[axis] == q[axis]
+    if stationary:
+        # Y may still change. Fixed XZ makes both limits constant.
+        raw = [(r.xyz[0], r.raw, r.xyz[2]) for r in (a, b)]
+        lower = [(r.xyz[0], r.low, r.xyz[2]) for r in (a, b)]
+    else:
+        x0, x1 = sorted((p[0], q[0]))
+        z0, z1 = sorted((p[2], q[2]))
+        faces = [floor[i] for left, right, near, far, i, _ in prepared
+                 if left <= x1 and right >= x0 and near <= z1 and far >= z0]
+        path = profile([p, q], faces, offset=0.)
+        if path["maxJump"] or path["maxSlopeDegrees"] > math.degrees(math.atan(model.slope)):
+            raise ValueError("unexpected in-strip floor change")
+        raw = path["pointsXYZ"]
+        lower = [(x, y-model.half_band, z) for x, y, z in model.envelope(raw)]
+        if not {k[axis] for k in raw}.issubset(k[axis] for k in lower):
+            raise ValueError("omitted floor seam")
+    # The highest free proposal always exceeds the correction. It follows
+    # the raw floor, not the looser swept band centered above the new low.
+    upper = [(x, model.apply(x, y, y+model.low+2*model.half_band, z=z), z) for x, y, z in raw]
+
+    def residuals(knots):
+        for i, knot in enumerate(knots):
+            t = float(i) if stationary else (knot[axis]-p[axis])/(q[axis]-p[axis])
+            if not 0 <= t <= 1:
+                raise ValueError("support knot outside historical chord")
+            straight = tuple(u+t*(v-u) for u, v in zip(p, q))
+            yield straight[1]-knot[1], t, straight, knot[1]
+
+    return dict(low=min(residuals(lower)), high=max(residuals(upper)),
+                rawInterior=len(raw)-2, addedInterior=len(lower)-len(raw))
+
+
+def _finite_review(rows, sources, model, floor, prepared, check):
+    # Only apply the local law inside proved rectangles. An in-strip chord
+    # needs a common rectangle at both ends so convexity covers the interior.
+    local = []
+    for r in rows:
+        if r.strips:
+            x, _, z = r.xyz
+            low = model.apply(x, r.raw, r.raw+model.low, z=z)
+            high = model.apply(x, r.raw, r.raw+model.low+2*model.half_band, z=z)
+            local.append(r._replace(low=low, high=high))
+    if not local:
+        raise ValueError("missing in-strip observations")
+    tested = {(a, b): _finite_line(a, b, model, floor, prepared) for a, b in _chords(local, True)}
+
+    def summarize(part):
+        if not part:
+            return dict(points=0, chords=0)
+        pairs = _chords(part, True)
+        xs = [r.xyz[0] for r in part]
+        lows = [r.xyz[1]-r.low for r in part]
+        highs = [r.xyz[1]-r.high for r in part]
+        result = dict(points=len(part), chords=len(pairs), distinctXYZ=len({r.xyz for r in part}),
+                      legs=sorted({r.leg for r in part}), supportFaces=sorted({r.face for r in part}),
+                      xRange=[min(xs), max(xs)], belowLower=sum(d < 0 for d in lows),
+                      aboveUpper=sum(d > 0 for d in highs), minMinusLower=min(lows), maxMinusLower=max(lows),
+                      minMinusUpper=min(highs), maxMinusUpper=max(highs))
+        if not pairs:
+            return result
+
+        def witness(field, choose):
+            a, b = choose(pairs, key=lambda pair: tested[pair][field][0])
+            delta, t, point, limit = tested[a, b][field]
+            # The direct capsule sweeps start at the original observations.
+            # Falling below a sufficient support bound can still leave a gap.
+            direct = check(a.xyz, b.xyz)
+            return dict(leg=a.leg, start=a.index, end=b.index, fraction=t, straightXYZ=point,
+                        limit=limit, difference=delta, roundedHorizontal={
+                            shape: dict(minBound=direct[shape, "roundedHorizontal"][0],
+                                        clear=direct[shape, "roundedHorizontal"][1])
+                            for shape in ("planner", "player1182")})
+
+        below = [(a, b) for a, b in pairs if tested[a, b]["low"][0] < 0]
+        above = [(a, b) for a, b in pairs if tested[a, b]["high"][0] > 0]
+        return dict(result, repeatedXZ=sum(a.xyz[::2] == b.xyz[::2] for a, b in pairs),
+                    rawInteriorKnots=sum(tested[k]["rawInterior"] for k in pairs),
+                    additionalSupportKnots=sum(tested[k]["addedInterior"] for k in pairs),
+                    chordsBelowLower=len(below), chordsAboveUpper=len(above),
+                    interiorOnlyBelow=sum(a.xyz[1] >= a.low and b.xyz[1] >= b.low for a, b in below),
+                    interiorOnlyAbove=sum(a.xyz[1] <= a.high and b.xyz[1] <= b.high for a, b in above),
+                    lowestChord=witness("low", min), highestChord=witness("high", max))
+
+    def nearest(xz):
+        distance, leg, index = min((math.dist(xz, r.xyz[::2]), r.leg, r.index) for r in local)
+        return dict(distance=distance, leg=leg, index=index)
+
+    return dict(**summarize(local), planeCount=sum(map(len, model.finite.planes)), tipXYZ=course.TIP,
+                exitXZ=course.EXIT, nearestTipXZ=nearest(course.TIP[::2]), nearestExitXZ=nearest(course.EXIT),
+                byCohort={key: summarize([r for r in local if sources[r.leg]["cohort"] == key])
+                          for key in sorted({s["cohort"] for s in sources.values()})},
+                byStrip=[dict(strip=i, originXZ=a, endXZ=b, **summarize([r for r in local if i in r.strips]))
+                         for i, (a, b) in enumerate(STRIPS)],
+                scope="Observed Y minus the finite response limits at observed XZ. Original straight chords "
+                      "are modeled only. Padded strips can overlap. A support bound is sufficient for the "
+                      "modeled deck and can exceed the finite contact height. No physical response inferred.")
+
+
 def _summary(rows, check, *, inside=False):
     points = [(r, r) for r in rows]
-    chords = [(p, q) for p, q in pairwise(rows) if p.leg == q.leg and q.index == p.index+1
-              and (not inside or set(p.strips).intersection(q.strips))]
+    chords = _chords(rows, inside)
 
     def bounds(pairs, key):
         gaps, failures, interior = [], 0, 0
@@ -216,6 +323,7 @@ def review(root):
     if not rows or sources.keys() != saved["results"].keys():
         raise ValueError("incomplete historical inventory")
     check = _checks(deck)
+    finite = DeckResponse(list(deck.values()), slopes, reach=course.REACH, finite=True)
     return dict(schema="rr2.deck-observations/1", **pins.FLAGS, contactResponseVerified=False,
                 modelSha256=pins.MODEL, meshSha256=pins.MESH, historySha256=HISTORY, selectionSha256=ROOTS,
                 playerEvidence=evidence["reportSha256"], playerBuild=evidence["executableSha256"],
@@ -225,6 +333,7 @@ def review(root):
                 sources=sources, total=_summary(rows, check),
                 cohorts={k: _summary(group, check) for k, group in groups.items()},
                 inPaddedStrips=_summary([r for r in rows if r.strips], check, inside=True),
+                finiteInPaddedStrips=_finite_review(rows, sources, finite, floor, prepared, check),
                 extrapolatedHeights=_heights([r for r in rows if not r.strips]),
                 scope="Archived 1179 observations versus simulated support and separate 1182 geometry. "
                       "Heights outside the padded strips extrapolate the response. W timing uses historical "
