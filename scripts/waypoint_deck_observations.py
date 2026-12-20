@@ -5,6 +5,7 @@ The output is diagnostic even if every separation test succeeds. No live adapter
 """
 import argparse
 from collections import defaultdict, namedtuple
+from fractions import Fraction
 from functools import lru_cache
 import hashlib
 from itertools import pairwise
@@ -23,7 +24,8 @@ from scripts.waypoint_bridge_contact_fit import _read
 from scripts.waypoint_bridge_floor import strip_grade
 from scripts.waypoint_bridge_gap import ROOTS
 from scripts.waypoint_bridge_transition import SHELL, XZ, Y
-from scripts.waypoint_deck_response import DeckResponse, ROUNDING_XYZ, ROUNDING_XZ
+from scripts.waypoint_deck_proof import certify
+from scripts.waypoint_deck_response import DeckResponse, RADIUS, ROUNDING_XYZ, ROUNDING_XZ
 from scripts.waypoint_surface_profile import floor_sampler, profile
 
 # These tests start with the original recorded feet, never the response band.
@@ -160,16 +162,17 @@ def _finite_line(a, b, model, floor, prepared):
                 rawInterior=len(raw)-2, addedInterior=len(lower)-len(raw))
 
 
+def _resolved(r, model):
+    x, _, z = r.xyz
+    low = model.apply(x, r.raw, r.raw+model.low, z=z)
+    high = model.apply(x, r.raw, r.raw+model.low+2*model.half_band, z=z)
+    return r._replace(low=low, high=high)
+
+
 def _finite_review(rows, sources, model, floor, prepared, check):
     # Only apply the local law inside proved rectangles. An in-strip chord
     # needs a common rectangle at both ends so convexity covers the interior.
-    local = []
-    for r in rows:
-        if r.strips:
-            x, _, z = r.xyz
-            low = model.apply(x, r.raw, r.raw+model.low, z=z)
-            high = model.apply(x, r.raw, r.raw+model.low+2*model.half_band, z=z)
-            local.append(r._replace(low=low, high=high))
+    local = [_resolved(r, model) for r in rows if r.strips]
     if not local:
         raise ValueError("missing in-strip observations")
     tested = {(a, b): _finite_line(a, b, model, floor, prepared) for a, b in _chords(local, True)}
@@ -256,6 +259,76 @@ def _summary(rows, check, *, inside=False):
                 planner=shape("planner"), player1182=shape("player1182"))
 
 
+def _exit_witness(a, b, deck):
+    """Verify one explicit counterexample on the finite edge with exact squared distances."""
+    # Chord and sorted-edge fractions, plus one point inside the XZ disk.
+    # These values describe the counterexample, never an input correction.
+    t, u = .38717805, .21007982
+    dx, dz = -.009823983, -.001867978
+    p, q = sorted(set(deck[a.face]).intersection(deck[b.face]))
+
+    def lerp(left, right, s):
+        return [Fraction(x)+(Fraction(y)-Fraction(x))*Fraction(s) for x, y in zip(left, right)]
+
+    x, y, z = lerp(a.xyz, b.xyz, t)
+    center = x+Fraction(dx), y+Fraction(RADIUS), z+Fraction(dz)
+    edge = lerp(p, q, u)
+    d2 = sum((j-k)**2 for j, k in zip(center, edge))
+    if (a.leg != b.leg or a.index+1 != b.index or not (0 < t < 1 and 0 < u < 1)
+            or Fraction(dx)**2+Fraction(dz)**2 > Fraction(XZ)**2
+            or d2 >= (Fraction(RADIUS)+Fraction(SHELL))**2):
+        raise ValueError("invalid exit chord witness")
+    return dict(leg=a.leg, start=a.index, end=b.index, fraction=t, shiftXZ=[dx, dz], shiftY=0.,
+                faces=[a.face, b.face], edgeXYZ=[p, q], edgeFraction=u, radius=RADIUS, shell=SHELL,
+                gap=math.sqrt(d2)-RADIUS-SHELL, modeledOverlapProved=True)
+
+
+def _exit_control(rows, sources, model, floor, prepared, deck, check):
+    # These existing readings sit outside the course. Use the original
+    # support footprint as a separate observation domain. Certify support
+    # over the extra reach needed there, without extending the walking lane.
+    origin, end = STRIPS[-1]
+    width = course.WIDTH+course.REACH
+    proof = certify(model, floor, [dict(originXZ=origin, endXZ=end)], width=width, padding=course.PAD,
+                    local_planes=model.finite.planes)
+    dx, dz = end[0]-origin[0], end[1]-origin[1]
+    length = math.hypot(dx, dz)
+    groups, lateral = defaultdict(list), []
+    for r in rows:
+        x, _, z = r.xyz
+        if x < 7332.:
+            continue
+        along = ((x-origin[0])*dx+(z-origin[1])*dz)/length
+        cross = abs(((x-origin[0])*dz-(z-origin[1])*dx)/length)
+        if r.strips or not (0 < along < length and course.WIDTH < cross < width):
+            raise ValueError("unexpected exit control coverage")
+        groups[r.leg].append(_resolved(r, model))
+        lateral.append(cross)
+
+    legs = {}
+    for name, part in groups.items():
+        direct = _summary(part, check)
+        pairs = _chords(part, False)
+        if len(pairs) != len(part)-1 or not pairs:
+            raise ValueError("discontinuous exit history")
+        lines = [_finite_line(a, b, model, floor, prepared) for a, b in pairs]
+        misses = [dict(start=a.index, end=b.index, fraction=row["low"][1], difference=row["low"][0])
+                  for (a, b), row in zip(pairs, lines) if row["low"][0] < 0]
+        legs[name] = dict(cohort=sources[name]["cohort"], reason=sources[name]["reason"],
+                          first=part[0].index, last=part[-1].index, points=len(part), chords=len(pairs),
+                          heights=direct["heights"], chordsBelow=misses,
+                          maxMinusUpper=max(line["high"][0] for line in lines),
+                          planner=direct["planner"], player1182=direct["player1182"])
+    trial = {r.index: r for r in groups["40ffe18b-4"]}
+    return dict(**pins.FLAGS, fromX=7332., originXZ=origin, endXZ=end,
+                courseHalfWidth=course.WIDTH, diagnosticHalfWidth=width,
+                absLateralRange=[min(lateral), max(lateral)], floorProof=proof, legs=legs,
+                plannerWitness=_exit_witness(trial[23], trial[24], deck),
+                scope="Same archived readings, outside the walking lane. A horizontal shift on an assumed "
+                      "straight chord can overlap the planner shell. No observed impact, new exit sample, "
+                      "obstacle check or route extension. Keep STOP at the bridge handoff.")
+
+
 def review(root):
     history = _read(root/"bridge-replay-01/summary.json", HISTORY)
     saved = _read(root/"historical-support/recorded-02.json", ROOTS)
@@ -334,6 +407,7 @@ def review(root):
                 cohorts={k: _summary(group, check) for k, group in groups.items()},
                 inPaddedStrips=_summary([r for r in rows if r.strips], check, inside=True),
                 finiteInPaddedStrips=_finite_review(rows, sources, finite, floor, prepared, check),
+                exitHistoryControl=_exit_control(rows, sources, finite, floor, prepared, deck, check),
                 extrapolatedHeights=_heights([r for r in rows if not r.strips]),
                 scope="Archived 1179 observations versus simulated support and separate 1182 geometry. "
                       "Heights outside the padded strips extrapolate the response. W timing uses historical "

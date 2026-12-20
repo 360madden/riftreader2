@@ -74,6 +74,14 @@ class ObservationTests(unittest.TestCase):
         self.assertGreater(result["high"][0], 0)
         self.assertEqual(result["high"][1], 1.)
 
+    def test_exit_witness_rejects_a_clear_chord_and_unrelated_samples(self):
+        a = obs.Root("one", 1, (-1., 1., 0.), 10, (), "wHeld", 0., .05, .08, .05)
+        b = a._replace(index=2, xyz=(1., 1., 0.), face=11)
+        with self.assertRaisesRegex(ValueError, "exit chord witness"):
+            obs._exit_witness(a, b, ridge())
+        with self.assertRaises(ValueError):
+            obs._exit_witness(a, b._replace(leg="two"), ridge())
+
     def test_missing_or_replaced_archive_fails_closed(self):
         with TemporaryDirectory() as folder, redirect_stderr(StringIO()):
             root = Path(folder)
@@ -153,6 +161,33 @@ class ArchivedObservations(unittest.TestCase):
         self.assertAlmostEqual(low["fraction"], .12023354)
         self.assertAlmostEqual(low["difference"], .000308368949)
         self.assertTrue(all(r["clear"] for r in low["roundedHorizontal"].values()))
+
+        exit_case = result["exitHistoryControl"]
+        self.assertTrue(exit_case["STOP"] and exit_case["floorProof"]["STOP"])
+        self.assertFalse(exit_case["navigationQualified"] or exit_case["executionEligible"])
+        self.assertAlmostEqual(exit_case["courseHalfWidth"], 1.011)
+        self.assertAlmostEqual(exit_case["diagnosticHalfWidth"], 1.562)
+        self.assertGreater(exit_case["absLateralRange"][0], exit_case["courseHalfWidth"])
+        self.assertLess(exit_case["absLateralRange"][1], exit_case["diagnosticHalfWidth"])
+        self.assertGreater(exit_case["floorProof"]["plannerGap"], 0)
+        self.assertEqual(exit_case["floorProof"]["localPlanes"], 759)
+        self.assertEqual(set(exit_case["legs"]), {"ff467d29-1", "40ffe18b-4"})
+        east, west = (exit_case["legs"][name] for name in ("ff467d29-1", "40ffe18b-4"))
+        self.assertEqual((east["cohort"], west["cohort"]), ("offline-historical-export", "halted"))
+        for leg in (east, west):
+            self.assertEqual((leg["points"], leg["chords"]), (24, 23))
+            self.assertEqual(leg["heights"]["belowResolvedMin"], 0)
+            self.assertLess(leg["maxMinusUpper"], 0)
+            self.assertEqual(leg["player1182"]["roundedHorizontal"]["chords"]["unresolved"], 0)
+            self.assertEqual(leg["planner"]["nominal"]["chords"]["unresolved"], 0)
+            self.assertEqual(leg["planner"]["both"]["chords"]["unresolved"], 23)
+        self.assertEqual(east["chordsBelow"], [])
+        self.assertEqual([r["start"] for r in west["chordsBelow"]], [23, 39])
+        self.assertEqual(west["planner"]["horizontal"]["chords"]["unresolved"], 1)
+        witness = exit_case["plannerWitness"]
+        self.assertEqual((witness["start"], witness["end"], witness["faces"]), (23, 24, [147, 144]))
+        self.assertTrue(witness["modeledOverlapProved"])
+        self.assertAlmostEqual(witness["gap"], -.000553922485)
 
     def test_halted_chord_has_a_finite_edge_witness_under_the_allowed_horizontal_shift(self):
         # This specific interpolant and perturbation can overlap the trial shell.
