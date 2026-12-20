@@ -1,6 +1,8 @@
 # Current status
 
-**2026-12-20 local · LEGION · Build 1182 · Guarded walking to the fence**
+**2026-12-20 local · LEGION · Build 1182 · Offline bridge and survival checks**
+
+Keep RIFT closed. The simulated crossing now clears the supplied deck and both banks with both capsule sizes. Physical movement stops before the ramp. The previous process, review and combat binding have expired. No defense is active. The last verified movement was the earlier supervised Watch trip described below.
 
 At Sanctum Watch, 18 walking legs and two separate turns ended in verified releases. The recorded path spans 42.3684 XZ units with 39.7524 net displacement. All 68 input handoffs replayed. Of 997 native XYZ samples, 200 show intermediate progress during W holds. Worst arrival error was 0.23201, cross-track error 0.16060 and height residual over the position disk 0.013404 against 0.020327. Modeled horizontal obstacle separation stayed above 0.74013. A 26 ms steering correction shortened to 20 ms on leg 20 left 2.12° error. The next leg needed no correction. A separate 89.66° turn finished 0.062° from target. Desktop input invalidated the next review before key-down. The last confirmed stop was near (7164.192, 871.7715, 3075.891). Reacquire all state before a new run.
 
@@ -20,6 +22,10 @@ python -B -m scripts.replay_guarded_lua_trajectory $n @legs
 
 **Defense.** The current owner may halt motion and issue a single defensive top-row 4 only within a reviewed foreground window. It requires direct damage from a verified lower-level hostile NPC, a verified motion release or withheld input, the same player, consistent target, learned Sweeping Strike, power and fresh positive combat observations from both Lua and native readers. It never selects, retreats or resumes. The sparse policy can wait for a delayed positive combat transition within the original one-second event budget. The delayed case passed synthetic replay. No verified hostile hit or defensive cast occurred in the completed live windows. Between windows there is no automatic defense.
 
+The owner now stops both motion and defense on lost or contradictory player identity, failed idle checks or an unverifiable motion handoff. It rechecks the approved observation after checking desktop input. A final STOP or movement veto during shutdown blocks success on every guarded stage. In synthetic W and turn replays, a verified release allowed a single 40 ms 4. A missing player, uncertain release, changed selection or operator STOP blocked it. A second incoming event in the outgoing hit frame did not trigger another key.
+
+For a separately authorized future approach, `--post-stage-watch-seconds N` keeps the same owner stationary after a verified turn or walk. It requires `--approach --execute --defend`. The alternative `--post-arrival-watch-seconds N` covers walks only. Both default off and accept 1–24 whole seconds, clipped to the original 30-second review with three seconds reserved for shutdown. Neither renews coverage. Terminal CLI output includes `defenseActive=false`, `automaticResume=false` and a `survival` summary after the sampler joins. Check `playerDeathSignal`, `feedFailure`, last observed health, incoming events and `strikeReleaseVerified`. A signal may be historical. A feed failure cannot establish logout. Null means unknown. An outgoing hit candidate establishes neither a kill nor safety.
+
 **Survival feedback.** The original four-band reader managed 126 consecutive samples. Later the addon strings spread across 11 separate 8 MiB bands. Even the 64 MiB packed reader stopped on a missed sequence. Use `--publisher-ring` with the pinned 1182 session to locate the addon's eight retained publications. Discovery is bounded and can only reject duplicates inside the survey. The first frame is a baseline. Each new report must rotate exactly one slot and retain the other seven. A gap, changed player or lost source ends observation. The read-only LEGION stream delivered 160 reports. Replay verified 161 including the trailing read, all at 18,208 HP with no attacks. Three subsequent Lua samples agreed with a fresh stationary native pose. Combat and death flags remained unknown.
 
 **Current Watch route, offline.** The game closed before Take All. Keep it closed. Discard the old process identity, review and combat binding. Six archived connection screens now veto motion, as do an open Loot panel, desktop intervention, a stale player or STOP. The owner rechecks STOP after the last feed comparison and the native helper watches it through release. A queued attack can reach the defense monitor during static map work. Native reads and movement still require completion or a verified release first. No defensive cast was tested live.
@@ -31,16 +37,24 @@ $r = 'artifacts/patch-recovery/patch-20261219-01'
 $a = 'C:/work/RiftWorld/artifacts/post-update-20261219-legion/bridge-assets-01'
 python -B -m scripts.waypoint_wide_seam $r --restore
 python -B -m scripts.waypoint_watch_checkpoint $r --west-bypass --reacquire --at 7164.19189453125 871.771484375 3075.890625
-python -B -m scripts.waypoint_bridge_course $r --from-west --detour --west-bypass --motion-root $a --tangent-gap-y 0 --west-responses --held-out-responses
+python -B -m scripts.waypoint_bridge_course $r --from-west --detour --west-bypass --motion-root $a --held-drift --bridge-reserve --west-responses --held-out-responses
 ```
 
 The first command verifies or restores the separate 560-triangle floor. The second identifies West 1 from the archived stop. The third returns 1 because all ten severe cases stop. Exit 2 indicates missing or rejected evidence. The simulation starts from recorded XZ and bearing with Y at modeled floor tangency. All 12 moderate cases completed 84 walking legs over 218.954 XZ units.
 
-All 105 runs cycling 68 recorded responses completed. A second set replaced forward and short left-turn responses with nine pulses from three earlier legs and kept the other turn groups. All 90 completed. Worst arrival error across both sets was 0.27435 and worst height bound was 0.020068 against 0.020327. Only 19,847 of 60,251 simulated pulses had a matching key and duration in their response set. The 125 and 140 ms ramp limits remain unverified.
+All 105 runs cycling 68 recorded responses completed. A second set replaced forward and short left-turn responses with nine pulses from three earlier legs and kept the other turn groups. All 90 completed. The three comparisons below used the same two response sets and `--stress-banks`. The stricter `--held-drift` command above reproduced every controller result in the middle row. In all four runs the 12 moderate cases finished and all ten severe controls halted in the first two legs.
+
+| Simulation | Total pulses | Worst arrival XZ | Bridge W releases withheld from reentry | Approach legs reversing a turn | Approach legs with four or more turns |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Standard grade caps | 60,329 | 0.27417 | 863 of 32,077 | 47 | 109 |
+| Add `--bridge-reserve` | 61,243 | 0.25245 | 0 of 33,035 | 47 | 109 |
+| Also add `--turn-preview` | 61,238 | 0.25434 | 0 of 33,032 | 0 | 20 |
+
+Use the shorter capped steps for the offline crossing. They leave room for an independent position check before the next anchor. With 4,907 shortened W pulses, worst lateral error was 0.22741 and worst height bound 0.017830 against 0.020327. Only 20,137 of 61,243 requests matched an archived key and duration. The 125 and 140 ms ramp limits remain unverified. The optional turn preview uses three aligned approach lanes to adjust a later correction while retaining the current target and both heading checks. Both strategies completed 228 targeted single-leg restarts. The preview used 128 corrective pulses against 113 without it. Keep it optional in simulation.
 
 **Interrupted travel.** For a future authorized session, the route options in `scripts.guarded_terrain_waypoint` are `--approach --next-watch-root $r --west-bypass --watch-reacquire --damp-lane-turn --publisher-ring --local-identity-1182`. These select one newly reviewed turn or walk. A planned turn of 100 ms or more gets its own stage. Before the first key, the Lua and native observations must identify the same checkpoint or lane and agree within 0.02 of the selection. The 0.01 observation disk must fit the 0.30 anchor or lie strictly inside one lane, over 0.31 from either end and within 0.29 laterally. A near-end correction may use the original aim when the refreshed aim alone would allow walking. Every forward pulse must still pass both 4° checks. STOP never clears automatically.
 
-Of 20,475 simulated forward releases on the approach, independent position checks matched 6,825 anchors and 13,451 interiors. Four cases withheld movement and 195 reached the bridge stop. The opt-in tests cover 15,552 single-leg interior restarts, including 432 terminal stops, and 6,048 starts near the edges of the seven revised anchors. A separate nominal run of the guarded controller feeds each settled pose into the next decision with the window, zone and input simulated. It took 36 walks and four standalone turns, observed fresh feedback after all 129 pulses and refused the next stage before issuing input.
+Shortening an eligible approach pulse now leaves a 0.33 reserve before the next anchor. Of 20,475 simulated approach W releases, independent checks matched 6,825 anchors and 13,455 interiors. The remaining 195 reached the bridge stop. Four previously ambiguous cases no longer require a hold. This tests classification after release. A mid-pulse interruption still needs a fresh, unambiguous pose. The opt-in tests cover 15,552 single-leg interior restarts, including 432 terminal stops, and 6,048 starts near the edges of the seven revised anchors. A separate nominal run of the guarded controller feeds each settled pose into the next decision with the window, zone and input simulated. It took 36 walks and four standalone turns, observed fresh feedback after all 129 pulses and refused the next stage before issuing input.
 
 ```powershell
 $env:RR2_TEST_WATCH_REACQUIRE = '1'
@@ -48,7 +62,22 @@ python -B -m unittest tests.test_waypoint_watch_reacquire_retained
 Remove-Item Env:RR2_TEST_WATCH_REACQUIRE
 ```
 
-**Bridge remains stopped.** The old single bend missed the required clearance at animated placement 368. Two bends through (7231.45, 3053.72) and (7240.45, 3050.42) clear all seven modeled render tracks. Minimum gaps are 0.53359 at 367 and 0.77612 at 368. The stressed deck shell still fails on all three strips by up to 0.01624 on the centerline. Retain the 0.30 obstacle margin and the stop before the ramp.
+**Bridge contact in simulation.** The old single bend missed the required clearance at animated placement 368. Two bends through (7231.45, 3053.72) and (7240.45, 3050.42) clear all seven modeled render tracks. Without a ground response, the stressed deck still fails on all three strips by up to 0.01624 on the centerline. Keep that control with `--tangent-gap-y 0` alone in place of the bank and reserve options.
+
+Before observation error, the simulator lifts low proposals only as far as needed to clear both lower spheres. It accounts for edges and changes of slope across each triangle. The pointwise check covers all three padded rectangles. Continuous sweeps check the steps separately, retaining the original feedback samples. The bank-and-reserve case verified 35,027 bridge W steps in 117,598 segments. Straight interpolation alone left 3,341 steps unresolved. The floor response inserted 47,544 internal knots with up to 0.004716 extra lift between samples.
+
+`--finite-deck` uses the 76 deck faces. `--stress-banks` adds the 44 visible bank faces, with 1,073 supporting planes in total. `--held-drift` adds four binary32 Y steps (0.000244140625) of independent error after contact, above the largest observed West shortfall. It preserves the original 0.01 XZ and 0.020327 Y proposal errors and separately includes root rounding. Maximum modeled correction is 0.019363 and the remaining modeled obstacle gap is at least 0.53307 against 0.30. No saved foot position is adjusted.
+
+```powershell
+python -B -m scripts.waypoint_deck_observations $r
+python -B -m scripts.waypoint_bridge_floor_trial $r --motion-root $a --held-drift --out "$r/bridge-variant/new-held-drift.json"
+```
+
+Use a fresh output filename. On LEGION, RiftWorld verified the version 4 export `deck-held-drift-01.json` on nine lines across 720 segments. The 0.25 and 0.50 capsules cleared all 2,367,360 segment, face and capsule combinations, including 854 terrain and 714 other obstacle faces. The same stress on the old bank lines left 1,360 pairs unresolved. The 0.050001 terrain shell is a sensitivity test. Physical response and unmodeled extents remain open. See the pinned command and input digest in the RiftWorld README.
+
+The additional height allowance fits all 283 unchanged in-strip readings and 268 assumed straight chords. The smallest remaining height difference above the required minimum is 0.0000642 inside a chord. With the original XZ error and rounding, the archived chords tolerate an additional downward shift of 0.000867 for the planner and 0.001582 for the player. Applying the entire 0.020327 after the fact leaves every chord unresolved.
+
+An independent full-mesh check on the original chords plus one isolated reading cleared 884,472 pairs with rounding and the extra drift. The last in-strip reading is about 19 XZ units short of the exit. All 48 archived exit readings were outside the proposed lane. One halted return chord admits a 0.000554 planner-shell overlap there under an allowed horizontal shift. The archive cannot establish a physical impact or qualify the crossing.
 
 Across 311 objects represented only by a point, the tightest additional radius on the approach must be below 1.289 at falling-leaves placement 183, up from 0.163. The calculation includes a 0.50 planner radius, 0.01 read allowance, at least 0.100001 obstacle shell and 0.30 margin. After checking the seven motion tracks separately on the bridge, 304 points remain. The three strips require additional radii below 3.603, 11.479 and 5.905 respectively. These are conditional limits. Object sizes and physical contact response are still unknown.
 

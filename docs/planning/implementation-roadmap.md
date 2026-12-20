@@ -3,18 +3,28 @@
 **December 20, LEGION.** Keep RIFT closed and continue offline. The western
 bypass avoids the steep seam and reversing connector. It reaches the ramp
 stop in 36 walking legs. The 84-leg simulation clears seven modeled motion
-tracks, but the deck shell still fails under stress. Retain the stop before
-the ramp and the historical fence after goal 116. Ground response and
-physical obstacle extents remain unresolved. See [current results](../status.md).
+tracks. The finite support model now clears the deck and both banks, including
+a separate trial with four extra binary32 height steps after contact.
+The archived in-lane positions end about 19 units short of the exit.
+Unrestricted vertical error after contact still fails. Keep the stop before
+the ramp and the historical fence after goal 116. The next evidence needed
+is physical ground response and obstacle extents. The simulation cannot
+establish either. See [current results](../status.md).
 
 For any later authorized run, reacquire the player, foreground, reviewed
 view, calibration and paired addon and native feedback under one owner.
 Use the publisher ring and verify release. Keep defense available during map
-work, holds and settling through the final post-idle report. Only the
+work, holds and settling through the final post-idle report. A bounded
+stationary watch can also cover the rest of the same review after a turn
+or walk, allowing time for shutdown. Protection ends when the owner
+closes. Treat lost player detail, death evidence and failed release as
+terminal and check the joined survival summary before any new review. Only the
 confirmed defensive 4 is in scope on verified lower-level hostile NPC damage.
 Stop travel on every hazard. After handoff, match a fresh pose to one anchor
 or lane interior. Verify the first western bypass turn and compare joint
 position and ground reads at seam goal 3 before extending the 42.37-unit trip.
+Prioritize actual grade-limited W feedback at 125 and 140 ms where appropriate.
+Keep bridge reentry and the optional turn preview in offline replay.
 
 **November 27 navigation priority:** Resume functional local navigation ahead of
 additional player-stat discovery. The coordinate-driven local planner now
