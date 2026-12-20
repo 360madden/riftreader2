@@ -511,8 +511,9 @@ def _trial_row(trial, phase, stages):
     return row
 
 
-def _results(legs, heading, cases, *, foot_height=None):
-    return [_trial_row(replay.approach_trial(legs, heading, case, foot_height=foot_height),
+def _results(legs, heading, cases, *, foot_height=None, west_bypass=False):
+    options = {"reacquire": True} if west_bypass else {}
+    return [_trial_row(replay.approach_trial(legs, heading, case, foot_height=foot_height, **options),
                        case.phase, len(legs)) for case in cases]
 
 
@@ -579,6 +580,9 @@ def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=Fal
         groups = response_groups(root)
     extra, options = {}, {}
     if west_bypass:
+        # Match the reviewed and refreshed heading checks from the first
+        # decision. The interruption observer still has no input authority.
+        options["reacquire"] = True
         extra["interruptions"], options["on_release"] = _interruption_check(root, legs)
     if held_out:
         from scripts.waypoint_west_responses import HELD_OUT_AUDIT, HELD_OUT_STAGES, held_out_groups
@@ -634,11 +638,12 @@ def _west_responses(root, legs, heading, height, *, groups=None, west_bypass=Fal
                       "Vertical errors and reuse on new terrain are hypothetical.")
 
 
-def _compare_player(legs, heading, cases, controls, height, root, groups):
+def _compare_player(legs, heading, cases, controls, height, root, groups, *, west_bypass=False):
     from scripts.waypoint_player_terrain_trial import terrain_trial
     alternative = terrain_trial(legs)
-    results = _results(alternative, heading, cases, foot_height=height)
-    stress = _results(alternative, heading, controls, foot_height=height)
+    options = {"west_bypass": True} if west_bypass else {}
+    results = _results(alternative, heading, cases, foot_height=height, **options)
+    stress = _results(alternative, heading, controls, foot_height=height, **options)
     comparison = dict(**LIMITS, liftRadius=.25, footOffset=OFFSET, diskRadius=RADIAL,
                       heightLimit=REFERENCE, contactResponseVerified=False,
                       completeCases=sum(t["finished"] for t in results),
@@ -648,7 +653,7 @@ def _compare_player(legs, heading, cases, controls, height, root, groups):
                       scope="Separate terrain height comparison before the ramp. Same planned XYZ, "
                             "obstacle margins and bridge model. The original stops still apply.")
     if groups is not None:
-        comparison["westResponses"] = _west_responses(root, alternative, heading, height, groups=groups)
+        comparison["westResponses"] = _west_responses(root, alternative, heading, height, groups=groups, **options)
     return comparison
 
 
@@ -717,7 +722,7 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
         if height is not None:
             p, _, guard = legs[0]
             start["simulatedStartY"] = height(guard, p.x, p.z)
-        stress = _results(legs, heading, controls, foot_height=height)
+        stress = _results(legs, heading, controls, foot_height=height, west_bypass=west_bypass)
         count = sum(r["finished"] for r in stress)
         extra.update(start=start, phaseScale=.45, stressResults=stress, stressCompleteCases=count,
                      stressStoppedCases=len(stress)-count,
@@ -727,7 +732,7 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
         extra["tangentModel"] = dict(radius=.25, margin=CONTACT_MARGIN, gapY=tangent_gap_y,
                                      scope="Simulated vertical gap above finite floor tangency before "
                                            "read errors. No measured response or clearance inferred.")
-    results = _results(legs, heading, cases, foot_height=height)
+    results = _results(legs, heading, cases, foot_height=height, west_bypass=west_bypass)
     groups = None
     if west_responses or held_out_responses:
         from scripts.waypoint_west_responses import response_groups
@@ -739,7 +744,7 @@ def review(root, *, from_west=False, motion_367=None, motion_368=None, tangent_g
                                                    west_bypass=west_bypass, held_out=True)
     if compare_player_height:
         extra["playerTerrainTrial"] = _compare_player(legs, heading, cases, controls, height, root,
-                                                      groups if west_responses else None)
+                                                      groups if west_responses else None, west_bypass=west_bypass)
     count = sum(r["finished"] for r in results)
     return dict(schema="rr2.stopped-bridge-course/1", host="LEGION", **LIMITS, **extra,
                 modelSha256=pins.MODEL, playerSha256=player.REPORT, meshSha256=pins.MESH,

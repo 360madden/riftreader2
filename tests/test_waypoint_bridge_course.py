@@ -245,6 +245,23 @@ class MotionTests(unittest.TestCase):
 
 
 class ResponseTests(unittest.TestCase):
+    def test_western_bypass_uses_both_headings_in_controls_and_paired_trials(self):
+        case = course.replay.CASES[0]
+        groups = {("w", True): ((150, 8., 6., 0.),)}
+        seen = []
+
+        def simulate(legs, heading, trial, *, foot_height, **options):
+            seen.append((options.get("reacquire"), "on_release" in options))
+            return dict(name=trial.name, completed=1, turns=[], maximumPulses=4, stopReason=None,
+                        stoppedLeg=None, stoppedStage=None, maxima={}, turnPulses=0)
+
+        with patch.object(course, "_interruption_check", return_value=({}, object())), \
+                patch.object(course.replay, "approach_trial", side_effect=simulate):
+            for west in (False, True):
+                course._results([None], 90., [case], west_bypass=west)
+                course._west_responses(ROOT, [None], 90., None, groups=groups, west_bypass=west)
+        self.assertEqual(seen, [(None, False)]*4 + [(True, False)] + [(True, True)]*3)
+
     def test_release_diagnostic_cannot_select_a_wrong_guide_or_cross_the_bridge(self):
         from unittest.mock import Mock
         end = Position(*course.TIP)
