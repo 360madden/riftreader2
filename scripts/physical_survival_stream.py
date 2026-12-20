@@ -26,7 +26,8 @@ import threading
 import time
 
 from scripts.physical_combat_watch import (
-    CombatWatch, SWEEP_NAME, WINDOW, _ability, _identity, recent_baseline_attack, sparse_observation,
+    CombatWatch, SWEEP_NAME, WINDOW, _ability, _identity, player_detail_matches,
+    recent_baseline_attack, sparse_observation,
 )
 from scripts.physical_survival_wire import SurvivalWire, MAX_SECONDS, MAX_SKEW
 
@@ -203,6 +204,9 @@ class SurvivalStream:
         r = row.report
         _require(r["dead"] is not True and r["health"] != 0 and not r["counters"]["deathSequence"]
                  and not r["counters"]["deadSequence"], "dead")
+        if self._allow_sparse:
+            # Also pin fully populated reports, which bypass sparse_observation.
+            _require(player_detail_matches(row.frame), "player-unavailable")
         _require(r["outgoingAvailable"] and (not r["uncertain"]
                  or self._allow_sparse and sparse_observation(row.frame, r)), "uncertain")
         _require(0 <= time.monotonic()-row.started_at <= MAX_SECONDS, "slow-read")

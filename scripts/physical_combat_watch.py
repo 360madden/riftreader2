@@ -178,6 +178,14 @@ def recent_baseline_attack(report):
             and 0 <= report["frameTime"]-attack["clock"] <= WINDOW)
 
 
+def player_detail_matches(frame):
+    """Match the current player detail to the already pinned frame identity."""
+    unit = frame["player"]
+    return (isinstance(unit.get("id"), str) and unit["id"].casefold() == frame["playerId"].casefold()
+            and ("player" not in unit or unit["player"] is True)
+            and ("relation" not in unit or unit["relation"] == "friendly"))
+
+
 def sparse_observation(frame, report):
     """For an already verified CombatWatch report, tolerate only absent player flags.
 
@@ -185,7 +193,7 @@ def sparse_observation(frame, report):
     readiness or permission to move. Older combined uncertainty is inseparable.
     """
     counters, unit = report["counters"], frame["player"]
-    if not (counters.get("failureSequence") == 0
+    if not (player_detail_matches(frame) and counters.get("failureSequence") == 0
             and counters.get("sparseSequence") == counters["uncertainSequence"]
             and report["eventHooksAttached"] and report["outgoingAvailable"]
             and not counters["deathSequence"] and not counters["deadSequence"]
