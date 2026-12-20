@@ -386,19 +386,36 @@ class ReplayTests(unittest.TestCase):
         (self.root/"handoff-1.json").write_text(json.dumps(detail))
         return row, detail
 
-    def arrival_watch(self, *, skipped=False):
-        self.positioned("w", tail=False)
-        for name, fields in (("start", dict(postArrivalWatchSeconds=24)), ("result", dict(movementPulses=1))):
-            path = self.root/f"{name}.json"
-            path.write_text(json.dumps(dict(json.loads(path.read_bytes()), **fields)))
-        for _ in range(3):
+    def stationary_watch(self, key="w", *, skipped=False):
+        self.positioned(key, tail=False)
+        watch = "postArrivalWatch" if key == "w" else "postTurnWatch"
+        for _ in range(3 if key == "w" else 5):
             self.push()
         self.doc["inputs"][-1]["receipt"]["sampledAtUtc"] = self.source.utc(-.04).isoformat()
         samples = [dict(position=dict(zip("xyz", self.lua_xyz)), acquired=self.source.clock-delay)
                    for delay in (.40, .10)]
+        start, result = {watch+"Seconds": 24}, dict(movementPulses=1)
+        settle = dict(status="pass", samples=samples)
+        if key != "w":
+            stage_idle = data.UTC+timedelta(seconds=10.31)
+            self.doc["inputs"][1]["receipt"]["sampledAtUtc"] = stage_idle.isoformat()
+            heading = 17.375 if key == "a" else -19.25
+            bearing = heading-.25
+            poses = [dict(position=samples[0]["position"], bearing=b, source=f"pose-{i}", acquired=t)
+                     for i, (b, t) in enumerate(((0., 10.1), (0., 10.29), (bearing, self.source.clock-.85)))]
+            (self.root/"poses.jsonl").write_text("\n".join(map(json.dumps, poses)))
+            for i, sample in enumerate(samples, 3):
+                sample.update(bearing=bearing, source=f"pose-{i}")
+            settle.update(xyzDrift=0., yawDriftDegrees=0.)
+            start.update(heading=heading, start=poses[1], laneTurnDamping=False,
+                         approach=dict(action="face", heading=heading))
+            result = dict(position=poses[-1]["position"], bearing=bearing, headingError=.25)
+        for name, fields in (("start", start), ("result", result)):
+            path = self.root/f"{name}.json"
+            path.write_text(json.dumps(dict(json.loads(path.read_bytes()), **fields)))
         with (self.root/"poses.jsonl").open("a") as out:
             out.write("".join("\n"+json.dumps(s) for s in samples))
-        (self.root/"settled.json").write_text(json.dumps(dict(status="pass", samples=samples)))
+        (self.root/"settled.json").write_text(json.dumps(settle))
         first, started = self.source.sequence, self.source.clock
         begin = replay.ticks(self.source.utc(0).isoformat())
         original = begin-round((27.5 if skipped else 25.75)*replay.T)
@@ -415,11 +432,11 @@ class ReplayTests(unittest.TestCase):
             self.push()
         marker = dict(seconds=0 if skipped else 1, startedTicks=begin, startedAt=started, startSequence=first,
                       endedTicks=begin if skipped else begin+replay.T, nativeChecks=0 if skipped else 2)
-        self.finish()["postArrivalWatch"] = marker
+        self.finish()[watch] = marker
         return marker
 
     def test_arrival_watch_binds_review_budget_idle_cadence_and_final_check(self):
-        marker = self.arrival_watch()
+        marker = self.stationary_watch()
         self.assertEqual(self.result()["motionFinish"]["postArrivalWatch"], marker)
         self.rejected(marker, seconds=2, startedTicks=True, endedTicks=marker["endedTicks"]-replay.T//3,
                       nativeChecks=1, startSequence=marker["startSequence"]-1)
@@ -431,23 +448,156 @@ class ReplayTests(unittest.TestCase):
             self.result()
 
     def test_rehashed_position_drift_during_arrival_watch_revokes_success(self):
-        self.arrival_watch()
-        row = self.rows[-3]
+        self.stationary_watch()
+        self.drift(self.rows[-3])
+        with self.assertRaisesRegex(ValueError, "arrival-watch-position-drift"):
+            self.result()
+
+    def drift(self, row):
         decode = replay.live.decode_frame
         frame = decode(row["wire"].encode(), data.NONCE, data.PLAYER)["frame"]
         frame["player"]["coordZ"] += .03
         raw = data.wire(frame).split(b"\0")[0]
         row.update(wire=raw.decode(), wireSha256=replay.digest(raw),
                    frameSha256=decode(raw, data.NONCE, data.PLAYER)["frameSha256"])
-        with self.assertRaisesRegex(ValueError, "arrival-watch-position-drift"):
-            self.result()
 
     def test_insufficient_review_keeps_original_close_count_and_cannot_claim_watch(self):
-        marker = self.arrival_watch(skipped=True)
+        marker = self.stationary_watch(skipped=True)
         self.assertEqual(self.result()["motionFinish"]["postArrivalWatch"], marker)
         self.rejected(marker, seconds=1, nativeChecks=1, endedTicks=marker["endedTicks"]+1)
         del self.doc["motionFinish"]["postArrivalWatch"]
         with self.assertRaisesRegex(ValueError, "invalid-motion-finish"):
+            self.result()
+
+    def test_turn_watch_binds_face_request_and_cannot_be_an_arrival(self):
+        marker = self.stationary_watch("a")
+        row = self.result()
+        self.assertEqual(row["motionFinish"]["postTurnWatch"], marker)
+        self.assertEqual(row["movement"]["postTurnWatchSeconds"], 24)
+        self.assertNotIn("postArrivalWatchSeconds", row["movement"])
+        self.assertFalse(row["movementAuthorized"] or row["automaticResume"])
+        self.rejected(marker, seconds=2, nativeChecks=1, startSequence=marker["startSequence"]-1)
+        self.rejected(self.doc["inputs"][-1]["receipt"], reviewedInputTick=301)
+        self.rejected(self.doc["inputs"][-2]["receipt"], sampledAtUtc=self.source.utc(-.6).isoformat())
+        finish = self.doc["motionFinish"]
+        self.rejected(self.doc, motionFinish=dict(finish, postArrivalWatch=marker))
+        finish["postArrivalWatch"] = finish.pop("postTurnWatch")
+        with self.assertRaisesRegex(ValueError, "invalid-motion-finish"):
+            self.result()
+
+    def test_turn_watch_rejects_missing_release_wrong_plan_and_rewritten_settle(self):
+        self.stationary_watch("d")
+        self.assertEqual(self.result()["status"], "consistent")
+        for name, replacements in (
+                ("start", [dict(approach=None), dict(approach=dict(action="walk", heading=-19.25)),
+                           dict(postArrivalWatchSeconds=24), dict(postTurnWatchSeconds=True),
+                           dict(positionInterlock=False), dict(heading=-18.), dict(goal={})]),
+                ("result", [dict(allPulsesReleased=False), dict(actions=[dict(keys=["w"])]),
+                            dict(headingError=.5), dict(bearing=0.), dict(movementPulses=1)]),
+                ("settled", [dict(status="unavailable"), dict(samples=[]), dict(xyzDrift=.1)])):
+            path = self.root/f"{name}.json"
+            raw = path.read_bytes()
+            for change in replacements:
+                path.write_text(json.dumps(dict(json.loads(raw), **change)))
+                with self.subTest(name=name, change=change), self.assertRaises(ValueError):
+                    self.result()
+            path.write_bytes(raw)
+        path = self.root/"poses.jsonl"
+        poses = list(map(json.loads, path.read_bytes().splitlines()))
+        poses[0]["position"]["z"] += .021
+        path.write_text("\n".join(map(json.dumps, poses)))
+        with self.assertRaisesRegex(ValueError, "turn-watch"):
+            self.result()
+
+    def test_turn_watch_rechecks_position_through_the_final_consumed_row(self):
+        self.stationary_watch("d")
+        self.drift(self.rows[-1])
+        with self.assertRaisesRegex(ValueError, "turn-watch-position-drift"):
+            self.result()
+
+    def test_turn_watch_requires_a_signed_correction_even_with_an_aligned_result(self):
+        self.stationary_watch("d")
+        start_path, poses_path = self.root/"start.json", self.root/"poses.jsonl"
+        start = json.loads(start_path.read_bytes())
+        poses = list(map(json.loads, poses_path.read_bytes().splitlines()))
+        # The same result would require A from this altered initial heading.
+        start["start"]["bearing"] = poses[0]["bearing"] = poses[1]["bearing"] = -40.
+        start_path.write_text(json.dumps(start))
+        poses_path.write_text("\n".join(map(json.dumps, poses)))
+        with self.assertRaisesRegex(ValueError, "invalid-turn-watch-response"):
+            self.result()
+
+    def test_turn_watch_binds_each_settle_heading_time_source_and_both_coordinates(self):
+        self.stationary_watch("a")
+        poses_path, settled_path = self.root/"poses.jsonl", self.root/"settled.json"
+        poses = list(map(json.loads, poses_path.read_bytes().splitlines()))
+        settled = json.loads(settled_path.read_bytes())
+        target = json.loads((self.root/"start.json").read_bytes())["heading"]
+        # Bring the released heading close to the orientation limit.
+        result_path = self.root/"result.json"
+        result = json.loads(result_path.read_bytes())
+        result.update(bearing=target-4, headingError=4.)
+        result_path.write_text(json.dumps(result))
+        for sample in poses[-3:]:
+            sample["bearing"] = result["bearing"]
+
+        def save(samples, **changes):
+            poses_path.write_text("\n".join(map(json.dumps, poses[:-2]+samples)))
+            settled_path.write_text(json.dumps(dict(settled, samples=samples, **changes)))
+
+        save(poses[-2:])
+        self.assertEqual(self.result()["status"], "consistent")
+        for i in (0, 1):
+            for change, fields in (
+                    (dict(bearing=target-4.125), dict(yawDriftDegrees=.125)),
+                    (dict(source=poses[-3+i]["source"]), {}),
+                    (dict(acquired=poses[-3+i]["acquired"]+.125), {})):
+                samples = deepcopy(poses[-2:])
+                samples[i].update(change)
+                save(samples, **fields)
+                with self.subTest(index=i, change=change), self.assertRaisesRegex(ValueError, "turn-watch"):
+                    self.result()
+        # A common drift would still agree between the two settled reads
+        # and stay inside the Lua bound on each axis considered separately.
+        samples = deepcopy(poses[-2:])
+        for p in samples:
+            p["position"]["x"] += .015
+            p["position"]["z"] += .015
+        save(samples)
+        with self.assertRaisesRegex(ValueError, "invalid-turn-watch-pose"):
+            self.result()
+
+    def test_turn_watch_request_preserves_stopped_veto_without_claiming_a_watch(self):
+        self.positioned("d", veto=True)
+        path = self.root/"start.json"
+        start = json.loads(path.read_bytes())
+        start.update(postTurnWatchSeconds=24, heading=-19., laneTurnDamping=False,
+                     approach=dict(action="face", heading=-19.))
+        path.write_text(json.dumps(start))
+        row = self.result()
+        self.assertTrue(row["ownerStopped"] and row["movement"]["terminalInterlock"])
+        self.assertNotIn("motionFinish", row)
+        self.assertFalse(row["movementAuthorized"] or row["automaticResume"])
+
+    def test_turn_watch_insufficient_review_keeps_close_and_rejects_noop(self):
+        marker = self.stationary_watch("a", skipped=True)
+        self.assertEqual(self.result()["motionFinish"]["postTurnWatch"], marker)
+        self.rejected(marker, seconds=1, nativeChecks=1, endedTicks=marker["endedTicks"]+1)
+        (self.root/"result.json").write_text(json.dumps(dict(
+            status="facing", pulses=0, actions=[], allPulsesReleased=True)))
+        (self.root/"delivery-1.json").unlink()
+        (self.root/"handoff-1.json").unlink()
+        with self.assertRaisesRegex(ValueError, "unsettled-turn-watch"):
+            self.result()
+
+    def test_turn_watch_cannot_replace_existing_arrival_request(self):
+        self.stationary_watch()
+        path = self.root/"start.json"
+        start = json.loads(path.read_bytes())
+        start["postTurnWatchSeconds"] = start.pop("postArrivalWatchSeconds")
+        start["approach"] = dict(action="face", heading=0.)
+        path.write_text(json.dumps(start))
+        with self.assertRaisesRegex(ValueError, "turn-watch-request"):
             self.result()
 
     def test_position_handoff_binds_issued_turn_to_both_pose_sources(self):

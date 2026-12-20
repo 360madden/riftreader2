@@ -26,6 +26,24 @@ def stage(i, x, goal, bearing, yaw, *, owner="observer"):
 
 
 class DispatchPoseTests(unittest.TestCase):
+    def test_stationary_watch_keeps_the_stage_kind_and_original_request(self):
+        for goal, field, other in ((None, "postTurnWatch", "postArrivalWatch"),
+                                  ({}, "postArrivalWatch", "postTurnWatch")):
+            start = dict(goal=goal)
+            self.assertEqual(audit._stage_watch(start, dict(movement={})), (field, None))
+            marker = dict(seconds=1, nativeChecks=2)
+            request = field+"Seconds"
+            start[request] = 24
+            review = dict(movement={request: 24}, motionFinish={field: marker})
+            self.assertEqual(audit._stage_watch(start, review), (field, dict(marker, requestedSeconds=24)))
+            self.assertNotIn("requestedSeconds", marker)
+            for altered in (dict(motionFinish={other: marker}), dict(motionFinish={field: marker, other: marker}),
+                            dict(movement={request: 23}), dict(movement={}), dict(motionFinish={})):
+                with self.subTest(field=field, altered=altered), self.assertRaisesRegex(ValueError, "stage watch"):
+                    audit._stage_watch(start, dict(review, **altered))
+            with self.assertRaisesRegex(ValueError, "stage watch"):
+                audit._stage_watch(dict(start, goal=None if goal is not None else {}), review)
+
     def test_extra_watch_checks_cannot_replace_the_post_settle_idle(self):
         def stamp(second):
             return f"2026-12-20T00:00:{second:02d}+00:00"

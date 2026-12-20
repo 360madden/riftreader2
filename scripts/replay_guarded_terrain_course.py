@@ -392,11 +392,25 @@ def _dispatch_poses(start, motion, poses, pose_hash):
               "dispatch outside native poses")
 
 
-def _stage_idle_checks(doc, count, zone_start, windows, arrival_watch):
+def _stage_watch(start, review):
+    """Bind the separately loaded stage to its validated defense watch."""
+    expected = "postTurnWatch" if start["goal"] is None else "postArrivalWatch"
+    motion, finish = review["movement"], review.get("motionFinish", {})
+    fields = {name for name in defense.WATCH_FIELDS if name in finish
+              or name+"Seconds" in start or name+"Seconds" in motion}
+    if not fields:
+        return expected, None
+    key = expected+"Seconds"
+    check(fields == {expected} and expected in finish and defense.integer(start.get(key))
+          and start[key] == motion.get(key), "changed stage watch")
+    return expected, dict(finish[expected], requestedSeconds=start[key])
+
+
+def _stage_idle_checks(doc, count, zone_start, windows, watch):
     # Defense replay verifies the optional stationary interval and its final
     # idle check. The original idle must still follow both settled poses.
     idle = [ticks(x["receipt"]["sampledAtUtc"]) for x in doc["inputs"]]
-    extra = arrival_watch["nativeChecks"]+1 if arrival_watch and arrival_watch["seconds"] else 0
+    extra = watch["nativeChecks"]+1 if watch and watch["seconds"] else 0
     check(len(idle) == count+3+extra and idle[0] < zone_start
           and windows[1][1] < idle[1] and windows[-1][1] < idle[count+2], "stage time bracket")
     return idle
@@ -443,8 +457,8 @@ def _stage(folder, basis, lane):
     check(len(poses) == len(actions)+(4 if turn else 6) and 1 <= len(actions) <= 5
           and folder.name.startswith("stage-"+kind), "unexpected stage or pose count")
     _dispatch_poses(start, movement, poses, poses_sha)
-    arrival_watch = review.get("motionFinish", {}).get("postArrivalWatch")
-    idle = _stage_idle_checks(doc, len(actions), ticks(info["startedAtUtc"]), windows, arrival_watch)
+    watch_name, watch_result = _stage_watch(start, review)
+    idle = _stage_idle_checks(doc, len(actions), ticks(info["startedAtUtc"]), windows, watch_result)
     _stationary(*poses[:2])
     _same(start["start"], asdict(poses[1]), "starting pose")
     anchor, heading = poses[1].position, start["heading"]
@@ -531,8 +545,8 @@ def _stage(folder, basis, lane):
                    minimumObstacleXZ=model["minimumObstacleXZ"], floorLower=model["modeledFloorLowerBound"],
                    receiptsSha256=receipt_sha, observationsSha256=review["observationsSha256"],
                    posesSha256=poses_sha, startSha256=start_sha, resultSha256=result_sha, settledSha256=settle_sha)
-    if arrival_watch:
-        metrics["postArrivalWatch"] = dict(arrival_watch, requestedSeconds=start["postArrivalWatchSeconds"])
+    if watch_result:
+        metrics[watch_name] = watch_result
     if approach:
         metrics["approach"] = start["approach"]
     if "positionInterlock" in start:

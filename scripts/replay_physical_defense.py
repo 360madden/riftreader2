@@ -22,6 +22,7 @@ from scripts import physical_survival_wire as source
 from scripts import survival_live as live
 from scripts.physical_combat_watch import CombatWatch, WINDOW, _unit, recent_baseline_attack, sparse_observation
 from scripts.waypoint_defense import WaypointDefense, incoming_damage, _json, _ready
+from scripts.waypoint_heading import heading_error
 from scripts.waypoint_motion_interlock import validate_position_veto, validate_release, validate_withheld
 
 T = window.TICKS_PER_SECOND
@@ -307,10 +308,63 @@ def _dispatch_position(record, pose, rows, observed, doc, idle, admission, offse
                 luaSelectedAt=when, possibleEnqueueOverlap=overlap)
 
 
-def _arrival_positions(doc, rows, observed, poses, settled, offset):
+WATCH_FIELDS = {"postArrivalWatch": "arrival", "postTurnWatch": "turn"}
+
+
+def _turn_anchor(start, result, poses, settled):
+    """Bind the recorded in-place correction to both settled watch samples."""
+    check(result and result["status"] == "facing" and result["pulses"] > 0
+          and integer(result.get("movementPulses", 0), 0, 0)
+          and all(a.get("keys") in (["a"], ["d"]) and a.get("windowsInputInserted") is True
+                  for a in result["actions"])
+          and settled.get("status") == "pass" and len(poses) == result["pulses"]+4,
+          "unsettled-turn-watch")
+    # Two initial poses, one feedback per release, then two settled samples.
+    # The course replay independently reconstructs the approach and pulse sizes.
+    positions = []
+    for pose in poses:
+        check(isinstance(pose, dict) and isinstance(pose.get("source"), str) and pose["source"],
+              "invalid-turn-watch-pose")
+        point, bearing = pose.get("position"), pose.get("bearing")
+        check(isinstance(point, dict) and set(point) == set("xyz")
+              and all(type(v) in (int, float) and abs(v) <= 1e7 for v in point.values())
+              and type(bearing) in (int, float) and -180 <= bearing <= 180, "invalid-turn-watch-pose")
+        positions.append([point[k] for k in "xyz"])
+    first, final, target = poses[1], poses[-3], start["heading"]
+    keys = ("position", "bearing", "acquired", "source")
+    check(all(math.dist(p, positions[1]) < .020 for p in positions)
+          and all(number(a["acquired"]) < number(b["acquired"]) and a["source"] != b["source"]
+                  for a, b in zip(poses, poses[1:]))
+          and all(_json(start["start"][k]) == _json(first[k]) for k in keys)
+          and abs(heading_error(first["bearing"], poses[0]["bearing"])) <= .5
+          and abs(heading_error(target, first["bearing"])) <= 100
+          and _json(result["position"]) == _json(final["position"])
+          and _json(result["bearing"]) == _json(final["bearing"])
+          and type(result["headingError"]) in (int, float)
+          and result["headingError"] == heading_error(target, final["bearing"])
+          and abs(result["headingError"]) <= 4, "invalid-turn-watch-pose")
+    for action, before, after in zip(result["actions"], poses[1:-3], poses[2:-2]):
+        sign = 1 if action["keys"] == ["a"] else -1
+        error = heading_error(target, before["bearing"])
+        remaining = abs(heading_error(target, after["bearing"]))
+        check(sign*error > 4 and sign*heading_error(after["bearing"], before["bearing"]) >= .25
+              and (remaining <= 4 or remaining < abs(error)-.5), "invalid-turn-watch-response")
+    samples = settled.get("samples")
+    yaw = abs(heading_error(poses[-1]["bearing"], poses[-2]["bearing"]))
+    check(isinstance(samples, list) and len(samples) == 2 and all(
+        _json(s) == _json({k: p[k] for k in keys}) and abs(heading_error(target, p["bearing"])) <= 4
+        for s, p in zip(samples, poses[-2:]))
+        and poses[-2]["acquired"]-final["acquired"] >= .35
+        and poses[-1]["acquired"]-poses[-2]["acquired"] >= .25
+        and number(settled["xyzDrift"]) == math.dist(*positions[-2:])
+        and number(settled["yawDriftDegrees"]) == yaw <= .5, "invalid-turn-watch-settle")
+
+
+def _watch_positions(doc, rows, observed, poses, settled, offset, field):
     """Recheck the Lua position on every watch and close row against the settled native pose."""
     check(isinstance(doc["motionFinish"], dict), "invalid-motion-finish")
-    marker = doc["motionFinish"].get("postArrivalWatch")
+    marker = doc["motionFinish"].get(field)
+    kind = WATCH_FIELDS[field]
     check(isinstance(marker, dict) and integer(marker.get("startSequence")) and integer(marker.get("startedTicks")),
           "invalid-motion-finish")
     i = marker["startSequence"]-rows[0]["sequence"]
@@ -322,18 +376,18 @@ def _arrival_positions(doc, rows, observed, poses, settled, offset):
           and 0 <= started-number(rows[i]["sampledAt"]) <= source.MAX_SECONDS
           and number(actions[i]["now"]) <= started
           and (i+1 == len(actions) or number(actions[i+1]["now"]) > started),
-          "invalid-arrival-watch-start")
+          f"invalid-{kind}-watch-start")
     samples = settled.get("samples")
     check(isinstance(samples, list) and len(samples) == 2 and len(poses) >= 2 and all(
         _json(p["position"]) == _json(s["position"]) and p["acquired"] == s["acquired"]
         for p, s in zip(poses[-2:], samples)) and number(poses[-2]["acquired"]) < number(poses[-1]["acquired"])
-        and offset+round(poses[-1]["acquired"]*T) < begin, "invalid-arrival-watch-anchor")
+        and offset+round(poses[-1]["acquired"]*T) < begin, f"invalid-{kind}-watch-anchor")
     anchor = [poses[-1]["position"][axis] for axis in "xyz"]
     for _, frame in observed[i:]:
         player = frame["player"]
         position = [player.get("coord"+axis) for axis in "XYZ"]
         check(player.get("player") is True and all(type(v) in (int, float) and math.isfinite(v)
-              for v in anchor+position) and math.dist(position, anchor) <= .020, "arrival-watch-position-drift")
+              for v in anchor+position) and math.dist(position, anchor) <= .020, f"{kind}-watch-position-drift")
 
 
 def movement(directory, read, doc, rows, hazards, maximum, observed, offset):
@@ -356,7 +410,7 @@ def movement(directory, read, doc, rows, hazards, maximum, observed, offset):
     start = json.loads(read("start.json", 2**20), object_pairs_hook=live._strict_object)
     _json(start)
     positioned = "positionInterlock" in start
-    position_info = {}
+    position_info, poses = {}, []
     if positioned:
         check(start["positionInterlock"] is True and (not names or companions), "invalid-position-mode")
         if names:
@@ -377,19 +431,32 @@ def movement(directory, read, doc, rows, hazards, maximum, observed, offset):
     else:
         check(not (root/"settled.json").exists() and (doc["stopped"] or not doc["defenseEnabled"]),
               "missing-stage-result")
-    if "postArrivalWatchSeconds" in start:
-        seconds = start["postArrivalWatchSeconds"]
-        check(integer(seconds, 1, window.MAX_MONITOR) and start["goal"] is not None
+    watches = [field for field in WATCH_FIELDS if field+"Seconds" in start]
+    check(len(watches) <= 1, "conflicting-motion-watches")
+    if watches:
+        field, = watches
+        turn = field == "postTurnWatch"
+        seconds = start[field+"Seconds"]
+        check(integer(seconds, 1, window.MAX_MONITOR) and (start["goal"] is None) == turn
               and positioned and doc["defenseEnabled"] and ("motionFinish" in doc or doc["stopped"]),
-              "invalid-arrival-watch-request")
+              "invalid-turn-watch-request" if turn else "invalid-arrival-watch-request")
+        if turn:
+            plan, heading = start.get("approach"), start.get("heading")
+            check(isinstance(plan, dict) and plan.get("action") == "face"
+                  and type(heading) in (float, int) and -180 <= heading <= 180
+                  and _json(plan.get("heading")) == _json(heading) and start.get("laneTurnDamping") is False,
+                  "invalid-turn-watch-request")
         if "motionFinish" in doc:
             settled = json.loads(read("settled.json", 2**20), object_pairs_hook=live._strict_object)
-            check(result and result["status"] == "arrived" and settled["status"] == "pass"
-                  and integer(result["movementPulses"], 1, 5)
-                  and result["movementPulses"] == sum(a["keys"] == ["w"] for a in result["actions"]),
-                  "unsettled-arrival-watch")
-            _arrival_positions(doc, rows, observed, poses, settled, offset)
-        position_info["postArrivalWatchSeconds"] = seconds
+            if turn:
+                _turn_anchor(start, result, poses, settled)
+            else:
+                check(result and result["status"] == "arrived" and settled["status"] == "pass"
+                      and integer(result["movementPulses"], 1, 5)
+                      and result["movementPulses"] == sum(a["keys"] == ["w"] for a in result["actions"]),
+                      "unsettled-arrival-watch")
+            _watch_positions(doc, rows, observed, poses, settled, offset, field)
+        position_info[field+"Seconds"] = seconds
     logs = [log["receipt"] for log in doc["inputs"]]
     first = logs[0]
     tick = first["reviewedInputTick"]
@@ -623,36 +690,37 @@ def _uncredited_damage(doc, rows, observed, consumed, combat):
     return None
 
 
-def _arrival_watch(marker, seconds, logs, base, requested):
-    """Only a settled walk may add idle checks, inside its original review."""
+def _stationary_watch(marker, seconds, logs, base, requested, kind):
+    """Only a verified stage may add idle checks, inside its original review."""
     check(type(marker) is dict and set(marker) == {"seconds", "startedTicks", "endedTicks", "nativeChecks",
                                                    "startSequence", "startedAt"}
           and integer(marker["seconds"], 0, window.MAX_MONITOR)
           and integer(marker["nativeChecks"], 0, 64) and len(logs) >= base,
-          "invalid-arrival-watch")
+          f"invalid-{kind}-watch")
     begin, end = marker["startedTicks"], marker["endedTicks"]
     allowed, count = marker["seconds"], marker["nativeChecks"]
     check(integer(begin) and integer(end) and ticks(logs[base-1]["sampledAtUtc"]) < begin <= end <= requested+SLACK
           and allowed == window.arrival_budget(seconds, logs[0]["reviewTicks"], begin),
-          "invalid-arrival-watch-budget")
+          f"invalid-{kind}-watch-budget")
     if not allowed:
-        check(begin == end and not count and len(logs) == base, "invalid-skipped-arrival-watch")
+        check(begin == end and not count and len(logs) == base, f"invalid-skipped-{kind}-watch")
         return
     check(1 <= count <= math.ceil(allowed/window.IDLE_INTERVAL) and len(logs) == base+count+1
           and allowed*T-SLACK <= end-begin <= (allowed+2*source.MAX_SECONDS)*T
-          and end < ticks(logs[-1]["sampledAtUtc"]), "invalid-arrival-watch-duration")
+          and end < ticks(logs[-1]["sampledAtUtc"]), f"invalid-{kind}-watch-duration")
     samples = [ticks(r["sampledAtUtc"]) for r in logs[base:-1]]
     check(all(begin+round(i*window.IDLE_INTERVAL*T) <= t <= end for i, t in enumerate(samples))
           and all(b-a <= (window.IDLE_INTERVAL+3*source.MAX_SECONDS)*T
-                  for a, b in zip([begin, *samples], [*samples, end])), "invalid-arrival-watch-cadence")
+                  for a, b in zip([begin, *samples], [*samples, end])), f"invalid-{kind}-watch-cadence")
 
 
 def _motion_finish(doc, rows, motion, consumed, offset):
     """A clean completion requires the first read begun after final idle verification."""
     finish = doc["motionFinish"]
     fields = {"requestedAt", "sequence"}
-    if motion and "postArrivalWatchSeconds" in motion:
-        fields.add("postArrivalWatch")
+    watch = next((field for field in WATCH_FIELDS if motion and field+"Seconds" in motion), None)
+    if watch:
+        fields.add(watch)
     check(isinstance(finish, dict) and set(finish) == fields
           and integer(finish["sequence"]), "invalid-motion-finish")
     requested = number(finish["requestedAt"])
@@ -663,9 +731,9 @@ def _motion_finish(doc, rows, motion, consumed, offset):
           and all(r["operation"] == "idle-check" and r["status"] == "ready" for r in logs),
           "unsafe-motion-finish")
     base = len(motion["deliveries"])+3
-    if "postArrivalWatch" in finish:
-        _arrival_watch(finish["postArrivalWatch"], motion["postArrivalWatchSeconds"], logs,
-                       base, offset+round(requested*T))
+    if watch:
+        _stationary_watch(finish[watch], motion[watch+"Seconds"], logs, base,
+                          offset+round(requested*T), WATCH_FIELDS[watch])
     else:
         check(len(logs) == base, "unsafe-motion-finish")
     last = doc["actions"][-1]
