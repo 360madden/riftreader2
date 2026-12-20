@@ -13,6 +13,7 @@ import json
 import math
 from pathlib import Path
 from statistics import median
+import struct
 import sys
 
 from scripts import waypoint_bridge_course as course, waypoint_bridge_fence as pins
@@ -259,6 +260,92 @@ def _summary(rows, check, *, inside=False):
                 planner=shape("planner"), player1182=shape("player1182"))
 
 
+def _west_scale(root, evidence):
+    """Recompute the held shortfall identified by waypoint_west_contact_observations."""
+    digest = "B0B2214FB6E0595CFC687E94CFF939079A0821511765958C6A62E714F5A567EA"
+    pulse = _read(root/"navigation-live-02/stage-leg09/measured-3.json", digest)
+    owner = _read(root/player.OWNER/"report.json", evidence["reportSha256"])
+    sample = pulse["xyzTrace"]["samples"][3]
+    if (pulse["machine"] != "LEGION" or pulse["keys"] != ["w"] or sample["phase"] != "held"
+            or sample["unitKey"] != str(owner["playerUnitKey"]) or any(pulse[k] != owner["identity"][k]
+                for k in ("processId", "processStartUtcTicks", "executableSha256"))):
+        raise ValueError("changed West comparison sample")
+    x, y, z = struct.unpack("<3f", struct.pack("<3f", *(sample[k] for k in "xyz")))
+    mesh, pin = read_mesh(root/"livecheck-position-01/terrain-6912-3072.obj", evidence["westSha256"])
+    radius = evidence["capsule"]["radius"]
+    tangent, face, _ = FloorContact({10443: mesh[10443]})(x, z, radius=radius, margin=SHELL)
+    return dict(stage="stage-leg09", pulse=3, sample=3, phase="held", pulseSha256=digest, meshSha256=pin,
+                radius=radius, face=face, xyz=[x, y, z], shortfallY=tangent-y)
+
+
+def _bias_witness(a, b, triangle, radius, drop_um, t, shift, uv, *, component):
+    """Prove overlap by exhibiting a point on the finite triangle inside the lower shell."""
+    dx, dz = map(Fraction, shift)
+    u, v = map(Fraction, uv)
+    x, y, z = (Fraction(p)*(1-Fraction(t))+Fraction(q)*Fraction(t) for p, q in zip(a, b))
+    center = x+dx, y+Fraction(radius)-Fraction(ROUNDING_XYZ[1])-Fraction(drop_um, 1_000_000), z+dz
+    point = [(1-u-v)*Fraction(p)+u*Fraction(q)+v*Fraction(r) for p, q, r in zip(*triangle)]
+    d2 = sum((p-q)**2 for p, q in zip(center, point))
+    # The enclosing disk admits some shifts outside .01 disk + half-ULP box.
+    residual2 = sum(max(0, abs(s)-Fraction(h))**2 for s, h in zip((dx, dz), ROUNDING_XYZ[::2]))
+    if (not 0 <= t <= 1 or min(u, v, 1-u-v) < 0 or drop_um <= 0
+            or dx*dx+dz*dz > Fraction(CASES["roundedHorizontal"][0])**2
+            or component and residual2 > Fraction(XZ)**2
+            or d2 >= (Fraction(radius)+Fraction(SHELL))**2):
+        raise ValueError("invalid downward bias witness")
+    return dict(dropMicrometers=drop_um, fraction=t, shiftXZ=shift, triangleUV=uv,
+                withinComponentRounding=residual2 <= Fraction(XZ)**2,
+                gap=math.sqrt(d2)-radius-SHELL, modeledOverlapProved=True)
+
+
+def _downward_bias(rows, deck, west):
+    """Bracket extra vertical error by direct whole-mesh tests and finite counterexamples."""
+    selected = [r for r in rows if r.strips]
+    points, chords = [(r, r) for r in selected], _chords(selected, True)
+    ids, faces = tuple(deck), tuple(deck.values())
+    disk, half_y, shell = CASES["roundedHorizontal"]
+
+    def bracket(pairs, test, clear_um, component_um, disk_uv, component_uv):
+        # Lower bounds include both signs of the extra Y error everywhere.
+        height = math.nextafter(float(Fraction(half_y)+Fraction(clear_um, 1_000_000)), math.inf)
+        results = []
+        for a, b in pairs:
+            hit = test([a.xyz, b.xyz], faces, horizontal_error=disk, height_error=height,
+                       tracking_error=shell, refine_disk=True)
+            if not hit["positiveSeparationProved"]:
+                raise ValueError("uncertified downward bias bracket")
+            results.append((hit["approximateLowerBound"], a, b, ids[hit["weakestBound"]["face"]], hit["radius"]))
+        gap, a, b, face, radius = min(results)
+        # Explicit near-tangency witnesses on the limiting face or edge. Each
+        # uses exact rational arithmetic on the binary64 mesh and observations.
+        if face == 283:
+            t, enclosing, separate = 0., (.0101134486, .0018032781), (.0100888700, .0018774344)
+        elif face == 136:
+            t, enclosing, separate = .236241775, (-.0083108452, -.006038502), (-.0083341626, -.0060001263)
+        else:
+            raise ValueError("unexpected limiting face")
+        disk_hit = _bias_witness(a.xyz, b.xyz, deck[face], radius, clear_um+1, t, enclosing, disk_uv,
+                                 component=False)
+        box_hit = _bias_witness(a.xyz, b.xyz, deck[face], radius, component_um, t, separate, component_uv,
+                                component=True)
+        return dict(count=len(pairs), radius=radius, clearMicrometers=clear_um, minBoundAtClear=gap,
+                    leg=a.leg, start=a.index, end=b.index, face=face, diskWitness=disk_hit,
+                    componentWitness=box_hit, westScaleCovered=0 < west["shortfallY"] < clear_um/1e6,
+                    fullDisturbanceCounterexample=component_um/1e6 <= Y)
+
+    planner = (sweep, 867, 870, (.116806284, .866488547), (.116794542, .866494960))
+    return dict(horizontalDisk=disk, baseXZ=XZ, roundingXYZ=ROUNDING_XYZ, shell=shell, fullDisturbanceY=Y,
+                westScale=west, planner=dict(points=bracket(points, *planner), chords=bracket(chords, *planner)),
+                player1182=dict(points=bracket(points, player_support_sweep, 3506, 3508,
+                                               (.117890514, .875335719), (.117878767, .875342096)),
+                                chords=bracket(chords, player_support_sweep, 1582, 1583,
+                                               (.997523553, 0.), (.997516193, 0.))),
+                scope="Extra downward error beyond XZ and binary32 rounding on unchanged in-strip readings "
+                      "and assumed straight chords. Clear values cover the enclosing XZ disk. Component "
+                      "witnesses also fit the base disk plus separate half-ULPs. West is a sensitivity "
+                      "comparison only. No bridge error distribution, observed impact or travel inference.")
+
+
 def _exit_witness(a, b, deck):
     """Verify one explicit counterexample on the finite edge with exact squared distances."""
     # Chord and sorted-edge fractions, plus one point inside the XZ disk.
@@ -407,6 +494,7 @@ def review(root):
                 cohorts={k: _summary(group, check) for k, group in groups.items()},
                 inPaddedStrips=_summary([r for r in rows if r.strips], check, inside=True),
                 finiteInPaddedStrips=_finite_review(rows, sources, finite, floor, prepared, check),
+                additionalDownwardBias=_downward_bias(rows, deck, _west_scale(root, evidence)),
                 exitHistoryControl=_exit_control(rows, sources, finite, floor, prepared, deck, check),
                 extrapolatedHeights=_heights([r for r in rows if not r.strips]),
                 scope="Archived 1179 observations versus simulated support and separate 1182 geometry. "

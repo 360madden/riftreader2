@@ -82,6 +82,22 @@ class ObservationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             obs._exit_witness(a, b._replace(leg="two"), ridge())
 
+    def test_downward_witness_requires_an_admissible_shift_and_finite_feature(self):
+        face = [(0., 0., 0.), (.001, 0., 0.), (0., 0., .001)]
+        p = (0., .05, 0.)
+
+        def witness(shift=(0., 0.), uv=(0., 0.), t=0., point=p, component=True):
+            return obs._bias_witness(point, point, face, .25, 1000, t, shift, uv, component=component)
+
+        self.assertTrue(witness()["modeledOverlapProved"])
+        # Inside the enclosing disk, outside the X half-ULP plus .01 disk.
+        shift = (.01026, 0.)
+        self.assertFalse(witness(shift, component=False)["withinComponentRounding"])
+        for invalid in (dict(shift=shift), dict(shift=(.011, 0.), component=False),
+                        dict(uv=(.6, .6)), dict(uv=(-.1, .8)), dict(t=1.1), dict(point=(0., .06, 0.))):
+            with self.assertRaisesRegex(ValueError, "downward bias witness"):
+                witness(**invalid)
+
     def test_missing_or_replaced_archive_fails_closed(self):
         with TemporaryDirectory() as folder, redirect_stderr(StringIO()):
             root = Path(folder)
@@ -138,6 +154,32 @@ class ArchivedObservations(unittest.TestCase):
         rounded = inside["player1182"]["roundedHorizontal"]
         self.assertAlmostEqual(rounded["points"]["minBound"], .00346972201)
         self.assertAlmostEqual(rounded["chords"]["minBound"], .00158011989)
+
+        bias = result["additionalDownwardBias"]
+        self.assertEqual((bias["baseXZ"], bias["shell"], bias["fullDisturbanceY"]), (.01, .050001, .020327))
+        self.assertEqual(bias["roundingXYZ"], (2**-12, 2**-15, 2**-13))
+        west = bias["westScale"]
+        self.assertEqual((west["stage"], west["pulse"], west["sample"], west["phase"], west["face"]),
+                         ("stage-leg09", 3, 3, "held", 10443))
+        self.assertAlmostEqual(west["shortfallY"], .00021313343040674226, places=12)
+        for shape, key, low, box, leg, start, face in (
+                ("planner", "points", 867, 870, "3d92909c-1", 55, 283),
+                ("planner", "chords", 867, 870, "3d92909c-1", 55, 283),
+                ("player1182", "points", 3506, 3508, "3d92909c-1", 55, 283),
+                ("player1182", "chords", 1582, 1583, "219f21dc-3", 12, 136)):
+            bound = bias[shape][key]
+            self.assertEqual((bound["count"], bound["clearMicrometers"]), (inside[key], low))
+            self.assertEqual((bound["leg"], bound["start"], bound["end"], bound["face"]),
+                             (leg, start, start+int(key == "chords"), face))
+            self.assertGreater(bound["minBoundAtClear"], 0.)
+            self.assertTrue(bound["westScaleCovered"] and bound["fullDisturbanceCounterexample"])
+            for name, drop, component in (("diskWitness", low+1, False), ("componentWitness", box, True)):
+                hit = bound[name]
+                self.assertTrue(hit["modeledOverlapProved"])
+                self.assertLess(hit["gap"], 0.)
+                self.assertEqual((hit["dropMicrometers"], hit["withinComponentRounding"]), (drop, component))
+                self.assertEqual(0 < hit["fraction"] < 1, face == 136)
+                self.assertEqual(hit["triangleUV"][1] == 0, face == 136)
 
         local = result["finiteInPaddedStrips"]
         self.assertEqual((local["planeCount"], local["points"], local["chords"], local["repeatedXZ"]),
